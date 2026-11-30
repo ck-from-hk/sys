@@ -1,4533 +1,4546 @@
+:: DISM Windows Installer v0.1 - 100% Pure ASCII Single-File Edition
 @echo off
 setlocal EnableExtensions EnableDelayedExpansion
 
 :: ============================================================================
 :: DISM Windows Installer v0.1
 :: Project URL: www.github.com/ck-from-hk/sys
-:: Pure ASCII Batch Core + Tail UTF-8 Language Pack \[EN / TC / SC]
-:: Features: Auto Read-Only Mode \[NoAdmin / Manual Dry-Run], One-Click Copy,
-::           Command Dock \[1.\[NoAdmin] aligned], DiskPart, DISM, OOBE, WTG
+:: 100% Pure ASCII Single-File + Runtime Hex-Decoded UTF-8 [EN / TC / SC]
+:: Immune to ANSI / UTF-8 / UTF-8 BOM / CRLF / LF / Indentation shifts
 :: ============================================================================
-set "APP\_VER=0.1"
-set "APP\_URL=www.github.com/ck-from-hk/sys"
+set "APP_VER=0.1"
+set "APP_URL=www.github.com/ck-from-hk/sys"
 
 :: Capture original console code page for clean restore on exit / EN switch
-set "ORIG\_CP=437"
-for /f "tokens=\*" %%C in ('chcp 2^>nul') do (
-for %%W in (%%C) do set "ORIG\_CP=%%W"
+set "ORIG_CP=437"
+for /f "tokens=*" %%C in ('chcp 2^>nul') do (
+    for %%W in (%%C) do set "ORIG_CP=%%W"
 )
-set "ORIG\_CP=!ORIG\_CP:.=!"
-set "CP\_CHANGED=0"
+set "ORIG_CP=!ORIG_CP:.=!"
+set "CP_CHANGED=0"
 
-:: Default language: English \[EN] - press \[L] anytime to switch to TC / SC
-set "CUR\_LANG=EN"
-call :LOAD\_LANG
-title !L\_APP\_TITLE! - !APP\_URL!
+:: Default language: English [EN] - press [L] anytime to switch to TC / SC
+set "CUR_LANG=EN"
+call :LOAD_LANG
+title !L_APP_TITLE! - !APP_URL!
 
 :: Detect WinPE vs Installed Windows, and Admin privilege
-set "IS\_WINPE=0"
-reg query "HKLM\\SYSTEM\\CurrentControlSet\\Control\\MiniNT" >nul 2>\&1
-if not errorlevel 1 set "IS\_WINPE=1"
+set "IS_WINPE=0"
+reg query "HKLM\SYSTEM\CurrentControlSet\Control\MiniNT" >nul 2>&1
+if not errorlevel 1 set "IS_WINPE=1"
 
-set "IS\_ADMIN=1"
-set "READ\_ONLY=0"
-if "%IS\_WINPE%"=="0" (
-fltmc >nul 2>\&1
-if errorlevel 1 (
-set "IS\_ADMIN=0"
-set "READ\_ONLY=1"
+set "IS_ADMIN=1"
+set "READ_ONLY=0"
+if "%IS_WINPE%"=="0" (
+    fltmc >nul 2>&1
+    if errorlevel 1 (
+        set "IS_ADMIN=0"
+        set "READ_ONLY=1"
+    )
 )
+
+:: Ensure writable TEMP directory [fallback to %SystemRoot%\Temp if read-only]
+if not defined TEMP set "TEMP=%SystemRoot%\Temp"
+if not exist "%TEMP%" mkdir "%TEMP%" >nul 2>&1
+echo. > "%TEMP%\._dism_ttest.tmp" 2>nul
+if exist "%TEMP%\._dism_ttest.tmp" (
+    del /f /q "%TEMP%\._dism_ttest.tmp" >nul 2>&1
+) else (
+    set "TEMP=%SystemRoot%\Temp"
+    if not exist "!TEMP!" mkdir "!TEMP!" >nul 2>&1
 )
+set "DP_SCRIPT=!TEMP!\dism_dp_tmp.txt"
+set "APPX_TMP=!TEMP!\dism_appx_tmp.txt"
+set "CLIP_TMP=!TEMP!\dism_clip_tmp.txt"
 
-:: Ensure writable TEMP directory \[fallback to %SystemRoot%\\Temp if read-only]
-if not defined TEMP set "TEMP=%SystemRoot%\\Temp"
-if not exist "%TEMP%" mkdir "%TEMP%" >nul 2>\&1
-(echo. > "%TEMP%.\_dism\_ttest.tmp") 2>nul \&\& (
-del /f /q "%TEMP%.\_dism\_ttest.tmp" >nul 2>\&1
-) || (
-set "TEMP=%SystemRoot%\\Temp"
-if not exist "!TEMP!" mkdir "!TEMP!" >nul 2>\&1
+:: Check clip.exe availability [absent in standard WinPE]
+set "HAS_CLIP=0"
+if exist "%SystemRoot%\System32\clip.exe" set "HAS_CLIP=1"
+
+:: Determine writable base directory [script folder preferred, else TEMP]
+set "WORK_BASE=!TEMP!"
+echo. > "%~dp0._dism_wtest.tmp" 2>nul
+if exist "%~dp0._dism_wtest.tmp" (
+    del /f /q "%~dp0._dism_wtest.tmp" >nul 2>&1
+    set "WORK_BASE=%~dp0"
+    if "!WORK_BASE:~-1!"=="\" set "WORK_BASE=!WORK_BASE:~0,-1!"
 )
-set "DP\_SCRIPT=!TEMP!\\dism\_dp\_tmp.txt"
-set "APPX\_TMP=!TEMP!\\dism\_appx\_tmp.txt"
-set "CLIP\_TMP=!TEMP!\\dism\_clip\_tmp.txt"
+set "LOG_FILE=!WORK_BASE!\DismWinInstaller.log"
+set "EXPORT_FILE=!WORK_BASE!\DismWinInstaller_Plan.cmd"
 
-:: Check clip.exe availability \[absent in standard WinPE]
-set "HAS\_CLIP=0"
-if exist "%SystemRoot%\\System32\\clip.exe" set "HAS\_CLIP=1"
-
-:: Determine writable base directory \[script folder preferred, else TEMP]
-set "WORK\_BASE=!TEMP!"
-(echo. > "%\~dp0.\_dism\_wtest.tmp") 2>nul \&\& (
-del /f /q "%\~dp0.\_dism\_wtest.tmp" >nul 2>\&1
-set "WORK\_BASE=%\~dp0"
-if "!WORK\_BASE:\~-1!"=="" set "WORK\_BASE=!WORK\_BASE:\~0,-1!"
-)
-set "LOG\_FILE=!WORK\_BASE!\\DismWinInstaller.log"
-set "EXPORT\_FILE=!WORK\_BASE!\\DismWinInstaller\_Plan.cmd"
-
-set "HAS\_BDE=0"
-if exist "%SystemRoot%\\System32\\manage-bde.exe" set "HAS\_BDE=1"
+set "HAS_BDE=0"
+if exist "%SystemRoot%\System32\manage-bde.exe" set "HAS_BDE=1"
 
 :: Default settings
-set "IMG\_PATH="
-set "IMG\_SRC\_NOTE="
-set "AUTO\_CNT=0"
-set "AUTO\_DRVS="
-set "WIM\_INDEX="
-set "TARGET\_DRV="
-set "BOOT\_DRV=AUTO"
-set "FW\_MODE=ALL"
-set "DO\_BCD=Y"
-set "KEEP\_DEF=N"
-set "USE\_COMPACT=N"
-set "USE\_VERIFY=N"
-set "NO\_BITLOCKER=Y"
-set "SKIP\_OOBE=Y"
-set "OOBE\_MODE=PROMPT"
-set "OOBE\_USER=User"
-set "OOBE\_PASS="
-set "OOBE\_ARCH=AUTO"
-set "OOBE\_COMPNAME="
-set "OOBE\_FIRSTLOGON="
-set "NO\_ADS=N"
-set "DEBLOAT\_APPX=N"
-set "WTG\_MODE=N"
-set "WTG\_SAN\_SHIELD=Y"
-set "SHOW\_CMD\_DOCK=Y"
-set "DRV\_DIR="
-set "DRV\_UNSIGNED=N"
+set "IMG_PATH="
+set "IMG_SRC_NOTE="
+set "AUTO_CNT=0"
+set "AUTO_DRVS="
+set "WIM_INDEX="
+set "TARGET_DRV="
+set "BOOT_DRV=AUTO"
+set "FW_MODE=ALL"
+set "DO_BCD=Y"
+set "KEEP_DEF=N"
+set "USE_COMPACT=N"
+set "USE_VERIFY=N"
+set "NO_BITLOCKER=Y"
+set "SKIP_OOBE=Y"
+set "OOBE_MODE=PROMPT"
+set "OOBE_USER=User"
+set "OOBE_PASS="
+set "OOBE_ARCH=AUTO"
+set "OOBE_COMPNAME="
+set "OOBE_FIRSTLOGON="
+set "NO_ADS=N"
+set "DEBLOAT_APPX=N"
+set "WTG_MODE=N"
+set "WTG_SAN_SHIELD=Y"
+set "SHOW_CMD_DOCK=Y"
+set "DRV_DIR="
+set "DRV_UNSIGNED=N"
 set "SEVENZ="
-set "BCD\_STORE="
-set "LOCKED\_HIVES="
-set "CLIP\_MSG="
+set "BCD_STORE="
+set "LOCKED_HIVES="
+set "CLIP_MSG="
 
-:: Initialize 4-slot Command Dock ring buffer \[7-char tag width: 1.\[NoAdmin] ]
-set "CH\_1="
-set "CR\_1=-------"
-set "CH\_2="
-set "CR\_2=-------"
-set "CH\_3="
-set "CR\_3=-------"
-set "CH\_4="
-set "CR\_4=-------"
+:: Initialize 4-slot Command Dock ring buffer [7-char tag width: 1.[NoAdmin] ]
+set "CH_1="
+set "CR_1=-------"
+set "CH_2="
+set "CR_2=-------"
+set "CH_3="
+set "CR_3=-------"
+set "CH_4="
+set "CR_4=-------"
 
-set "BLOAT\_LIST=Clipchamp.Clipchamp Microsoft.BingNews Microsoft.BingWeather Microsoft.BingSearch Microsoft.GamingApp Microsoft.GetHelp Microsoft.Getstarted Microsoft.MicrosoftOfficeHub Microsoft.MicrosoftSolitaireCollection Microsoft.People Microsoft.PowerAutomateDesktop Microsoft.Todos Microsoft.WindowsFeedbackHub Microsoft.WindowsMaps Microsoft.XboxApp Microsoft.XboxGamingOverlay Microsoft.XboxIdentityProvider Microsoft.XboxSpeechToTextOverlay Microsoft.Xbox.TCUI Microsoft.YourPhone Microsoft.ZuneMusic Microsoft.ZuneVideo Microsoft.549981C3F5F10 MicrosoftCorporationII.QuickAssist MicrosoftTeams MSTeams Microsoft.Copilot Microsoft.OutlookForWindows Microsoft.WindowsCommunicationsApps Microsoft.SkypeApp Microsoft.MixedReality.Portal Microsoft.3DViewer Microsoft.Microsoft3DViewer Microsoft.Wallet"
+set "BLOAT_LIST=Clipchamp.Clipchamp Microsoft.BingNews Microsoft.BingWeather Microsoft.BingSearch Microsoft.GamingApp Microsoft.GetHelp Microsoft.Getstarted Microsoft.MicrosoftOfficeHub Microsoft.MicrosoftSolitaireCollection Microsoft.People Microsoft.PowerAutomateDesktop Microsoft.Todos Microsoft.WindowsFeedbackHub Microsoft.WindowsMaps Microsoft.XboxApp Microsoft.XboxGamingOverlay Microsoft.XboxIdentityProvider Microsoft.XboxSpeechToTextOverlay Microsoft.Xbox.TCUI Microsoft.YourPhone Microsoft.ZuneMusic Microsoft.ZuneVideo Microsoft.549981C3F5F10 MicrosoftCorporationII.QuickAssist MicrosoftTeams MSTeams Microsoft.Copilot Microsoft.OutlookForWindows Microsoft.WindowsCommunicationsApps Microsoft.SkypeApp Microsoft.MixedReality.Portal Microsoft.3DViewer Microsoft.Microsoft3DViewer Microsoft.Wallet"
 
-call :AUTO\_DETECT\_IMG
-call :FIND\_7Z
-call :UPDATE\_TITLE
-
-:: ============================================================================
-:: MAIN MENU \[With Bottom 1/4 Command Dock + One-Click Copy]
-:: ============================================================================
-:MAIN\_MENU
-call :BUILD\_INSTALL\_CMDS
-cls
-echo ============================================================================
-if "%IS\_WINPE%"=="1" (
-if "!READ\_ONLY!"=="1" (
-echo   !L\_APP\_TITLE!  \[!L\_MODE\_PE! ^| DRY-RUN ^| !CUR\_LANG!]
-) else (
-echo   !L\_APP\_TITLE!  \[!L\_MODE\_PE! ^| !CUR\_LANG!]  !APP\_URL!
-)
-) else (
-if "!IS\_ADMIN!"=="0" (
-echo   !L\_APP\_TITLE!  \[NO ADMIN: READ-ONLY ^| !CUR\_LANG!]  !APP\_URL!
-) else if "!READ\_ONLY!"=="1" (
-echo   !L\_APP\_TITLE!  \[!L\_MODE\_WIN! ^| DRY-RUN ^| !CUR\_LANG!]
-) else (
-echo   !L\_APP\_TITLE!  \[!L\_MODE\_WIN! ^| !CUR\_LANG!]  !APP\_URL!
-)
-)
-echo ============================================================================
-if defined IMG\_PATH (
-if defined IMG\_SRC\_NOTE (
-echo   1. !L\_S\_IMG! : !IMG\_PATH! \[!IMG\_SRC\_NOTE!]
-) else (
-echo   1. !L\_S\_IMG! : !IMG\_PATH!
-)
-if !AUTO\_CNT! GTR 1 (
-echo                 \[!L\_FOUND\_MULTI! !AUTO\_CNT! - !AUTO\_DRVS!]
-)
-) else (
-echo   1. !L\_S\_IMG! : \[!L\_NOT\_SET!]
-)
-echo   2. !L\_S\_IDX! : Index !WIM\_INDEX!  ^|  !L\_S\_TGT! : !TARGET\_DRV!
-if "!DO\_BCD!"=="Y" (
-echo   3. !L\_S\_BCD! : ON \[Boot: !BOOT\_DRV! / FW: !FW\_MODE! / KeepDef: !KEEP\_DEF!]
-) else (
-echo   3. !L\_S\_BCD! : OFF
-)
-if "!NO\_BITLOCKER!"=="Y" (set "BL\_TAG=OFF") else (set "BL\_TAG=OS")
-echo   4. !L\_S\_OPT! : Compact \[!USE\_COMPACT!] ^| Verify \[!USE\_VERIFY!] ^| AutoBL \[!BL\_TAG!] ^| OOBE \[!SKIP\_OOBE!/!OOBE\_MODE!] ^| RO \[!READ\_ONLY!]
-echo   5. !L\_S\_TWK! : NoAds/Tel \[!NO\_ADS!] ^| DebloatAppx \[!DEBLOAT\_APPX!] ^| WTG \[!WTG\_MODE! / SAN:!WTG\_SAN\_SHIELD!]
-if defined DRV\_DIR (
-echo   6. !L\_S\_DRV! : !DRV\_DIR! \[ForceUnsigned: !DRV\_UNSIGNED!]
-) else (
-echo   6. !L\_S\_DRV! : \[None]
-)
-echo ----------------------------------------------------------------------------
-echo   \[1] !L\_M1!
-echo   \[2] !L\_M2!
-echo   \[3] !L\_M3!
-echo   \[4] !L\_M4!
-echo   \[5] !L\_M5!
-echo   \[6] !L\_M6!
-echo   \[7] !L\_M7!
-echo   \[8] !L\_M8!
-echo   \[O] !L\_MO!
-echo   \[W] !L\_MW!
-echo   \[I] !L\_MI!
-echo   \[L] !L\_ML! \[!CUR\_LANG!]   ^|   \[C] !L\_MC!
-echo   \[9] !L\_M9!
-echo   \[0] !L\_M0!
-if "!SHOW\_CMD\_DOCK!"=="Y" call :DRAW\_CMD\_DOCK
-if defined CLIP\_MSG (
-echo   !CLIP\_MSG!
-set "CLIP\_MSG="
-)
-echo ============================================================================
-set "MENU\_SEL="
-set /p "MENU\_SEL=!L\_P\_OPT! "
-call :CLEAN\_INPUT MENU\_SEL
-
-if "!MENU\_SEL!"=="1" goto :OPT\_SELECT\_IMG
-if "!MENU\_SEL!"=="2" goto :OPT\_SELECT\_INDEX
-if "!MENU\_SEL!"=="3" goto :OPT\_DISKPART\_MENU
-if "!MENU\_SEL!"=="4" goto :OPT\_TARGET\_BOOT
-if "!MENU\_SEL!"=="5" goto :OPT\_DRIVER\_MENU
-if "!MENU\_SEL!"=="6" goto :OPT\_BCD\_MENU
-if "!MENU\_SEL!"=="7" goto :OPT\_BITLOCKER\_MENU
-if "!MENU\_SEL!"=="8" goto :OPT\_OOBE\_MENU
-if /i "!MENU\_SEL!"=="O" goto :OPT\_OPTIMIZE\_MENU
-if /i "!MENU\_SEL!"=="W" goto :OPT\_WTG\_MENU
-if /i "!MENU\_SEL!"=="I" goto :OPT\_EXTRACT\_ISO
-if /i "!MENU\_SEL!"=="L" goto :OPT\_SWITCH\_LANG
-if /i "!MENU\_SEL!"=="C" (
-call :COPY\_PIPELINE\_CMDS
-goto :MAIN\_MENU
-)
-if /i "!MENU\_SEL!"=="C1" (call :COPY\_SLOT 1 \& goto :MAIN\_MENU)
-if /i "!MENU\_SEL!"=="C2" (call :COPY\_SLOT 2 \& goto :MAIN\_MENU)
-if /i "!MENU\_SEL!"=="C3" (call :COPY\_SLOT 3 \& goto :MAIN\_MENU)
-if /i "!MENU\_SEL!"=="C4" (call :COPY\_SLOT 4 \& goto :MAIN\_MENU)
-if "!MENU\_SEL!"=="9" goto :OPT\_RUN\_INSTALL
-if "!MENU\_SEL!"=="0" (
-call :RESTORE\_CP
-exit /b 0
-)
-goto :MAIN\_MENU
+call :AUTO_DETECT_IMG
+call :FIND_7Z
+call :UPDATE_TITLE
 
 :: ============================================================================
-:: \[L] Switch Language \[EN / TC / SC]
+:: MAIN MENU [With Bottom 1/4 Command Dock + One-Click Copy]
 :: ============================================================================
-:OPT\_SWITCH\_LANG
+:MAIN_MENU
+call :BUILD_INSTALL_CMDS
 cls
 echo ============================================================================
-echo  \[L] !L\_ML!
-echo ============================================================================
-echo   \[1] English \[EN - Default, Pure ASCII, works in all WinPE]
-echo   \[2] Traditional Chinese \[TC - UTF-8]
-echo   \[3] Simplified Chinese \[SC - UTF-8]
-echo   \[0] !L\_BACK!
-echo ----------------------------------------------------------------------------
-if "%IS\_WINPE%"=="1" if not "!ORIG\_CP!"=="950" if not "!ORIG\_CP!"=="936" (
-echo   \[NOTE] Non-Chinese WinPE \[CP !ORIG\_CP!] may lack CJK fonts \[square boxes].
-echo          Press \[L] then \[1] anytime to return to English.
-)
-set "LG\_SEL="
-set /p "LG\_SEL=!L\_P\_OPT! "
-call :CLEAN\_INPUT LG\_SEL
-if "!LG\_SEL!"=="1" (set "CUR\_LANG=EN" \& call :LOAD\_LANG \& call :UPDATE\_TITLE)
-if "!LG\_SEL!"=="2" (set "CUR\_LANG=TC" \& call :LOAD\_LANG \& call :UPDATE\_TITLE)
-if "!LG\_SEL!"=="3" (set "CUR\_LANG=SC" \& call :LOAD\_LANG \& call :UPDATE\_TITLE)
-goto :MAIN\_MENU
-
-:: ============================================================================
-:: \[1] Scan or Select Image File
-:: ============================================================================
-:OPT\_SELECT\_IMG
-cls
-echo ============================================================================
-echo  \[1] !L\_M1!
-echo ============================================================================
-echo !L\_SCAN\_MSG!
-echo.
-set "SCAN\_CNT=0"
-for %%D in (C D E F G H I J K L M N O P Q R S T U V W Y Z X) do (
-if exist "%%D:" (
-for %%P in (
-"%%D:\\sources\\install.wim"
-"%%D:\\sources\\install.esd"
-"%%D:\\sources\\install.swm"
-"%%D:\\ExtractedWIM\\install.wim"
-"%%D:\\ExtractedWIM\\install.esd"
-"%%D:\\ExtractedWIM\\install.swm"
-) do (
-if exist "%%\~P" (
-set /a SCAN\_CNT+=1
-set "SCAN\_!SCAN\_CNT!=%%\~P"
-echo   \[!SCAN\_CNT!] %%\~P
-)
-)
-)
-)
-if "!SCAN\_CNT!"=="0" echo   \[!L\_NO\_IMG\_FOUND!]
-echo.
-echo !L\_P\_IMG\_HINT!
-set "IN\_IMG="
-set /p "IN\_IMG=!L\_P\_PATH! "
-call :CLEAN\_INPUT IN\_IMG
-if not defined IN\_IMG goto :MAIN\_MENU
-
-set "MATCHED\_SCAN="
-for /L %%N in (1,1,!SCAN\_CNT!) do (
-if "!IN\_IMG!"=="%%N" set "MATCHED\_SCAN=!SCAN\_%%N!"
-)
-
-if defined MATCHED\_SCAN (
-set "IMG\_PATH=!MATCHED\_SCAN!"
-set "IMG\_SRC\_NOTE=Media"
-set "AUTO\_CNT=0"
-set "AUTO\_DRVS="
-) else (
-if not exist "!IN\_IMG!" (
-if "!READ\_ONLY!"=="1" (
-echo \[READ-ONLY] !L\_RO\_ALLOW\_PATH!
-set "IMG\_PATH=!IN\_IMG!"
-set "IMG\_SRC\_NOTE=Virtual"
-set "AUTO\_CNT=0"
-set "AUTO\_DRVS="
-) else (
-echo !L\_ERR\_NOTFOUND! "!IN\_IMG!"
-pause
-goto :OPT\_SELECT\_IMG
-)
-) else (
-set "IMG\_PATH=!IN\_IMG!"
-set "IMG\_SRC\_NOTE=Manual"
-set "AUTO\_CNT=0"
-set "AUTO\_DRVS="
-)
-)
-set "WIM\_INDEX="
-call :WARN\_IF\_SWM\_SUBFILE "!IMG\_PATH!"
-echo \[OK] !IMG\_PATH!
-pause
-goto :OPT\_SELECT\_INDEX
-
-:: ============================================================================
-:: \[2] Query WIM/ESD Editions and Select Index
-:: ============================================================================
-:OPT\_SELECT\_INDEX
-cls
-echo ============================================================================
-echo  \[2] !L\_M2!
-echo ============================================================================
-if not defined IMG\_PATH (
-echo !L\_ERR\_NOIMG!
-pause
-goto :MAIN\_MENU
-)
-echo !L\_S\_IMG!: "!IMG\_PATH!"
-echo ----------------------------------------------------------------------------
-set "\_RUN\_CMD=dism /Get-WimInfo /WimFile:"!IMG\_PATH!""
-if "!READ\_ONLY!"=="1" (
-call :EXEC\_VAR \_RUN\_CMD
-echo \[READ-ONLY] !L\_RO\_MANUAL\_IDX!
-) else (
-call :EXEC\_VAR \_RUN\_CMD
-if not "!\_EXEC\_RC!"=="0" (
-echo.
-echo !L\_ERR\_DISM\_READ!
-pause
-goto :MAIN\_MENU
-)
-)
-echo ----------------------------------------------------------------------------
-set "IN\_IDX="
-set /p "IN\_IDX=!L\_P\_INDEX! "
-call :CLEAN\_INPUT IN\_IDX
-if not defined IN\_IDX goto :MAIN\_MENU
-call :IS\_NUM IN\_IDX \_IDX\_OK
-if "!\_IDX\_OK!"=="0" (
-echo !L\_ERR\_NUM!
-pause
-goto :OPT\_SELECT\_INDEX
-)
-set "WIM\_INDEX=!IN\_IDX!"
-goto :MAIN\_MENU
-
-:: ============================================================================
-:: \[3] DiskPart Disk Management Submenu \[Script Preview + One-Click Copy]
-:: ============================================================================
-:OPT\_DISKPART\_MENU
-cls
-echo ============================================================================
-echo  \[3] !L\_M3!
-echo ============================================================================
-call :RUN\_DP OVERVIEW
-echo ============================================================================
-echo   \[1] !L\_DP1!
-echo   \[2] !L\_DP2!
-echo   \[3] !L\_DP3!
-echo   \[4] !L\_DP4!
-echo   \[5] !L\_DP5!
-echo   \[6] !L\_DP6!
-echo   \[7] !L\_DP7!
-echo   \[0] !L\_BACK!
-echo ============================================================================
-set "DP\_SEL="
-set /p "DP\_SEL=!L\_P\_OPT! "
-call :CLEAN\_INPUT DP\_SEL
-
-if "!DP\_SEL!"=="1" goto :DP\_LIST\_PARTS
-if "!DP\_SEL!"=="2" goto :DP\_AUTO\_UEFI
-if "!DP\_SEL!"=="3" goto :DP\_AUTO\_MBR
-if "!DP\_SEL!"=="4" goto :DP\_FORMAT\_VOL
-if "!DP\_SEL!"=="5" goto :DP\_ASSIGN\_EFI
-if "!DP\_SEL!"=="6" goto :DP\_REMOVE\_LTR
-if "!DP\_SEL!"=="7" (
-if "!READ\_ONLY!"=="1" (
-echo \[READ-ONLY] !L\_RO\_BLOCKED!
-pause
-) else (
-start "DiskPart" cmd /k diskpart
-)
-goto :OPT\_DISKPART\_MENU
-)
-if "!DP\_SEL!"=="0" goto :MAIN\_MENU
-goto :OPT\_DISKPART\_MENU
-
-:DP\_LIST\_PARTS
-echo.
-set "DP\_D="
-set /p "DP\_D=!L\_P\_DISKNUM! "
-call :CLEAN\_INPUT DP\_D
-if not defined DP\_D goto :OPT\_DISKPART\_MENU
-call :IS\_NUM DP\_D \_D\_OK
-if "!\_D\_OK!"=="0" (echo !L\_ERR\_NUM! \& pause \& goto :OPT\_DISKPART\_MENU)
-echo ----------------------------------------------------------------------------
-set "\_DP\_SUM=diskpart^> select disk !DP\_D! ; detail disk ; list partition"
-call :ANNOUNCE\_CMD \_DP\_SUM
-if "!IS\_ADMIN!"=="1" call :RUN\_DP PARTS !DP\_D!
-call :FINISH\_CMD \_DP\_SUM 0
-echo ----------------------------------------------------------------------------
-pause
-goto :OPT\_DISKPART\_MENU
-
-:DP\_AUTO\_UEFI
-cls
-echo ============================================================================
-echo  !L\_WARN\_WIPE!
-echo ============================================================================
-call :RUN\_DP OVERVIEW
-echo ----------------------------------------------------------------------------
-set "DP\_D="
-set /p "DP\_D=!L\_P\_DISKNUM! "
-call :CLEAN\_INPUT DP\_D
-if not defined DP\_D goto :OPT\_DISKPART\_MENU
-call :IS\_NUM DP\_D \_D\_OK
-if "!\_D\_OK!"=="0" (echo !L\_ERR\_NUM! \& pause \& goto :OPT\_DISKPART\_MENU)
-
-if "!IS\_ADMIN!"=="1" (
-echo.
-echo --- Current Details and Partitions on Disk !DP\_D! ---
-call :RUN\_DP PARTS !DP\_D!
-echo ----------------------------------------------------------------------------
-if "%IS\_WINPE%"=="0" echo !L\_WARN\_NOT\_OSDISK! \[Active OS: %SystemDrive%]
-echo.
-)
-
-set "EFI\_LTR=S"
-set "WIN\_LTR=W"
-set "IN\_EL="
-set /p "IN\_EL=!L\_P\_EFILTR! \[S]: "
-call :CLEAN\_INPUT IN\_EL
-if defined IN\_EL set "EFI\_LTR=!IN\_EL!"
-set "IN\_WL="
-set /p "IN\_WL=!L\_P\_WINLTR! \[W]: "
-call :CLEAN\_INPUT IN\_WL
-if defined IN\_WL set "WIN\_LTR=!IN\_WL!"
-
-call :NORM\_LETTER EFI\_LTR
-call :NORM\_LETTER WIN\_LTR
-if not defined EFI\_LTR (echo !L\_ERR\_LTR! \& pause \& goto :OPT\_DISKPART\_MENU)
-if not defined WIN\_LTR (echo !L\_ERR\_LTR! \& pause \& goto :OPT\_DISKPART\_MENU)
-if "%IS\_WINPE%"=="1" if /i "!EFI\_LTR!"=="X" (echo !L\_ERR\_XDRV! \& pause \& goto :OPT\_DISKPART\_MENU)
-if "%IS\_WINPE%"=="1" if /i "!WIN\_LTR!"=="X" (echo !L\_ERR\_XDRV! \& pause \& goto :OPT\_DISKPART\_MENU)
-if /i "!EFI\_LTR!"=="!WIN\_LTR!" (echo !L\_ERR\_SAME\_LTR! \& pause \& goto :OPT\_DISKPART\_MENU)
-
-if "!READ\_ONLY!"=="0" (
-call :IS\_LETTER\_USED !EFI\_LTR! \_USED\_E
-if "!\_USED\_E!"=="1" (echo !L\_ERR\_USED! !EFI\_LTR!: \& pause \& goto :OPT\_DISKPART\_MENU)
-call :IS\_LETTER\_USED !WIN\_LTR! \_USED\_W
-if "!\_USED\_W!"=="1" (echo !L\_ERR\_USED! !WIN\_LTR!: \& pause \& goto :OPT\_DISKPART\_MENU)
-)
-
-(
-echo select disk !DP\_D!
-echo clean
-echo convert gpt
-echo create partition efi size=260
-echo format quick fs=fat32 label="System"
-echo assign letter=!EFI\_LTR!
-echo create partition msr size=16
-echo create partition primary
-echo format quick fs=ntfs label="Windows"
-echo assign letter=!WIN\_LTR!
-echo list volume
-echo exit
-) > "!DP\_SCRIPT!"
-
-:DP\_UEFI\_PROMPT
-echo.
-echo --- \[!L\_PREV\_HDR!] DiskPart Script for Disk !DP\_D! ---
-for /f "usebackq delims=" %%L in ("!DP\_SCRIPT!") do echo   diskpart^> %%L
-echo ----------------------------------------------------------------------------
-if defined CLIP\_MSG (echo   !CLIP\_MSG! \& set "CLIP\_MSG=")
-set "\_DP\_SUM=diskpart^> disk !DP\_D! ; clean ; gpt ; efi(260M !EFI\_LTR!:) ; win(!WIN\_LTR!:)"
-
-if "!READ\_ONLY!"=="1" (
-set "DP\_CONF="
-set /p "DP\_CONF=\[READ-ONLY] C=Copy script | A=Apply letters to settings | Enter=Back: "
-call :CLEAN\_INPUT DP\_CONF
-if /i "!DP\_CONF!"=="C" (
-call :COPY\_FILE "!DP\_SCRIPT!" "DiskPart UEFI Script"
-goto :DP\_UEFI\_PROMPT
-)
-if /i "!DP\_CONF!"=="A" (
-call :ANNOUNCE\_CMD \_DP\_SUM
-call :FINISH\_CMD \_DP\_SUM 0
-set "TARGET\_DRV=!WIN\_LTR!:"
-set "BOOT\_DRV=!EFI\_LTR!:"
-set "FW\_MODE=UEFI"
-set "DO\_BCD=Y"
-set "KEEP\_DEF=N"
-set "WTG\_MODE=N"
-set "BCD\_STORE="
-echo \[READ-ONLY] Applied Target=!TARGET\_DRV! Boot=!BOOT\_DRV! \[UEFI] to settings.
-pause
-)
-del /f /q "!DP\_SCRIPT!" >nul 2>\&1
-goto :OPT\_DISKPART\_MENU
-)
-
-set "DP\_CONF="
-set /p "DP\_CONF=Type CLEAN!DP\_D! to run, or C to copy script \[empty cancels]: "
-call :CLEAN\_INPUT DP\_CONF
-if /i "!DP\_CONF!"=="C" (
-call :COPY\_FILE "!DP\_SCRIPT!" "DiskPart UEFI Script"
-goto :DP\_UEFI\_PROMPT
-)
-if /i not "!DP\_CONF!"=="CLEAN!DP\_D!" (
-del /f /q "!DP\_SCRIPT!" >nul 2>\&1
-goto :OPT\_DISKPART\_MENU
-)
-
-call :ANNOUNCE\_CMD \_DP\_SUM
-echo.
-diskpart /s "!DP\_SCRIPT!"
-set "DP\_RC=!ERRORLEVEL!"
-del /f /q "!DP\_SCRIPT!" >nul 2>\&1
-call :FINISH\_CMD \_DP\_SUM !DP\_RC!
-
-if "!DP\_RC!"=="0" (
-set "TARGET\_DRV=!WIN\_LTR!:"
-set "BOOT\_DRV=!EFI\_LTR!:"
-set "FW\_MODE=UEFI"
-set "DO\_BCD=Y"
-set "KEEP\_DEF=N"
-set "WTG\_MODE=N"
-set "BCD\_STORE="
-echo.
-echo \[OK] Target=!TARGET\_DRV! Boot=!BOOT\_DRV! \[UEFI]
-) else (
-echo.
-echo \[ERROR] DiskPart Code !DP\_RC!
-)
-pause
-goto :OPT\_DISKPART\_MENU
-
-:DP\_AUTO\_MBR
-cls
-echo ============================================================================
-echo  !L\_WARN\_WIPE!
-echo ============================================================================
-call :RUN\_DP OVERVIEW
-echo ----------------------------------------------------------------------------
-set "DP\_D="
-set /p "DP\_D=!L\_P\_DISKNUM! "
-call :CLEAN\_INPUT DP\_D
-if not defined DP\_D goto :OPT\_DISKPART\_MENU
-call :IS\_NUM DP\_D \_D\_OK
-if "!\_D\_OK!"=="0" (echo !L\_ERR\_NUM! \& pause \& goto :OPT\_DISKPART\_MENU)
-
-if "!IS\_ADMIN!"=="1" (
-echo.
-echo --- Current Details and Partitions on Disk !DP\_D! ---
-call :RUN\_DP PARTS !DP\_D!
-echo ----------------------------------------------------------------------------
-if "%IS\_WINPE%"=="0" echo !L\_WARN\_NOT\_OSDISK! \[Active OS: %SystemDrive%]
-echo.
-)
-
-set "WIN\_LTR=W"
-set "IN\_WL="
-set /p "IN\_WL=!L\_P\_WINLTR! \[W]: "
-call :CLEAN\_INPUT IN\_WL
-if defined IN\_WL set "WIN\_LTR=!IN\_WL!"
-call :NORM\_LETTER WIN\_LTR
-if not defined WIN\_LTR (echo !L\_ERR\_LTR! \& pause \& goto :OPT\_DISKPART\_MENU)
-if "%IS\_WINPE%"=="1" if /i "!WIN\_LTR!"=="X" (echo !L\_ERR\_XDRV! \& pause \& goto :OPT\_DISKPART\_MENU)
-
-if "!READ\_ONLY!"=="0" (
-call :IS\_LETTER\_USED !WIN\_LTR! \_USED\_W
-if "!\_USED\_W!"=="1" (echo !L\_ERR\_USED! !WIN\_LTR!: \& pause \& goto :OPT\_DISKPART\_MENU)
-)
-
-(
-echo select disk !DP\_D!
-echo clean
-echo convert mbr
-echo create partition primary
-echo format quick fs=ntfs label="Windows"
-echo active
-echo assign letter=!WIN\_LTR!
-echo list volume
-echo exit
-) > "!DP\_SCRIPT!"
-
-:DP\_MBR\_PROMPT
-echo.
-echo --- \[!L\_PREV\_HDR!] DiskPart Script for Disk !DP\_D! ---
-for /f "usebackq delims=" %%L in ("!DP\_SCRIPT!") do echo   diskpart^> %%L
-echo ----------------------------------------------------------------------------
-if defined CLIP\_MSG (echo   !CLIP\_MSG! \& set "CLIP\_MSG=")
-set "\_DP\_SUM=diskpart^> disk !DP\_D! ; clean ; mbr ; primary active(!WIN\_LTR!:)"
-
-if "!READ\_ONLY!"=="1" (
-set "DP\_CONF="
-set /p "DP\_CONF=\[READ-ONLY] C=Copy script | A=Apply letter to settings | Enter=Back: "
-call :CLEAN\_INPUT DP\_CONF
-if /i "!DP\_CONF!"=="C" (
-call :COPY\_FILE "!DP\_SCRIPT!" "DiskPart MBR Script"
-goto :DP\_MBR\_PROMPT
-)
-if /i "!DP\_CONF!"=="A" (
-call :ANNOUNCE\_CMD \_DP\_SUM
-call :FINISH\_CMD \_DP\_SUM 0
-set "TARGET\_DRV=!WIN\_LTR!:"
-set "BOOT\_DRV=!WIN\_LTR!:"
-set "FW\_MODE=BIOS"
-set "DO\_BCD=Y"
-set "KEEP\_DEF=N"
-set "WTG\_MODE=N"
-set "BCD\_STORE="
-echo \[READ-ONLY] Applied Target=!TARGET\_DRV! Boot=!BOOT\_DRV! \[BIOS] to settings.
-pause
-)
-del /f /q "!DP\_SCRIPT!" >nul 2>\&1
-goto :OPT\_DISKPART\_MENU
-)
-
-set "DP\_CONF="
-set /p "DP\_CONF=Type CLEAN!DP\_D! to run, or C to copy script \[empty cancels]: "
-call :CLEAN\_INPUT DP\_CONF
-if /i "!DP\_CONF!"=="C" (
-call :COPY\_FILE "!DP\_SCRIPT!" "DiskPart MBR Script"
-goto :DP\_MBR\_PROMPT
-)
-if /i not "!DP\_CONF!"=="CLEAN!DP\_D!" (
-del /f /q "!DP\_SCRIPT!" >nul 2>\&1
-goto :OPT\_DISKPART\_MENU
-)
-
-call :ANNOUNCE\_CMD \_DP\_SUM
-echo.
-diskpart /s "!DP\_SCRIPT!"
-set "DP\_RC=!ERRORLEVEL!"
-del /f /q "!DP\_SCRIPT!" >nul 2>\&1
-call :FINISH\_CMD \_DP\_SUM !DP\_RC!
-
-if "!DP\_RC!"=="0" (
-set "TARGET\_DRV=!WIN\_LTR!:"
-set "BOOT\_DRV=!WIN\_LTR!:"
-set "FW\_MODE=BIOS"
-set "DO\_BCD=Y"
-set "KEEP\_DEF=N"
-set "WTG\_MODE=N"
-set "BCD\_STORE="
-echo.
-echo \[OK] Target=!TARGET\_DRV! Boot=!BOOT\_DRV! \[BIOS]
-) else (
-echo.
-echo \[ERROR] DiskPart Code !DP\_RC!
-)
-pause
-goto :OPT\_DISKPART\_MENU
-
-:DP\_FORMAT\_VOL
-cls
-echo ============================================================================
-echo  \[3-4] !L\_DP4!
-echo ============================================================================
-call :RUN\_DP VOL
-echo ----------------------------------------------------------------------------
-set "DP\_V="
-set /p "DP\_V=!L\_P\_VOLNUM! "
-call :CLEAN\_INPUT DP\_V
-if not defined DP\_V goto :OPT\_DISKPART\_MENU
-call :IS\_NUM DP\_V \_V\_OK
-if "!\_V\_OK!"=="0" (echo !L\_ERR\_NUM! \& pause \& goto :OPT\_DISKPART\_MENU)
-
-if "!IS\_ADMIN!"=="1" (
-echo.
-call :RUN\_DP VDETAIL !DP\_V!
-echo ----------------------------------------------------------------------------
-)
-if defined IMG\_PATH echo \[CHECK] Image Drive: !IMG\_PATH:\~0,2!
-if "%IS\_WINPE%"=="0" echo \[CHECK] Active OS: %SystemDrive%
-echo.
-
-set "FMT\_LBL=Windows"
-set "IN\_LBL="
-set /p "IN\_LBL=Volume label \[A-Z 0-9 \_ -, NONE for blank, Enter=Windows]: "
-call :CLEAN\_INPUT IN\_LBL
-if /i "!IN\_LBL!"=="NONE" (
-set "FMT\_LBL="
-) else if defined IN\_LBL (
-call :IS\_SAFE\_LABEL IN\_LBL \_LBL\_OK
-if "!\_LBL\_OK!"=="1" (
-set "FMT\_LBL=!IN\_LBL!"
-) else (
-echo \[ERROR] Invalid label characters \[use A-Z, 0-9, \_, -, space, max 32 chars].
-pause
-goto :OPT\_DISKPART\_MENU
-)
-)
-
-(
-echo select volume !DP\_V!
-if defined FMT\_LBL (
-echo format quick fs=ntfs label="!FMT\_LBL!"
-) else (
-echo format quick fs=ntfs
-)
-echo exit
-) > "!DP\_SCRIPT!"
-
-:DP\_FMT\_PROMPT
-echo.
-echo --- \[!L\_PREV\_HDR!] DiskPart Script ---
-for /f "usebackq delims=" %%L in ("!DP\_SCRIPT!") do echo   diskpart^> %%L
-echo ----------------------------------------------------------------------------
-if defined CLIP\_MSG (echo   !CLIP\_MSG! \& set "CLIP\_MSG=")
-set "\_DP\_SUM=diskpart^> select volume !DP\_V! ; format quick fs=ntfs"
-if defined FMT\_LBL set "\_DP\_SUM=!\_DP\_SUM! label="!FMT\_LBL!""
-
-if "!READ\_ONLY!"=="1" (
-set "DP\_CONF="
-set /p "DP\_CONF=\[READ-ONLY] C=Copy script | Enter=Back: "
-call :CLEAN\_INPUT DP\_CONF
-if /i "!DP\_CONF!"=="C" (
-call :COPY\_FILE "!DP\_SCRIPT!" "DiskPart Format Script"
-goto :DP\_FMT\_PROMPT
-)
-call :ANNOUNCE\_CMD \_DP\_SUM
-call :FINISH\_CMD \_DP\_SUM 0
-del /f /q "!DP\_SCRIPT!" >nul 2>\&1
-goto :OPT\_DISKPART\_MENU
-)
-
-set "DP\_CONF="
-set /p "DP\_CONF=Type FORMAT!DP\_V! to run, or C to copy script \[empty cancels]: "
-call :CLEAN\_INPUT DP\_CONF
-if /i "!DP\_CONF!"=="C" (
-call :COPY\_FILE "!DP\_SCRIPT!" "DiskPart Format Script"
-goto :DP\_FMT\_PROMPT
-)
-if /i not "!DP\_CONF!"=="FORMAT!DP\_V!" (
-del /f /q "!DP\_SCRIPT!" >nul 2>\&1
-goto :OPT\_DISKPART\_MENU
-)
-
-call :ANNOUNCE\_CMD \_DP\_SUM
-diskpart /s "!DP\_SCRIPT!"
-set "DP\_RC=!ERRORLEVEL!"
-del /f /q "!DP\_SCRIPT!" >nul 2>\&1
-call :FINISH\_CMD \_DP\_SUM !DP\_RC!
-pause
-goto :OPT\_DISKPART\_MENU
-
-:DP\_ASSIGN\_EFI
-cls
-echo ============================================================================
-echo  \[3-5] !L\_DP5!
-echo ============================================================================
-call :RUN\_DP DISK
-echo ----------------------------------------------------------------------------
-set "DP\_D="
-set /p "DP\_D=!L\_P\_DISKNUM! "
-call :CLEAN\_INPUT DP\_D
-if not defined DP\_D goto :OPT\_DISKPART\_MENU
-call :IS\_NUM DP\_D \_D\_OK
-if "!\_D\_OK!"=="0" (echo !L\_ERR\_NUM! \& pause \& goto :OPT\_DISKPART\_MENU)
-
-if "!IS\_ADMIN!"=="1" (
-echo ----------------------------------------------------------------------------
-call :RUN\_DP PARTS\_ONLY !DP\_D!
-echo ----------------------------------------------------------------------------
-)
-set "DP\_P="
-set /p "DP\_P=!L\_P\_PARTNUM! "
-call :CLEAN\_INPUT DP\_P
-if not defined DP\_P goto :OPT\_DISKPART\_MENU
-call :IS\_NUM DP\_P \_P\_OK
-if "!\_P\_OK!"=="0" (echo !L\_ERR\_NUM! \& pause \& goto :OPT\_DISKPART\_MENU)
-
-set "EFI\_LTR=S"
-set "IN\_EL="
-set /p "IN\_EL=!L\_P\_EFILTR! \[S]: "
-call :CLEAN\_INPUT IN\_EL
-if defined IN\_EL set "EFI\_LTR=!IN\_EL!"
-call :NORM\_LETTER EFI\_LTR
-if not defined EFI\_LTR (echo !L\_ERR\_LTR! \& pause \& goto :OPT\_DISKPART\_MENU)
-if "%IS\_WINPE%"=="1" if /i "!EFI\_LTR!"=="X" (echo !L\_ERR\_XDRV! \& pause \& goto :OPT\_DISKPART\_MENU)
-if "!READ\_ONLY!"=="0" (
-call :IS\_LETTER\_USED !EFI\_LTR! \_USED\_E
-if "!\_USED\_E!"=="1" (echo !L\_ERR\_USED! !EFI\_LTR!: \& pause \& goto :OPT\_DISKPART\_MENU)
-)
-
-(
-echo select disk !DP\_D!
-echo select partition !DP\_P!
-echo assign letter=!EFI\_LTR!
-echo exit
-) > "!DP\_SCRIPT!"
-
-set "\_DP\_SUM=diskpart^> disk !DP\_D! ; partition !DP\_P! ; assign letter=!EFI\_LTR!"
-if "!READ\_ONLY!"=="1" (
-call :ANNOUNCE\_CMD \_DP\_SUM
-call :FINISH\_CMD \_DP\_SUM 0
-call :COPY\_FILE "!DP\_SCRIPT!" "DiskPart Assign Script"
-del /f /q "!DP\_SCRIPT!" >nul 2>\&1
-set "BOOT\_DRV=!EFI\_LTR!:"
-set "FW\_MODE=UEFI"
-set "DO\_BCD=Y"
-echo \[READ-ONLY] !CLIP\_MSG!
-echo \[READ-ONLY] Set Boot Drive = !EFI\_LTR!: \[UEFI] in settings.
-set "CLIP\_MSG="
-pause
-goto :OPT\_DISKPART\_MENU
-)
-
-call :ANNOUNCE\_CMD \_DP\_SUM
-diskpart /s "!DP\_SCRIPT!"
-set "DP\_RC=!ERRORLEVEL!"
-del /f /q "!DP\_SCRIPT!" >nul 2>\&1
-call :FINISH\_CMD \_DP\_SUM !DP\_RC!
-
-if "!DP\_RC!"=="0" (
-set "BOOT\_DRV=!EFI\_LTR!:"
-set "FW\_MODE=UEFI"
-set "DO\_BCD=Y"
-if exist "!EFI\_LTR!:\\EFI\\Microsoft\\Boot\\BCD" (
-set "BCD\_STORE=!EFI\_LTR!:\\EFI\\Microsoft\\Boot\\BCD"
-) else (
-set "BCD\_STORE="
-)
-echo \[OK] EFI = !EFI\_LTR!:
-)
-pause
-goto :OPT\_DISKPART\_MENU
-
-:DP\_REMOVE\_LTR
-cls
-echo ============================================================================
-echo  \[3-6] !L\_DP6!
-echo ============================================================================
-call :RUN\_DP VOL
-echo ----------------------------------------------------------------------------
-set "RM\_LTR="
-set /p "RM\_LTR=!L\_P\_DRV! "
-call :CLEAN\_INPUT RM\_LTR
-if not defined RM\_LTR goto :OPT\_DISKPART\_MENU
-call :NORM\_LETTER RM\_LTR
-if not defined RM\_LTR (echo !L\_ERR\_LTR! \& pause \& goto :OPT\_DISKPART\_MENU)
-if "%IS\_WINPE%"=="0" if /i "!RM\_LTR!:"=="%SystemDrive%" (echo !L\_ERR\_SYSDRV! \& pause \& goto :OPT\_DISKPART\_MENU)
-if "%IS\_WINPE%"=="1" if /i "!RM\_LTR!"=="X" (echo !L\_ERR\_XDRV! \& pause \& goto :OPT\_DISKPART\_MENU)
-
-(
-echo select volume !RM\_LTR!
-echo remove letter=!RM\_LTR!
-echo exit
-) > "!DP\_SCRIPT!"
-
-set "\_DP\_SUM=diskpart^> select volume !RM\_LTR! ; remove letter=!RM\_LTR!"
-if "!READ\_ONLY!"=="1" (
-call :ANNOUNCE\_CMD \_DP\_SUM
-call :FINISH\_CMD \_DP\_SUM 0
-call :COPY\_FILE "!DP\_SCRIPT!" "DiskPart Remove Letter Script"
-del /f /q "!DP\_SCRIPT!" >nul 2>\&1
-echo \[READ-ONLY] !CLIP\_MSG!
-set "CLIP\_MSG="
-pause
-goto :OPT\_DISKPART\_MENU
-)
-
-call :ANNOUNCE\_CMD \_DP\_SUM
-diskpart /s "!DP\_SCRIPT!"
-set "DP\_RC=!ERRORLEVEL!"
-del /f /q "!DP\_SCRIPT!" >nul 2>\&1
-call :FINISH\_CMD \_DP\_SUM !DP\_RC!
-
-if "!DP\_RC!"=="0" (
-if /i "!BOOT\_DRV!"=="!RM\_LTR!:" set "BOOT\_DRV=AUTO"
-if /i "!TARGET\_DRV!"=="!RM\_LTR!:" set "TARGET\_DRV="
-if defined BCD\_STORE if /i "!BCD\_STORE:\~0,2!"=="!RM\_LTR!:" set "BCD\_STORE="
-if defined IMG\_PATH if /i "!IMG\_PATH:\~0,2!"=="!RM\_LTR!:" (
-set "IMG\_PATH="
-set "IMG\_SRC\_NOTE="
-set "WIM\_INDEX="
-)
-if defined DRV\_DIR if /i "!DRV\_DIR:\~0,2!"=="!RM\_LTR!:" set "DRV\_DIR="
-if defined OOBE\_FIRSTLOGON if /i "!OOBE\_FIRSTLOGON:\~0,2!"=="!RM\_LTR!:" set "OOBE\_FIRSTLOGON="
-echo \[OK] Removed letter !RM\_LTR!: and invalidated referencing paths.
-)
-pause
-goto :OPT\_DISKPART\_MENU
-
-:: ============================================================================
-:: \[4] Target Drive, Bootloader and Install Options \[Preview + Copy + RO Toggle]
-:: ============================================================================
-:OPT\_TARGET\_BOOT
-call :BUILD\_INSTALL\_CMDS
-cls
-echo ============================================================================
-echo  \[4] !L\_M4!
-echo ============================================================================
-call :RUN\_DP VOL
-echo ----------------------------------------------------------------------------
-echo   Target \[!TARGET\_DRV!] ^| BCDBoot \[!DO\_BCD!] ^| Boot \[!BOOT\_DRV!] ^| FW \[!FW\_MODE!] ^| KeepDef \[!KEEP\_DEF!]
-echo   Compact \[!USE\_COMPACT!] ^| Verify \[!USE\_VERIFY!] ^| AutoBL Off \[!NO\_BITLOCKER!] ^| OOBE \[!SKIP\_OOBE!]
-echo ----------------------------------------------------------------------------
-echo   \[1] !L\_TB1! \[!TARGET\_DRV!]
-echo   \[2] !L\_TB2!
-echo   \[3] !L\_TB3! \[!USE\_COMPACT!]
-echo   \[4] !L\_TB4! \[!USE\_VERIFY!]
-echo   \[5] !L\_TB5! \[!NO\_BITLOCKER!]
-echo   \[6] !L\_TB6! \[!SKIP\_OOBE!]
-echo   \[7] !L\_TB7! \[!SHOW\_CMD\_DOCK!]
-echo   \[8] !L\_TB8! \[!READ\_ONLY!]
-echo   \[C] !L\_COPY\_PREV! \[C=Apply / CB=Boot]   ^|   \[0] !L\_BACK!
-echo ----------------------------------------------------------------------------
-echo   \[!L\_PREV\_HDR!]
-call :FMT\_TRUNC PREV\_APPLY \_PA 63
-echo    Apply: !\_PA!
-if defined PREV\_BCD (
-call :FMT\_TRUNC PREV\_BCD \_PB 63
-echo    Boot : !\_PB!
-) else (
-echo    Boot : \[Disabled]
-)
-if defined CLIP\_MSG (echo   !CLIP\_MSG! \& set "CLIP\_MSG=")
-echo ============================================================================
-set "TB\_SEL="
-set /p "TB\_SEL=!L\_P\_OPT! "
-call :CLEAN\_INPUT TB\_SEL
-
-if "!TB\_SEL!"=="1" goto :TB\_SET\_TARGET
-if "!TB\_SEL!"=="2" goto :TB\_SET\_BOOT
-if "!TB\_SEL!"=="3" (if "!USE\_COMPACT!"=="N" (set "USE\_COMPACT=Y") else (set "USE\_COMPACT=N") \& goto :OPT\_TARGET\_BOOT)
-if "!TB\_SEL!"=="4" (if "!USE\_VERIFY!"=="N" (set "USE\_VERIFY=Y") else (set "USE\_VERIFY=N") \& goto :OPT\_TARGET\_BOOT)
-if "!TB\_SEL!"=="5" (if "!NO\_BITLOCKER!"=="Y" (set "NO\_BITLOCKER=N") else (set "NO\_BITLOCKER=Y") \& goto :OPT\_TARGET\_BOOT)
-if "!TB\_SEL!"=="6" (if "!SKIP\_OOBE!"=="Y" (set "SKIP\_OOBE=N") else (set "SKIP\_OOBE=Y") \& goto :OPT\_TARGET\_BOOT)
-if "!TB\_SEL!"=="7" (if "!SHOW\_CMD\_DOCK!"=="Y" (set "SHOW\_CMD\_DOCK=N") else (set "SHOW\_CMD\_DOCK=Y") \& goto :OPT\_TARGET\_BOOT)
-if "!TB\_SEL!"=="8" (
-if "!IS\_ADMIN!"=="0" (
-set "CLIP\_MSG=\[LOCKED] !L\_RO\_NOADMIN\_LOCK!"
-) else (
-if "!READ\_ONLY!"=="0" (set "READ\_ONLY=1") else (set "READ\_ONLY=0")
-call :UPDATE\_TITLE
-)
-goto :OPT\_TARGET\_BOOT
-)
-if /i "!TB\_SEL!"=="C" (call :COPY\_SINGLE\_VAR PREV\_APPLY "Apply-Image" \& goto :OPT\_TARGET\_BOOT)
-if /i "!TB\_SEL!"=="CB" (
-if defined PREV\_BCD (call :COPY\_SINGLE\_VAR PREV\_BCD "BCDBoot") else (set "CLIP\_MSG=\[INFO] BCDBoot is disabled.")
-goto :OPT\_TARGET\_BOOT
-)
-if "!TB\_SEL!"=="0" goto :MAIN\_MENU
-goto :OPT\_TARGET\_BOOT
-
-:TB\_SET\_TARGET
-echo.
-set "IN\_TGT="
-set /p "IN\_TGT=!L\_P\_DRV! "
-call :CLEAN\_INPUT IN\_TGT
-if not defined IN\_TGT goto :OPT\_TARGET\_BOOT
-call :NORM\_DRIVE IN\_TGT
-if not defined IN\_TGT (echo !L\_ERR\_LTR! \& pause \& goto :OPT\_TARGET\_BOOT)
-if "%IS\_WINPE%"=="1" if /i "!IN\_TGT!"=="X:" (echo !L\_ERR\_XDRV! \& pause \& goto :OPT\_TARGET\_BOOT)
-if "%IS\_WINPE%"=="0" if /i "!IN\_TGT!"=="%SystemDrive%" (echo !L\_ERR\_SYSDRV! \& pause \& goto :OPT\_TARGET\_BOOT)
-if not exist "!IN\_TGT!" (
-if "!READ\_ONLY!"=="1" (
-echo \[READ-ONLY] !L\_RO\_ALLOW\_PATH!
-) else (
-echo !L\_ERR\_NOTFOUND! !IN\_TGT!  
-pause
-goto :OPT\_TARGET\_BOOT
-)
-)
-set "TARGET\_DRV=!IN\_TGT!"
-goto :OPT\_TARGET\_BOOT
-
-:TB\_SET\_BOOT
-echo.
-set "IN\_BCD="
-set /p "IN\_BCD=Run BCDBoot \[Y/N, current !DO\_BCD!]: "
-call :CLEAN\_INPUT IN\_BCD
-if /i "!IN\_BCD!"=="Y" set "DO\_BCD=Y"
-if /i "!IN\_BCD!"=="N" set "DO\_BCD=N"
-if /i not "!DO\_BCD!"=="Y" goto :OPT\_TARGET\_BOOT
-
-echo.
-set "IN\_BOOT="
-set /p "IN\_BOOT=Boot/EFI Drive \[e.g. S or AUTO, current !BOOT\_DRV!]: "
-call :CLEAN\_INPUT IN\_BOOT
-if defined IN\_BOOT (
-if /i "!IN\_BOOT!"=="AUTO" (
-set "BOOT\_DRV=AUTO"
-) else (
-call :NORM\_DRIVE IN\_BOOT
-if not defined IN\_BOOT (echo !L\_ERR\_LTR! \& pause \& goto :OPT\_TARGET\_BOOT)
-if "%IS\_WINPE%"=="1" if /i "!IN\_BOOT!"=="X:" (echo !L\_ERR\_XDRV! \& pause \& goto :OPT\_TARGET\_BOOT)
-if not exist "!IN\_BOOT!" (
-if "!READ\_ONLY!"=="1" (
-echo \[READ-ONLY] !L\_RO\_ALLOW\_PATH!
-) else (
-echo !L\_ERR\_NOTFOUND! !IN\_BOOT!  
-pause
-goto :OPT\_TARGET\_BOOT
-)
-)
-set "BOOT\_DRV=!IN\_BOOT!"
-)
-)
-if /i not "!BOOT\_DRV!"=="AUTO" (
-echo.
-set "IN\_FW="
-set /p "IN\_FW=Firmware \[1=ALL, 2=UEFI, 3=BIOS, current !FW\_MODE!]: "
-call :CLEAN\_INPUT IN\_FW
-if "!IN\_FW!"=="1" set "FW\_MODE=ALL"
-if "!IN\_FW!"=="2" set "FW\_MODE=UEFI"
-if "!IN\_FW!"=="3" set "FW\_MODE=BIOS"
-)
-echo.
-set "IN\_KD="
-set /p "IN\_KD=Keep existing default boot order /d \[Y/N, current !KEEP\_DEF!]: "
-call :CLEAN\_INPUT IN\_KD
-if /i "!IN\_KD!"=="Y" set "KEEP\_DEF=Y"
-if /i "!IN\_KD!"=="N" set "KEEP\_DEF=N"
-goto :OPT\_TARGET\_BOOT
-
-:: ============================================================================
-:: \[5] DISM Driver Export and Inject Tools \[Preview + Copy]
-:: ============================================================================
-:OPT\_DRIVER\_MENU
-call :BUILD\_INSTALL\_CMDS
-cls
-echo ============================================================================
-echo  \[5] !L\_M5!
-echo ============================================================================
-echo   !L\_S\_DRV! : !DRV\_DIR!  ^|  /ForceUnsigned: \[!DRV\_UNSIGNED!]
-echo   !L\_NOTE\_26H2\_DRV!
-echo ----------------------------------------------------------------------------
-echo   \[1] !L\_DR1!
-echo   \[2] !L\_DR2!
-echo   \[3] !L\_DR3!
-echo   \[4] !L\_DR4!
-echo   \[5] !L\_DR5!
-echo   \[6] !L\_DR6!
-echo   \[7] !L\_DR7! \[!DRV\_UNSIGNED!]
-echo   \[C] !L\_COPY\_PREV!   ^|   \[0] !L\_BACK!
-echo ----------------------------------------------------------------------------
-echo   \[!L\_PREV\_HDR!]
-if defined PREV\_DRV (
-call :FMT\_TRUNC PREV\_DRV \_PD 63
-echo    Drv  : !\_PD!
-) else (
-echo    Drv  : \[None - set folder in Option 6 to auto-inject on install]
-)
-if defined CLIP\_MSG (echo   !CLIP\_MSG! \& set "CLIP\_MSG=")
-echo ============================================================================
-set "DRV\_SEL="
-set /p "DRV\_SEL=!L\_P\_OPT! "
-call :CLEAN\_INPUT DRV\_SEL
-
-if "!DRV\_SEL!"=="1" goto :DRV\_EXPORT\_ONLINE
-if "!DRV\_SEL!"=="2" goto :DRV\_EXPORT\_OFFLINE
-if "!DRV\_SEL!"=="3" goto :DRV\_EXPORT\_IMAGE
-if "!DRV\_SEL!"=="4" goto :DRV\_INJECT\_NOW
-if "!DRV\_SEL!"=="5" goto :DRV\_LIST\_INSTALLED
-if "!DRV\_SEL!"=="6" goto :DRV\_SET\_AUTODIR
-if "!DRV\_SEL!"=="7" (if "!DRV\_UNSIGNED!"=="N" (set "DRV\_UNSIGNED=Y") else (set "DRV\_UNSIGNED=N") \& goto :OPT\_DRIVER\_MENU)
-if /i "!DRV\_SEL!"=="C" (
-if defined PREV\_DRV (call :COPY\_SINGLE\_VAR PREV\_DRV "Add-Driver") else (set "CLIP\_MSG=\[INFO] Driver folder not set.")
-goto :OPT\_DRIVER\_MENU
-)
-if "!DRV\_SEL!"=="0" goto :MAIN\_MENU
-goto :OPT\_DRIVER\_MENU
-
-:DRV\_EXPORT\_ONLINE
-cls
-echo ============================================================================
-echo  \[5-1] !L\_DR1!
-echo ============================================================================
-if "%IS\_WINPE%"=="1" (
-echo \[INFO] Not available in WinPE. Use \[2] Offline Windows Drive instead.
-pause
-goto :OPT\_DRIVER\_MENU
-)
-set "DEF\_DRV\_OUT=%\~d0\\ExportedDrivers"
-set "DRV\_OUT="
-set /p "DRV\_OUT=!L\_P\_OUT\_DIR! \[!DEF\_DRV\_OUT!]: "
-call :CLEAN\_INPUT DRV\_OUT
-if not defined DRV\_OUT set "DRV\_OUT=!DEF\_DRV\_OUT!"
-if "!DRV\_OUT:\~-1!"=="" set "DRV\_OUT=!DRV\_OUT:\~0,-1!"
-if "!READ\_ONLY!"=="0" (
-if not exist "!DRV\_OUT!" mkdir "!DRV\_OUT!" >nul 2>\&1
-if not exist "!DRV\_OUT!" (echo \[ERROR] mkdir failed \& pause \& goto :OPT\_DRIVER\_MENU)
-)
-set "\_RUN\_CMD=dism /Online /Export-Driver /Destination:"!DRV\_OUT!""
-call :EXEC\_VAR \_RUN\_CMD
-if "!READ\_ONLY!"=="1" (pause \& goto :OPT\_DRIVER\_MENU)
-if "!\_EXEC\_RC!"=="0" (
-echo \[OK] !DRV\_OUT!
-call :PROMPT\_USE\_DRV\_DIR "!DRV\_OUT!"
-) else (
-echo \[ERROR] DISM failed \[Code: !\_EXEC\_RC!].
-pause
-)
-goto :OPT\_DRIVER\_MENU
-
-:DRV\_EXPORT\_OFFLINE
-cls
-echo ============================================================================
-echo  \[5-2] !L\_DR2!
-echo ============================================================================
-call :RUN\_DP VOL
-echo ----------------------------------------------------------------------------
-set "SRC\_OS="
-set /p "SRC\_OS=!L\_P\_WIN\_DRV! "
-call :CLEAN\_INPUT SRC\_OS
-if not defined SRC\_OS goto :OPT\_DRIVER\_MENU
-call :NORM\_DRIVE SRC\_OS
-if not defined SRC\_OS (echo !L\_ERR\_LTR! \& pause \& goto :OPT\_DRIVER\_MENU)
-if "%IS\_WINPE%"=="1" if /i "!SRC\_OS!"=="X:" (echo !L\_ERR\_XDRV! \& pause \& goto :OPT\_DRIVER\_MENU)
-if "!READ\_ONLY!"=="0" if not exist "!SRC\_OS!\\Windows\\System32" (echo !L\_ERR\_NOWIN! \& pause \& goto :OPT\_DRIVER\_MENU)
-
-set "DEF\_DRV\_OUT=!SRC\_OS!\\ExportedDrivers"
-if "%IS\_WINPE%"=="1" if /i not "%\~d0"=="X:" set "DEF\_DRV\_OUT=%\~d0\\ExportedDrivers"
-set "DRV\_OUT="
-set /p "DRV\_OUT=!L\_P\_OUT\_DIR! \[!DEF\_DRV\_OUT!]: "
-call :CLEAN\_INPUT DRV\_OUT
-if not defined DRV\_OUT set "DRV\_OUT=!DEF\_DRV\_OUT!"
-if "!DRV\_OUT:\~-1!"=="" set "DRV\_OUT=!DRV\_OUT:\~0,-1!"
-if "!READ\_ONLY!"=="0" (
-if not exist "!DRV\_OUT!" mkdir "!DRV\_OUT!" >nul 2>\&1
-if not exist "!DRV\_OUT!" (echo \[ERROR] mkdir failed \& pause \& goto :OPT\_DRIVER\_MENU)
-)
-
-set "\_IS\_LIVE=0"
-if "%IS\_WINPE%"=="0" if /i "!SRC\_OS!"=="%SystemDrive%" set "\_IS\_LIVE=1"
-if "!\_IS\_LIVE!"=="1" (
-set "\_RUN\_CMD=dism /Online /Export-Driver /Destination:"!DRV\_OUT!""
-) else (
-set "\_RUN\_CMD=dism /Image:!SRC\_OS!\\ /Export-Driver /Destination:"!DRV\_OUT!""
-)
-call :EXEC\_VAR \_RUN\_CMD
-if "!READ\_ONLY!"=="1" (pause \& goto :OPT\_DRIVER\_MENU)
-if "!\_EXEC\_RC!"=="0" (
-echo \[OK] !DRV\_OUT!
-call :PROMPT\_USE\_DRV\_DIR "!DRV\_OUT!"
-) else (
-echo \[ERROR] Code !\_EXEC\_RC!
-pause
-)
-goto :OPT\_DRIVER\_MENU
-
-:DRV\_EXPORT\_IMAGE
-cls
-echo ============================================================================
-echo  \[5-3] !L\_DR3!
-echo ============================================================================
-if defined IMG\_PATH echo Current: "!IMG\_PATH!"
-set "DRV\_SRC\_IN="
-set /p "DRV\_SRC\_IN=!L\_P\_PATH! \[Enter=Current]: "
-call :CLEAN\_INPUT DRV\_SRC\_IN
-if not defined DRV\_SRC\_IN (
-if defined IMG\_PATH (set "DRV\_SRC\_IN=!IMG\_PATH!") else (goto :OPT\_DRIVER\_MENU)
-)
-if "!READ\_ONLY!"=="0" if not exist "!DRV\_SRC\_IN!" (echo !L\_ERR\_NOTFOUND! \& pause \& goto :OPT\_DRIVER\_MENU)
-
-set "DRV\_EXT="
-for %%F in ("!DRV\_SRC\_IN!") do set "DRV\_EXT=%%\~xF"
-set "DRV\_IMG=!DRV\_SRC\_IN!"
-set "CLEAN\_ISO\_DIR="
-
-if /i "!DRV\_EXT!"==".iso" (
-if "!READ\_ONLY!"=="1" (
-call :FIND\_7Z
-if defined SEVENZ (
-set "\_RO\_ISO\_CMD="!SEVENZ!" x "!DRV\_SRC\_IN!" -o"D:\\ExportedDrivers" -y"
-) else (
-set "\_RO\_ISO\_CMD=7z.exe x "!DRV\_SRC\_IN!" -o"D:\\ExportedDrivers" -y"
-)
-call :ANNOUNCE\_CMD \_RO\_ISO\_CMD
-call :FINISH\_CMD \_RO\_ISO\_CMD 0
-echo \[READ-ONLY] Mount ISO first and pass its .wim/.esd path, or use the 7-Zip command above \[pushed to Dock].
-pause
-goto :OPT\_DRIVER\_MENU
-)
-call :FIND\_7Z
-if "%IS\_WINPE%"=="0" (
-set "ISO\_MNT="
-call :MOUNT\_ISO\_WIN "!DRV\_SRC\_IN!" ISO\_MNT
-if not defined ISO\_MNT (pause \& goto :OPT\_DRIVER\_MENU)
-set "DRV\_IMG="
-if exist "!ISO\_MNT!\\sources" call :PICK\_IMG\_IN\_FOLDER "!ISO\_MNT!\\sources" DRV\_IMG
-if not defined DRV\_IMG (
-dir /s /b "!ISO\_MNT!\*.inf" >nul 2>\&1
-if not errorlevel 1 (
-echo.
-echo \[INFO] Detected a Driver ISO \[contains .inf files directly on !ISO\_MNT!].
-echo   \[1] Copy all driver files from !ISO\_MNT!\\ to a local folder
-echo   \[2] Use mounted !ISO\_MNT!\\ directly as Auto-Inject Drivers Folder
-echo   \[0] Cancel
-set "DI\_ACT="
-set /p "DI\_ACT=Select \[1/2/0]: "
-call :CLEAN\_INPUT DI\_ACT
-if "!DI\_ACT!"=="2" (
-set "DRV\_DIR=!ISO\_MNT!"
-echo \[OK] Auto-Inject Drivers Folder set to: !DRV\_DIR!
-pause
-goto :OPT\_DRIVER\_MENU
-)
-if "!DI\_ACT!"=="1" (
-set "DEF\_DRV\_OUT=%\~d0\\ExportedDrivers"
-set "DRV\_OUT="
-set /p "DRV\_OUT=!L\_P\_OUT\_DIR! \[!DEF\_DRV\_OUT!]: "
-call :CLEAN\_INPUT DRV\_OUT
-if not defined DRV\_OUT set "DRV\_OUT=!DEF\_DRV\_OUT!"
-if "!DRV\_OUT:\~-1!"=="" set "DRV\_OUT=!DRV\_OUT:\~0,-1!"
-if not exist "!DRV\_OUT!" mkdir "!DRV\_OUT!" >nul 2>\&1
-if not exist "!DRV\_OUT!" (echo \[ERROR] mkdir failed \& pause \& goto :OPT\_DRIVER\_MENU)
-set "\_RUN\_CMD=xcopy "!ISO\_MNT!\*.*" "!DRV\_OUT!" /E /I /H /Y"
-call :ANNOUNCE\_CMD \_RUN\_CMD
-xcopy "!ISO\_MNT!\*.*" "!DRV\_OUT!" /E /I /H /Y >nul
-set "\_XC\_RC=!ERRORLEVEL!"
-call :FINISH\_CMD \_RUN\_CMD !\_XC\_RC!
-if "!\_XC\_RC!"=="0" (
-echo \[OK] Copied Driver ISO contents to: "!DRV\_OUT!"
-call :PROMPT\_USE\_DRV\_DIR "!DRV\_OUT!"
-) else (
-echo \[ERROR] Failed to copy files from !ISO\_MNT!\\ \[Code: !\_XC\_RC!].
-pause
-)
-)
-goto :OPT\_DRIVER\_MENU
-)
-echo \[ERROR] Neither \\sources\\install.\* nor .inf drivers found on !ISO\_MNT!.
-pause
-goto :OPT\_DRIVER\_MENU
-)
-) else (
-if not defined SEVENZ (
-set "IN\_7Z="
-set /p "IN\_7Z=7z.exe path: "
-call :CLEAN\_INPUT IN\_7Z
-if not defined IN\_7Z goto :OPT\_DRIVER\_MENU
-if not exist "!IN\_7Z!" (echo !L\_ERR\_NOTFOUND! \& pause \& goto :OPT\_DRIVER\_MENU)
-set "SEVENZ=!IN\_7Z!"
-)
-echo   \[1] Windows Setup ISO \[sources\\install.*]
-echo   \[2] Windows Setup ISO \[sources\\boot.wim]
-echo   \[3] Direct Driver ISO \[extract all contents to destination folder]
-set "ISO\_T="
-set /p "ISO\_T=Select \[1/2/3, default 1]: "
-call :CLEAN\_INPUT ISO\_T
-if "!ISO\_T!"=="3" (
-call :RUN\_DP VOL
-set "DRV\_OUT="
-set /p "DRV\_OUT=!L\_P\_OUT\_DIR! \[e.g. D:\\ExportedDrivers, NOT X:]: "
-call :CLEAN\_INPUT DRV\_OUT
-if not defined DRV\_OUT goto :OPT\_DRIVER\_MENU
-if "!DRV\_OUT:\~-1!"=="" set "DRV\_OUT=!DRV\_OUT:\~0,-1!"
-if /i "!DRV\_OUT:\~0,2!"=="X:" (echo !L\_ERR\_XDRV! \& pause \& goto :OPT\_DRIVER\_MENU)
-if not exist "!DRV\_OUT!" mkdir "!DRV\_OUT!" >nul 2>\&1
-if not exist "!DRV\_OUT!" (echo \[ERROR] mkdir failed \& pause \& goto :OPT\_DRIVER\_MENU)
-set "\_RUN\_CMD="!SEVENZ!" x "!DRV\_SRC\_IN!" -o"!DRV\_OUT!" -y"
-call :EXEC\_VAR \_RUN\_CMD
-if "!\_EXEC\_RC!"=="0" (
-echo \[OK] Extracted Driver ISO to: "!DRV\_OUT!"
-call :PROMPT\_USE\_DRV\_DIR "!DRV\_OUT!"
-) else (
-echo \[ERROR] 7-Zip extraction failed \[Code: !\_EXEC\_RC!].
-pause
-)
-goto :OPT\_DRIVER\_MENU
-)
-call :RUN\_DP VOL
-set "TMP\_I\_DRV="
-set /p "TMP\_I\_DRV=Temp NTFS drive \[NOT X:, e.g. D]: "
-call :CLEAN\_INPUT TMP\_I\_DRV
-call :NORM\_DRIVE TMP\_I\_DRV
-if not defined TMP\_I\_DRV goto :OPT\_DRIVER\_MENU
-if /i "!TMP\_I\_DRV!"=="X:" (echo !L\_ERR\_XDRV! \& pause \& goto :OPT\_DRIVER\_MENU)
-set "CLEAN\_ISO\_DIR=!TMP\_I\_DRV!\\DismIsoDrvTmp"
-if exist "!CLEAN\_ISO\_DIR!" rd /s /q "!CLEAN\_ISO\_DIR!" >nul 2>\&1
-mkdir "!CLEAN\_ISO\_DIR!" >nul 2>\&1
-if "!ISO\_T!"=="2" (
-set "\_RUN\_CMD="!SEVENZ!" e "!DRV\_SRC\_IN!" sources\\boot.wim -o"!CLEAN\_ISO\_DIR!" -y"
-) else (
-set "\_RUN\_CMD="!SEVENZ!" e "!DRV\_SRC\_IN!" sources\\install*.wim sources\\install\*.esd sources\\install\*.swm -o"!CLEAN\_ISO\_DIR!" -y"
-)
-call :EXEC\_VAR \_RUN\_CMD
-if not "!\_EXEC\_RC!"=="0" (
-rd /s /q "!CLEAN\_ISO\_DIR!" >nul 2>\&1
-pause
-goto :OPT\_DRIVER\_MENU
-)
-call :PICK\_IMG\_IN\_FOLDER "!CLEAN\_ISO\_DIR!" DRV\_IMG
-if not defined DRV\_IMG (
-echo !L\_ERR\_NOTFOUND!
-rd /s /q "!CLEAN\_ISO\_DIR!" >nul 2>\&1
-pause
-goto :OPT\_DRIVER\_MENU
-)
-)
-)
-
-for %%F in ("!DRV\_IMG!") do set "DRV\_IMG\_EXT=%%\~xF"
-if /i not "!DRV\_IMG\_EXT!"==".wim" if /i not "!DRV\_IMG\_EXT!"==".esd" if /i not "!DRV\_IMG\_EXT!"==".swm" (
-if defined CLEAN\_ISO\_DIR rd /s /q "!CLEAN\_ISO\_DIR!" >nul 2>\&1
-echo \[ERROR] Use .iso, .wim, .esd or .swm
-pause
-goto :OPT\_DRIVER\_MENU
-)
-
-if "!READ\_ONLY!"=="0" (
-set "\_RUN\_CMD=dism /Get-WimInfo /WimFile:"!DRV\_IMG!""
-call :EXEC\_VAR \_RUN\_CMD
-if not "!\_EXEC\_RC!"=="0" (
-if defined CLEAN\_ISO\_DIR rd /s /q "!CLEAN\_ISO\_DIR!" >nul 2>\&1
-pause
-goto :OPT\_DRIVER\_MENU
-)
-)
-
-set "DRV\_IDX="
-set /p "DRV\_IDX=!L\_P\_INDEX! "
-call :CLEAN\_INPUT DRV\_IDX
-if not defined DRV\_IDX (
-if defined CLEAN\_ISO\_DIR rd /s /q "!CLEAN\_ISO\_DIR!" >nul 2>\&1
-goto :OPT\_DRIVER\_MENU
-)
-call :IS\_NUM DRV\_IDX \_DI\_OK
-if "!\_DI\_OK!"=="0" (
-echo !L\_ERR\_NUM!
-if defined CLEAN\_ISO\_DIR rd /s /q "!CLEAN\_ISO\_DIR!" >nul 2>\&1
-pause
-goto :OPT\_DRIVER\_MENU
-)
-
-call :RUN\_DP VOL
-set "WORK\_DRV="
-set /p "WORK\_DRV=Temp NTFS drive for DISM Mount \[NOT FAT32/X:, e.g. D]: "
-call :CLEAN\_INPUT WORK\_DRV
-call :NORM\_DRIVE WORK\_DRV
-if not defined WORK\_DRV (
-if defined CLEAN\_ISO\_DIR rd /s /q "!CLEAN\_ISO\_DIR!" >nul 2>\&1
-goto :OPT\_DRIVER\_MENU
-)
-if "!READ\_ONLY!"=="0" if not exist "!WORK\_DRV!" (
-echo !L\_ERR\_NOTFOUND! !WORK\_DRV!  
-if defined CLEAN\_ISO\_DIR rd /s /q "!CLEAN\_ISO\_DIR!" >nul 2>\&1
-pause
-goto :OPT\_DRIVER\_MENU
-)
-if "%IS\_WINPE%"=="1" if /i "!WORK\_DRV!"=="X:" (
-echo !L\_ERR\_XDRV!
-if defined CLEAN\_ISO\_DIR rd /s /q "!CLEAN\_ISO\_DIR!" >nul 2>\&1
-pause
-goto :OPT\_DRIVER\_MENU
-)
-
-set "DEF\_DRV\_OUT=!WORK\_DRV!\\ExportedDrivers"
-set "DRV\_OUT="
-set /p "DRV\_OUT=!L\_P\_OUT\_DIR! \[!DEF\_DRV\_OUT!]: "
-call :CLEAN\_INPUT DRV\_OUT
-if not defined DRV\_OUT set "DRV\_OUT=!DEF\_DRV\_OUT!"
-if "!DRV\_OUT:\~-1!"=="" set "DRV\_OUT=!DRV\_OUT:\~0,-1!"
-
-set "WORK\_DIR=!WORK\_DRV!\\DismDrvWork"
-set "MNT\_DIR=!WORK\_DIR!\\Mount"
-
-if "!READ\_ONLY!"=="1" (
-set "\_RUN\_CMD=dism /Mount-Wim /WimFile:"!DRV\_IMG!" /Index:!DRV\_IDX! /MountDir:"!MNT\_DIR!" /ReadOnly"
-call :EXEC\_VAR \_RUN\_CMD
-set "\_RUN\_CMD=dism /Image:"!MNT\_DIR!" /Export-Driver /Destination:"!DRV\_OUT!""
-call :EXEC\_VAR \_RUN\_CMD
-set "\_RUN\_CMD=dism /Unmount-Wim /MountDir:"!MNT\_DIR!" /Discard"
-call :EXEC\_VAR \_RUN\_CMD
-pause
-goto :OPT\_DRIVER\_MENU
-)
-
-if not exist "!DRV\_OUT!" mkdir "!DRV\_OUT!" >nul 2>\&1
-if not exist "!DRV\_OUT!" (
-echo \[ERROR] Cannot create output folder: "!DRV\_OUT!"
-if defined CLEAN\_ISO\_DIR rd /s /q "!CLEAN\_ISO\_DIR!" >nul 2>\&1
-pause
-goto :OPT\_DRIVER\_MENU
-)
-
-set "TMP\_WIM="
-set "MNT\_WIM=!DRV\_IMG!"
-set "MNT\_IDX=!DRV\_IDX!"
-if not exist "!WORK\_DIR!" mkdir "!WORK\_DIR!" >nul 2>\&1
-if exist "!MNT\_DIR!\\Windows" (
-echo \[INFO] Cleaning up stale DISM mountpoint at "!MNT\_DIR!" ...
-dism /Unmount-Wim /MountDir:"!MNT\_DIR!" /Discard >nul 2>\&1
-)
-if exist "!MNT\_DIR!" rd /s /q "!MNT\_DIR!" >nul 2>\&1
-mkdir "!MNT\_DIR!" >nul 2>\&1
-
-if /i "!DRV\_IMG\_EXT!"==".esd" goto :DRV\_CONV\_TEMP\_WIM
-if /i "!DRV\_IMG\_EXT!"==".swm" goto :DRV\_CONV\_TEMP\_WIM
-goto :DRV\_DO\_MOUNT
-
-:DRV\_CONV\_TEMP\_WIM
-set "TMP\_WIM=!WORK\_DIR!\\temp\_index.wim"
-if exist "!TMP\_WIM!" del /f /q "!TMP\_WIM!" >nul 2>\&1
-set "DRV\_SWM="
-if /i "!DRV\_IMG\_EXT!"==".swm" (
-for %%F in ("!DRV\_IMG!") do set "\_SWM\_B=%%\~dpnF"
-set "DRV\_SWM=/SWMFile:"!\_SWM\_B!\*.swm""
-)
-set "\_RUN\_CMD=dism /Export-Image /SourceImageFile:"!DRV\_IMG!""
-if defined DRV\_SWM set "\_RUN\_CMD=!\_RUN\_CMD! !DRV\_SWM!"
-set "\_RUN\_CMD=!\_RUN\_CMD! /SourceIndex:!DRV\_IDX! /DestinationImageFile:"!TMP\_WIM!" /Compress:fast"
-call :EXEC\_VAR \_RUN\_CMD
-if not "!\_EXEC\_RC!"=="0" (
-if exist "!TMP\_WIM!" del /f /q "!TMP\_WIM!" >nul 2>\&1
-if defined CLEAN\_ISO\_DIR rd /s /q "!CLEAN\_ISO\_DIR!" >nul 2>\&1
-pause
-goto :OPT\_DRIVER\_MENU
-)
-set "MNT\_WIM=!TMP\_WIM!"
-set "MNT\_IDX=1"
-
-:DRV\_DO\_MOUNT
-set "\_RUN\_CMD=dism /Mount-Wim /WimFile:"!MNT\_WIM!" /Index:!MNT\_IDX! /MountDir:"!MNT\_DIR!" /ReadOnly"
-call :EXEC\_VAR \_RUN\_CMD
-if not "!\_EXEC\_RC!"=="0" (
-if exist "!TMP\_WIM!" del /f /q "!TMP\_WIM!" >nul 2>\&1
-if defined CLEAN\_ISO\_DIR rd /s /q "!CLEAN\_ISO\_DIR!" >nul 2>\&1
-pause
-goto :OPT\_DRIVER\_MENU
-)
-set "\_RUN\_CMD=dism /Image:"!MNT\_DIR!" /Export-Driver /Destination:"!DRV\_OUT!""
-call :EXEC\_VAR \_RUN\_CMD
-set "EXP\_RC=!\_EXEC\_RC!"
-
-set "\_RUN\_CMD=dism /Unmount-Wim /MountDir:"!MNT\_DIR!" /Discard"
-call :EXEC\_VAR \_RUN\_CMD
-if "!\_EXEC\_RC!"=="0" (
-rd /s /q "!MNT\_DIR!" >nul 2>\&1
-if defined TMP\_WIM if exist "!TMP\_WIM!" del /f /q "!TMP\_WIM!" >nul 2>\&1
-rd "!WORK\_DIR!" >nul 2>\&1
-) else (
-echo \[WARNING] Unmount failed. Run manually: dism /Unmount-Wim /MountDir:"!MNT\_DIR!" /Discard
-)
-if defined CLEAN\_ISO\_DIR if exist "!CLEAN\_ISO\_DIR!" rd /s /q "!CLEAN\_ISO\_DIR!" >nul 2>\&1
-if "!EXP\_RC!"=="0" (
-dir /s /b "!DRV\_OUT!\*.inf" >nul 2>\&1
-if errorlevel 1 (
-echo \[DONE] 0 OEM drivers found in this image.
-pause
-) else (
-echo \[OK] !DRV\_OUT!
-call :PROMPT\_USE\_DRV\_DIR "!DRV\_OUT!"
-)
-) else (
-echo \[ERROR] Code !EXP\_RC!
-pause
-)
-goto :OPT\_DRIVER\_MENU
-
-:DRV\_INJECT\_NOW
-cls
-echo ============================================================================
-echo  \[5-4] !L\_DR4!
-echo ============================================================================
-call :RUN\_DP VOL
-echo ----------------------------------------------------------------------------
-set "INJ\_TGT=!TARGET\_DRV!"
-set "IN\_ITGT="
-set /p "IN\_ITGT=!L\_P\_WIN\_DRV! \[!INJ\_TGT!]: "
-call :CLEAN\_INPUT IN\_ITGT
-if defined IN\_ITGT set "INJ\_TGT=!IN\_ITGT!"
-if not defined INJ\_TGT goto :OPT\_DRIVER\_MENU
-call :NORM\_DRIVE INJ\_TGT
-if not defined INJ\_TGT (echo !L\_ERR\_LTR! \& pause \& goto :OPT\_DRIVER\_MENU)
-if "%IS\_WINPE%"=="1" if /i "!INJ\_TGT!"=="X:" (echo !L\_ERR\_XDRV! \& pause \& goto :OPT\_DRIVER\_MENU)
-if "%IS\_WINPE%"=="0" if /i "!INJ\_TGT!"=="%SystemDrive%" (echo \[INFO] Offline Windows only. \& pause \& goto :OPT\_DRIVER\_MENU)
-if "!READ\_ONLY!"=="0" if not exist "!INJ\_TGT!\\Windows\\System32" (echo !L\_ERR\_NOWIN! \& pause \& goto :OPT\_DRIVER\_MENU)
-
-set "INJ\_SRC=!DRV\_DIR!"
-set "IN\_ISRC="
-set /p "IN\_ISRC=!L\_P\_PATH! \[!INJ\_SRC!]: "
-call :CLEAN\_INPUT IN\_ISRC
-if defined IN\_ISRC set "INJ\_SRC=!IN\_ISRC!"
-if not defined INJ\_SRC goto :OPT\_DRIVER\_MENU
-if "!INJ\_SRC:\~-1!"=="" set "INJ\_SRC=!INJ\_SRC:\~0,-1!"
-if "!READ\_ONLY!"=="0" if not exist "!INJ\_SRC!" (echo !L\_ERR\_NOTFOUND! \& pause \& goto :OPT\_DRIVER\_MENU)
-
-set "\_RUN\_CMD=dism /Image:!INJ\_TGT!\\ /Add-Driver /Driver:"!INJ\_SRC!" /Recurse"
-if "!DRV\_UNSIGNED!"=="Y" set "\_RUN\_CMD=!\_RUN\_CMD! /ForceUnsigned"
-call :EXEC\_VAR \_RUN\_CMD
-pause
-goto :OPT\_DRIVER\_MENU
-
-:DRV\_LIST\_INSTALLED
-cls
-echo ============================================================================
-echo  \[5-5] !L\_DR5!
-echo ============================================================================
-call :RUN\_DP VOL
-set "LST\_DRV=!TARGET\_DRV!"
-if not defined LST\_DRV if "%IS\_WINPE%"=="0" set "LST\_DRV=%SystemDrive%"
-set "IN\_LD="
-set /p "IN\_LD=!L\_P\_WIN\_DRV! \[!LST\_DRV!]: "
-call :CLEAN\_INPUT IN\_LD
-if defined IN\_LD set "LST\_DRV=!IN\_LD!"
-if not defined LST\_DRV goto :OPT\_DRIVER\_MENU
-call :NORM\_DRIVE LST\_DRV
-if not defined LST\_DRV goto :OPT\_DRIVER\_MENU
-if "%IS\_WINPE%"=="1" if /i "!LST\_DRV!"=="X:" (echo !L\_ERR\_XDRV! \& pause \& goto :OPT\_DRIVER\_MENU)
-
-set "\_IS\_LIVE=0"
-if "%IS\_WINPE%"=="0" if /i "!LST\_DRV!"=="%SystemDrive%" set "\_IS\_LIVE=1"
-if "!\_IS\_LIVE!"=="1" (
-set "\_RUN\_CMD=dism /Online /Get-Drivers /Format:Table"
-) else (
-set "\_RUN\_CMD=dism /Image:!LST\_DRV!\\ /Get-Drivers /Format:Table"
-)
-call :EXEC\_VAR \_RUN\_CMD
-pause
-goto :OPT\_DRIVER\_MENU
-
-:DRV\_SET\_AUTODIR
-cls
-echo ============================================================================
-echo  \[5-6] !L\_DR6!
-echo ============================================================================
-echo Current: !DRV\_DIR!
-set "IN\_AD="
-set /p "IN\_AD=!L\_P\_PATH! \[CLEAR to remove]: "
-call :CLEAN\_INPUT IN\_AD
-if not defined IN\_AD goto :OPT\_DRIVER\_MENU
-if /i "!IN\_AD!"=="CLEAR" (set "DRV\_DIR=" \& goto :OPT\_DRIVER\_MENU)
-if "!IN\_AD:\~-1!"=="" set "IN\_AD=!IN\_AD:\~0,-1!"
-if not exist "!IN\_AD!" (
-if "!READ\_ONLY!"=="1" (
-echo \[READ-ONLY] !L\_RO\_ALLOW\_PATH!
-pause
-) else (
-echo !L\_ERR\_NOTFOUND!
-pause
-goto :OPT\_DRIVER\_MENU
-)
-)
-set "DRV\_DIR=!IN\_AD!"
-goto :OPT\_DRIVER\_MENU
-
-:: ============================================================================
-:: \[6] BCD Boot Menu Manager \[Preview + Copy + GUID Whitelist Validation]
-:: ============================================================================
-:OPT\_BCD\_MENU
-call :AUTO\_DETECT\_BCD\_STORE
-call :BUILD\_BCD\_OPT
-call :BUILD\_INSTALL\_CMDS
-cls
-echo ============================================================================
-echo  \[6] !L\_M6!
-echo ============================================================================
-if defined BCD\_STORE (
-echo   BCD Store : !BCD\_STORE!
-) else (
-echo   BCD Store : \[Default / Local]
-)
-echo ----------------------------------------------------------------------------
-echo   \[1] !L\_BC1!
-echo   \[2] !L\_BC2!
-echo   \[3] !L\_BC3!
-echo   \[4] !L\_BC4!
-echo   \[5] !L\_BC5!
-echo   \[6] !L\_BC6!
-echo   \[C] !L\_COPY\_PREV! \[C=BCDBoot / CE=BCDEdit]   ^|   \[0] !L\_BACK!
-echo ----------------------------------------------------------------------------
-echo   \[!L\_PREV\_HDR!]
-set "\_P\_BCDE=bcdedit /enum osloader"
-if defined BCD\_OPT set "\_P\_BCDE=bcdedit !BCD\_OPT! /enum osloader"
-call :FMT\_TRUNC \_P\_BCDE \_PE 63
-echo    Edit : !\_PE!
-if defined PREV\_BCD (
-call :FMT\_TRUNC PREV\_BCD \_PB 63
-echo    Boot : !\_PB!
-) else (
-echo    Boot : \[BCDBoot Disabled in Menu 4]
-)
-if defined CLIP\_MSG (echo   !CLIP\_MSG! \& set "CLIP\_MSG=")
-echo ============================================================================
-set "BCD\_SEL="
-set /p "BCD\_SEL=!L\_P\_OPT! "
-call :CLEAN\_INPUT BCD\_SEL
-
-if "!BCD\_SEL!"=="1" goto :BCD\_ADD\_WIN
-if "!BCD\_SEL!"=="2" goto :BCD\_VIEW
-if "!BCD\_SEL!"=="3" goto :BCD\_DEFAULT\_TIME
-if "!BCD\_SEL!"=="4" goto :BCD\_RENAME
-if "!BCD\_SEL!"=="5" goto :BCD\_DELETE
-if "!BCD\_SEL!"=="6" goto :BCD\_SET\_STORE
-if /i "!BCD\_SEL!"=="C" (
-if defined PREV\_BCD (call :COPY\_SINGLE\_VAR PREV\_BCD "BCDBoot") else (set "CLIP\_MSG=\[INFO] BCDBoot is disabled.")
-goto :OPT\_BCD\_MENU
-)
-if /i "!BCD\_SEL!"=="CE" (call :COPY\_SINGLE\_VAR \_P\_BCDE "BCDEdit" \& goto :OPT\_BCD\_MENU)
-if "!BCD\_SEL!"=="0" goto :MAIN\_MENU
-goto :OPT\_BCD\_MENU
-
-:BCD\_ADD\_WIN
-cls
-echo ============================================================================
-echo  \[6-1] !L\_BC1!
-echo ============================================================================
-call :RUN\_DP VOL
-echo ----------------------------------------------------------------------------
-set "ADD\_WIN=!TARGET\_DRV!"
-set "IN\_ADD\_WIN="
-set /p "IN\_ADD\_WIN=!L\_P\_WIN\_DRV! \[!ADD\_WIN!]: "
-call :CLEAN\_INPUT IN\_ADD\_WIN
-if defined IN\_ADD\_WIN set "ADD\_WIN=!IN\_ADD\_WIN!"
-if not defined ADD\_WIN goto :OPT\_BCD\_MENU
-call :NORM\_DRIVE ADD\_WIN
-if not defined ADD\_WIN (echo !L\_ERR\_LTR! \& pause \& goto :OPT\_BCD\_MENU)
-if "%IS\_WINPE%"=="1" if /i "!ADD\_WIN!"=="X:" (echo !L\_ERR\_XDRV! \& pause \& goto :OPT\_BCD\_MENU)
-if "!READ\_ONLY!"=="0" (
-set "HAS\_WIN=0"
-if exist "!ADD\_WIN!\\Windows\\System32\\winload.efi" set "HAS\_WIN=1"
-if exist "!ADD\_WIN!\\Windows\\System32\\winload.exe" set "HAS\_WIN=1"
-if "!HAS\_WIN!"=="0" (echo !L\_ERR\_NOWIN! \& pause \& goto :OPT\_BCD\_MENU)
-)
-
-set "ADD\_BOOT=!BOOT\_DRV!"
-set "IN\_ADD\_BOOT="
-set /p "IN\_ADD\_BOOT=Boot/EFI Drive \[e.g. S or AUTO, current !ADD\_BOOT!]: "
-call :CLEAN\_INPUT IN\_ADD\_BOOT
-if defined IN\_ADD\_BOOT (
-if /i "!IN\_ADD\_BOOT!"=="AUTO" (
-set "ADD\_BOOT=AUTO"
-) else (
-call :NORM\_DRIVE IN\_ADD\_BOOT
-if not defined IN\_ADD\_BOOT (echo !L\_ERR\_LTR! \& pause \& goto :OPT\_BCD\_MENU)
-if "%IS\_WINPE%"=="1" if /i "!IN\_ADD\_BOOT!"=="X:" (echo !L\_ERR\_XDRV! \& pause \& goto :OPT\_BCD\_MENU)
-set "ADD\_BOOT=!IN\_ADD\_BOOT!"
-)
-)
-if "!READ\_ONLY!"=="0" if /i not "!ADD\_BOOT!"=="AUTO" (
-if not exist "!ADD\_BOOT!" (
-echo !L\_ERR\_NOTFOUND! !ADD\_BOOT!  
-pause
-goto :OPT\_BCD\_MENU
-)
-)
-
-set "ADD\_FW=!FW\_MODE!"
-if /i not "!ADD\_BOOT!"=="AUTO" (
-set "IN\_AFW="
-set /p "IN\_AFW=Firmware \[1=ALL, 2=UEFI, 3=BIOS, current !ADD\_FW!]: "
-call :CLEAN\_INPUT IN\_AFW
-if "!IN\_AFW!"=="1" set "ADD\_FW=ALL"
-if "!IN\_AFW!"=="2" set "ADD\_FW=UEFI"
-if "!IN\_AFW!"=="3" set "ADD\_FW=BIOS"
-
-&#x20;   if /i "!ADD\_BOOT!"=="!ADD\_WIN!" if /i not "!ADD\_FW!"=="BIOS" (
-        echo !L\_ERR\_SAME\_UEFI!
-        pause
-        goto :OPT\_BCD\_MENU
+if "%IS_WINPE%"=="1" (
+    if "!READ_ONLY!"=="1" (
+        echo   !L_APP_TITLE!  [!L_MODE_PE! ^| DRY-RUN ^| !CUR_LANG!]
+    ) else (
+        echo   !L_APP_TITLE!  [!L_MODE_PE! ^| !CUR_LANG!]  !APP_URL!
     )
-
+) else (
+    if "!IS_ADMIN!"=="0" (
+        echo   !L_APP_TITLE!  [NO ADMIN: READ-ONLY ^| !CUR_LANG!]  !APP_URL!
+    ) else if "!READ_ONLY!"=="1" (
+        echo   !L_APP_TITLE!  [!L_MODE_WIN! ^| DRY-RUN ^| !CUR_LANG!]
+    ) else (
+        echo   !L_APP_TITLE!  [!L_MODE_WIN! ^| !CUR_LANG!]  !APP_URL!
+    )
 )
-
-set "ADD\_KD=N"
-set "IN\_AKD="
-set /p "IN\_AKD=Keep Default /d \[Y/N, default N]: "
-call :CLEAN\_INPUT IN\_AKD
-if /i "!IN\_AKD!"=="Y" set "ADD\_KD=Y"
-
-set "\_RUN\_CMD=bcdboot !ADD\_WIN!\\Windows"
-if /i not "!ADD\_BOOT!"=="AUTO" set "\_RUN\_CMD=!\_RUN\_CMD! /s !ADD\_BOOT! /f !ADD\_FW!"
-if /i "!ADD\_KD!"=="Y" set "\_RUN\_CMD=!\_RUN\_CMD! /d"
-call :EXEC\_VAR \_RUN\_CMD
-if "!READ\_ONLY!"=="0" if "!\_EXEC\_RC!"=="0" (
-if /i not "!ADD\_BOOT!"=="AUTO" (
-if exist "!ADD\_BOOT!\\EFI\\Microsoft\\Boot\\BCD" (
-set "BCD\_STORE=!ADD\_BOOT!\\EFI\\Microsoft\\Boot\\BCD"
-) else if exist "!ADD\_BOOT!\\Boot\\BCD" (
-set "BCD\_STORE=!ADD\_BOOT!\\Boot\\BCD"
+echo ============================================================================
+if defined IMG_PATH (
+    if defined IMG_SRC_NOTE (
+        echo   1. !L_S_IMG! : !IMG_PATH! [!IMG_SRC_NOTE!]
+    ) else (
+        echo   1. !L_S_IMG! : !IMG_PATH!
+    )
+    if !AUTO_CNT! GTR 1 (
+        echo                 [!L_FOUND_MULTI! !AUTO_CNT! - !AUTO_DRVS!]
+    )
+) else (
+    echo   1. !L_S_IMG! : [!L_NOT_SET!]
 )
+echo   2. !L_S_IDX! : Index !WIM_INDEX!  ^|  !L_S_TGT! : !TARGET_DRV!
+if "!DO_BCD!"=="Y" (
+    echo   3. !L_S_BCD! : ON [Boot: !BOOT_DRV! / FW: !FW_MODE! / KeepDef: !KEEP_DEF!]
+) else (
+    echo   3. !L_S_BCD! : OFF
 )
+if "!NO_BITLOCKER!"=="Y" (set "BL_TAG=OFF") else (set "BL_TAG=OS")
+echo   4. !L_S_OPT! : Compact [!USE_COMPACT!] ^| Verify [!USE_VERIFY!] ^| AutoBL [!BL_TAG!] ^| OOBE [!SKIP_OOBE!/!OOBE_MODE!] ^| RO [!READ_ONLY!]
+echo   5. !L_S_TWK! : NoAds/Tel [!NO_ADS!] ^| DebloatAppx [!DEBLOAT_APPX!] ^| WTG [!WTG_MODE! / SAN:!WTG_SAN_SHIELD!]
+if defined DRV_DIR (
+    echo   6. !L_S_DRV! : !DRV_DIR! [ForceUnsigned: !DRV_UNSIGNED!]
+) else (
+    echo   6. !L_S_DRV! : [None]
 )
-pause
-goto :OPT\_BCD\_MENU
+echo ----------------------------------------------------------------------------
+echo   [1] !L_M1!
+echo   [2] !L_M2!
+echo   [3] !L_M3!
+echo   [4] !L_M4!
+echo   [5] !L_M5!
+echo   [6] !L_M6!
+echo   [7] !L_M7!
+echo   [8] !L_M8!
+echo   [O] !L_MO!
+echo   [W] !L_MW!
+echo   [I] !L_MI!
+echo   [L] !L_ML! [!CUR_LANG!]   ^|   [C] !L_MC!
+echo   [9] !L_M9!
+echo   [0] !L_M0!
+if "!SHOW_CMD_DOCK!"=="Y" call :DRAW_CMD_DOCK
+if defined CLIP_MSG (
+    echo   !CLIP_MSG!
+    set "CLIP_MSG="
+)
+echo ============================================================================
+set "MENU_SEL="
+set /p "MENU_SEL=!L_P_OPT! "
+call :CLEAN_INPUT MENU_SEL
 
-:BCD\_VIEW
+if "!MENU_SEL!"=="1" goto :OPT_SELECT_IMG
+if "!MENU_SEL!"=="2" goto :OPT_SELECT_INDEX
+if "!MENU_SEL!"=="3" goto :OPT_DISKPART_MENU
+if "!MENU_SEL!"=="4" goto :OPT_TARGET_BOOT
+if "!MENU_SEL!"=="5" goto :OPT_DRIVER_MENU
+if "!MENU_SEL!"=="6" goto :OPT_BCD_MENU
+if "!MENU_SEL!"=="7" goto :OPT_BITLOCKER_MENU
+if "!MENU_SEL!"=="8" goto :OPT_OOBE_MENU
+if /i "!MENU_SEL!"=="O" goto :OPT_OPTIMIZE_MENU
+if /i "!MENU_SEL!"=="W" goto :OPT_WTG_MENU
+if /i "!MENU_SEL!"=="I" goto :OPT_EXTRACT_ISO
+if /i "!MENU_SEL!"=="L" goto :OPT_SWITCH_LANG
+if /i "!MENU_SEL!"=="C" (
+    call :COPY_PIPELINE_CMDS
+    goto :MAIN_MENU
+)
+if /i "!MENU_SEL!"=="C1" (call :COPY_SLOT 1 & goto :MAIN_MENU)
+if /i "!MENU_SEL!"=="C2" (call :COPY_SLOT 2 & goto :MAIN_MENU)
+if /i "!MENU_SEL!"=="C3" (call :COPY_SLOT 3 & goto :MAIN_MENU)
+if /i "!MENU_SEL!"=="C4" (call :COPY_SLOT 4 & goto :MAIN_MENU)
+if "!MENU_SEL!"=="9" goto :OPT_RUN_INSTALL
+if "!MENU_SEL!"=="0" (
+    call :RESTORE_CP
+    exit /b 0
+)
+goto :MAIN_MENU
+
+:: ============================================================================
+:: [L] Switch Language [EN / TC / SC]
+:: ============================================================================
+:OPT_SWITCH_LANG
 cls
-call :BUILD\_BCD\_OPT
-set "\_RUN\_CMD=bcdedit"
-if defined BCD\_OPT set "\_RUN\_CMD=!\_RUN\_CMD! !BCD\_OPT!"
-set "\_RUN\_CMD=!\_RUN\_CMD! /enum {bootmgr}"
-call :EXEC\_VAR \_RUN\_CMD
+echo ============================================================================
+echo  [L] !L_ML!
+echo ============================================================================
+echo   [1] English [EN - Default, Pure ASCII, works in all WinPE]
+echo   [2] Traditional Chinese [TC - Runtime UTF-8 Decode]
+echo   [3] Simplified Chinese [SC - Runtime UTF-8 Decode]
+echo   [0] !L_BACK!
+echo ----------------------------------------------------------------------------
+if "%IS_WINPE%"=="1" if not "!ORIG_CP!"=="950" if not "!ORIG_CP!"=="936" (
+    echo   [NOTE] Non-Chinese WinPE [CP !ORIG_CP!] may lack CJK fonts [square boxes].
+    echo          Press [L] then [1] anytime to return to English.
+)
+set "LG_SEL="
+set /p "LG_SEL=!L_P_OPT! "
+call :CLEAN_INPUT LG_SEL
+if "!LG_SEL!"=="1" (set "CUR_LANG=EN" & call :LOAD_LANG & call :UPDATE_TITLE)
+if "!LG_SEL!"=="2" (set "CUR_LANG=TC" & call :LOAD_LANG & call :UPDATE_TITLE)
+if "!LG_SEL!"=="3" (set "CUR_LANG=SC" & call :LOAD_LANG & call :UPDATE_TITLE)
+goto :MAIN_MENU
+
+:: ============================================================================
+:: [1] Scan or Select Image File
+:: ============================================================================
+:OPT_SELECT_IMG
+cls
+echo ============================================================================
+echo  [1] !L_M1!
+echo ============================================================================
+echo !L_SCAN_MSG!
 echo.
-set "\_RUN\_CMD=bcdedit"
-if defined BCD\_OPT set "\_RUN\_CMD=!\_RUN\_CMD! !BCD\_OPT!"
-set "\_RUN\_CMD=!\_RUN\_CMD! /enum osloader"
-call :EXEC\_VAR \_RUN\_CMD
-pause
-goto :OPT\_BCD\_MENU
-
-:BCD\_DEFAULT\_TIME
-cls
-call :BUILD\_BCD\_OPT
-if "!IS\_ADMIN!"=="1" (
-bcdedit !BCD\_OPT! /enum osloader
-) else (
-echo \[NoAdmin] bcdedit /enum skipped; enter GUID manually \[e.g. {current}].
+set "SCAN_CNT=0"
+for %%D in (C D E F G H I J K L M N O P Q R S T U V W Y Z X) do (
+    if exist "%%D:\" (
+        for %%P in (
+            "%%D:\sources\install.wim"
+            "%%D:\sources\install.esd"
+            "%%D:\sources\install.swm"
+            "%%D:\ExtractedWIM\install.wim"
+            "%%D:\ExtractedWIM\install.esd"
+            "%%D:\ExtractedWIM\install.swm"
+        ) do (
+            if exist "%%~P" (
+                set /a SCAN_CNT+=1
+                set "SCAN_!SCAN_CNT!=%%~P"
+                echo   [!SCAN_CNT!] %%~P
+            )
+        )
+    )
 )
-echo ----------------------------------------------------------------------------
-set "IN\_GUID="
-set /p "IN\_GUID=Default GUID \[with braces, empty skips]: "
-call :CLEAN\_INPUT IN\_GUID
-if defined IN\_GUID (
-call :IS\_SAFE\_GUID IN\_GUID \_G\_OK
-if "!\_G\_OK!"=="1" (
-set "\_RUN\_CMD=bcdedit"
-if defined BCD\_OPT set "\_RUN\_CMD=!\_RUN\_CMD! !BCD\_OPT!"
-set "\_RUN\_CMD=!\_RUN\_CMD! /default !IN\_GUID!"
-call :EXEC\_VAR \_RUN\_CMD
-) else (
-echo !L\_ERR\_GUID!
-)
-)
-set "IN\_SEC="
-set /p "IN\_SEC=Timeout seconds \[0=immediate boot/no menu, e.g. 5 or 10, empty skips]: "
-call :CLEAN\_INPUT IN\_SEC
-if defined IN\_SEC (
-call :IS\_NUM IN\_SEC \_SEC\_OK
-if "!\_SEC\_OK!"=="1" (
-set "\_RUN\_CMD=bcdedit"
-if defined BCD\_OPT set "\_RUN\_CMD=!\_RUN\_CMD! !BCD\_OPT!"
-set "\_RUN\_CMD=!\_RUN\_CMD! /timeout !IN\_SEC!"
-call :EXEC\_VAR \_RUN\_CMD
-) else (
-echo !L\_ERR\_NUM!
-)
-)
-pause
-goto :OPT\_BCD\_MENU
-
-:BCD\_RENAME
-cls
-call :BUILD\_BCD\_OPT
-if "!IS\_ADMIN!"=="1" (
-bcdedit !BCD\_OPT! /enum osloader
-) else (
-echo \[NoAdmin] bcdedit /enum skipped; enter GUID manually \[e.g. {current}].
-)
-echo ----------------------------------------------------------------------------
-set "IN\_GUID="
-set /p "IN\_GUID=GUID \[with braces]: "
-call :CLEAN\_INPUT IN\_GUID
-if not defined IN\_GUID goto :OPT\_BCD\_MENU
-call :IS\_SAFE\_GUID IN\_GUID \_G\_OK
-if "!\_G\_OK!"=="0" (echo !L\_ERR\_GUID! \& pause \& goto :OPT\_BCD\_MENU)
-set "IN\_DESC="
-set /p "IN\_DESC=New display name: "
-call :CLEAN\_INPUT IN\_DESC
-if not defined IN\_DESC goto :OPT\_BCD\_MENU
-set "\_RUN\_CMD=bcdedit"
-if defined BCD\_OPT set "\_RUN\_CMD=!\_RUN\_CMD! !BCD\_OPT!"
-set "\_RUN\_CMD=!\_RUN\_CMD! /set !IN\_GUID! description "!IN\_DESC!""
-call :EXEC\_VAR \_RUN\_CMD
-pause
-goto :OPT\_BCD\_MENU
-
-:BCD\_DELETE
-cls
-call :BUILD\_BCD\_OPT
-if "!IS\_ADMIN!"=="1" (
-bcdedit !BCD\_OPT! /enum osloader
-) else (
-echo \[NoAdmin] bcdedit /enum skipped; enter GUID manually.
-)
-echo ----------------------------------------------------------------------------
-set "IN\_GUID="
-set /p "IN\_GUID=GUID to delete: "
-call :CLEAN\_INPUT IN\_GUID
-if not defined IN\_GUID goto :OPT\_BCD\_MENU
-call :IS\_SAFE\_GUID IN\_GUID \_G\_OK
-if "!\_G\_OK!"=="0" (echo !L\_ERR\_GUID! \& pause \& goto :OPT\_BCD\_MENU)
-set "\_RUN\_CMD=bcdedit"
-if defined BCD\_OPT set "\_RUN\_CMD=!\_RUN\_CMD! !BCD\_OPT!"
-set "\_RUN\_CMD=!\_RUN\_CMD! /delete !IN\_GUID!"
-if "!READ\_ONLY!"=="1" (
-call :EXEC\_VAR \_RUN\_CMD
-pause
-goto :OPT\_BCD\_MENU
-)
-set "DEL\_CONF="
-set /p "DEL\_CONF=Type DELETE to confirm: "
-call :CLEAN\_INPUT DEL\_CONF
-if /i "!DEL\_CONF!"=="DELETE" call :EXEC\_VAR \_RUN\_CMD
-pause
-goto :OPT\_BCD\_MENU
-
-:BCD\_SET\_STORE
-cls
-call :RUN\_DP VOL
-echo ----------------------------------------------------------------------------
-set "IN\_BDRV="
-set /p "IN\_BDRV=Boot/EFI Drive \[e.g. S] or DEFAULT: "
-call :CLEAN\_INPUT IN\_BDRV
-if not defined IN\_BDRV goto :OPT\_BCD\_MENU
-if /i "!IN\_BDRV!"=="DEFAULT" (set "BCD\_STORE=" \& goto :OPT\_BCD\_MENU)
-call :NORM\_DRIVE IN\_BDRV
-if not defined IN\_BDRV goto :OPT\_BCD\_MENU
-if "%IS\_WINPE%"=="1" if /i "!IN\_BDRV!"=="X:" (echo !L\_ERR\_XDRV! \& pause \& goto :OPT\_BCD\_MENU)
-if "!READ\_ONLY!"=="1" (
-set "BCD\_STORE=!IN\_BDRV!\\EFI\\Microsoft\\Boot\\BCD"
-echo \[READ-ONLY] Virtual BCD Store set to: !BCD\_STORE!
-pause
-goto :OPT\_BCD\_MENU
-)
-if exist "!IN\_BDRV!\\EFI\\Microsoft\\Boot\\BCD" (
-set "BCD\_STORE=!IN\_BDRV!\\EFI\\Microsoft\\Boot\\BCD"
-) else if exist "!IN\_BDRV!\\Boot\\BCD" (
-set "BCD\_STORE=!IN\_BDRV!\\Boot\\BCD"
-) else (
-echo !L\_ERR\_NOTFOUND! BCD
-)
-pause
-goto :OPT\_BCD\_MENU
-
-:: ============================================================================
-:: \[7] BitLocker Control and Management \[Preview + Copy + Key Masking]
-:: ============================================================================
-:OPT\_BITLOCKER\_MENU
-cls
-echo ============================================================================
-echo  \[7] !L\_M7!
-echo ============================================================================
-echo   Disable Auto BitLocker \[!NO\_BITLOCKER!]  ^|  manage-bde.exe \[!HAS\_BDE!]
-echo ----------------------------------------------------------------------------
-echo   \[1] !L\_BL1! \[!NO\_BITLOCKER!]
-echo   \[2] !L\_BL2!
-echo   \[3] !L\_BL3!
-echo   \[4] !L\_BL4!
-echo   \[5] !L\_BL5!
-echo   \[6] !L\_BL6!
-echo   \[7] !L\_BL7!
-echo   \[C] !L\_COPY\_PREV!   ^|   \[0] !L\_BACK!
-echo ----------------------------------------------------------------------------
-echo   \[!L\_PREV\_HDR!]
-set "\_PT=!TARGET\_DRV!"
-if not defined \_PT set "\_PT=<Target>"
-set "\_P\_BLREG=reg add "HKLM\\SYSTEM\\CurrentControlSet\\Control\\BitLocker" /v PreventDeviceEncryption /t REG\_DWORD /d 1 /f"
-if "!NO\_BITLOCKER!"=="Y" (
-echo    Reg  : reg add "...\\Control\\BitLocker" /v PreventDeviceEncryption /d 1
-echo    Tgt  : !\_PT!\\Windows\\System32\\config\\SYSTEM \[Auto Encryption OFF]
-) else (
-echo    Reg  : \[Disabled - OS Default BitLocker behavior on !\_PT!]
-)
-if defined CLIP\_MSG (echo   !CLIP\_MSG! \& set "CLIP\_MSG=")
-echo ============================================================================
-set "BL\_SEL="
-set /p "BL\_SEL=!L\_P\_OPT! "
-call :CLEAN\_INPUT BL\_SEL
-
-if "!BL\_SEL!"=="1" (if "!NO\_BITLOCKER!"=="Y" (set "NO\_BITLOCKER=N") else (set "NO\_BITLOCKER=Y") \& goto :OPT\_BITLOCKER\_MENU)
-if "!BL\_SEL!"=="2" goto :BL\_OFFLINE\_REG
-if "!BL\_SEL!"=="3" goto :BL\_STATUS
-if "!BL\_SEL!"=="4" goto :BL\_UNLOCK
-if "!BL\_SEL!"=="5" goto :BL\_TURN\_OFF
-if "!BL\_SEL!"=="6" goto :BL\_SUSPEND\_RESUME
-if "!BL\_SEL!"=="7" goto :BL\_TURN\_ON
-if /i "!BL\_SEL!"=="C" (call :COPY\_SINGLE\_VAR \_P\_BLREG "BitLocker Reg" \& goto :OPT\_BITLOCKER\_MENU)
-if "!BL\_SEL!"=="0" goto :MAIN\_MENU
-goto :OPT\_BITLOCKER\_MENU
-
-:BL\_OFFLINE\_REG
-cls
-call :RUN\_DP VOL
-set "BL\_DRV=!TARGET\_DRV!"
-if not defined BL\_DRV if "%IS\_WINPE%"=="0" set "BL\_DRV=%SystemDrive%"
-set "IN\_BLD="
-set /p "IN\_BLD=!L\_P\_WIN\_DRV! \[!BL\_DRV!]: "
-call :CLEAN\_INPUT IN\_BLD
-if defined IN\_BLD set "BL\_DRV=!IN\_BLD!"
-if not defined BL\_DRV goto :OPT\_BITLOCKER\_MENU
-call :NORM\_DRIVE BL\_DRV
-if not defined BL\_DRV goto :OPT\_BITLOCKER\_MENU
-if "%IS\_WINPE%"=="1" if /i "!BL\_DRV!"=="X:" (echo !L\_ERR\_XDRV! \& pause \& goto :OPT\_BITLOCKER\_MENU)
-echo   \[1] PreventDeviceEncryption = 1 \[Disable Auto]
-echo   \[2] PreventDeviceEncryption = 0 \[OS Default]
-set "BL\_ACT="
-set /p "BL\_ACT=Select \[1/2]: "
-call :CLEAN\_INPUT BL\_ACT
-if "!BL\_ACT!"=="1" call :APPLY\_BITLOCKER\_POLICY "!BL\_DRV!" 1
-if "!BL\_ACT!"=="2" call :APPLY\_BITLOCKER\_POLICY "!BL\_DRV!" 0
-pause
-goto :OPT\_BITLOCKER\_MENU
-
-:BL\_STATUS
-cls
-if "%HAS\_BDE%"=="0" (echo \[INFO] manage-bde.exe not available. \& pause \& goto :OPT\_BITLOCKER\_MENU)
-set "\_RUN\_CMD=manage-bde -status"
-call :EXEC\_VAR \_RUN\_CMD
-pause
-goto :OPT\_BITLOCKER\_MENU
-
-:BL\_UNLOCK
-cls
-if "%HAS\_BDE%"=="0" (echo \[INFO] manage-bde.exe not available. \& pause \& goto :OPT\_BITLOCKER\_MENU)
-if "!IS\_ADMIN!"=="1" manage-bde -status
-set "UL\_DRV="
-set /p "UL\_DRV=!L\_P\_DRV! "
-call :CLEAN\_INPUT UL\_DRV
-if not defined UL\_DRV goto :OPT\_BITLOCKER\_MENU
-call :NORM\_DRIVE UL\_DRV
-if not defined UL\_DRV goto :OPT\_BITLOCKER\_MENU
-echo   \[1] 48-digit Recovery Key   \[2] Password
-set "UL\_MODE="
-set /p "UL\_MODE=Select \[1/2]: "
-call :CLEAN\_INPUT UL\_MODE
-if "!UL\_MODE!"=="1" (
-set "UL\_KEY="
-set /p "UL\_KEY=Recovery Key \[with hyphens]: "
-call :CLEAN\_INPUT UL\_KEY
-if defined UL\_KEY (
-set "\_RUN\_CMD=manage-bde -unlock !UL\_DRV! -RecoveryPassword !UL\_KEY!"
-set "\_MASK\_CMD=manage-bde -unlock !UL\_DRV! -RecoveryPassword \[REDACTED]"
-call :EXEC\_VAR \_RUN\_CMD \_MASK\_CMD
-set "UL\_KEY="
-)
-) else if "!UL\_MODE!"=="2" (
-set "\_RUN\_CMD=manage-bde -unlock !UL\_DRV! -Password"
-call :EXEC\_VAR \_RUN\_CMD
-)
-pause
-goto :OPT\_BITLOCKER\_MENU
-
-:BL\_TURN\_OFF
-cls
-if "%HAS\_BDE%"=="0" (echo \[INFO] manage-bde.exe not available. \& pause \& goto :OPT\_BITLOCKER\_MENU)
-if "!IS\_ADMIN!"=="1" manage-bde -status
-set "OFF\_DRV="
-set /p "OFF\_DRV=!L\_P\_DRV! "
-call :CLEAN\_INPUT OFF\_DRV
-if not defined OFF\_DRV goto :OPT\_BITLOCKER\_MENU
-call :NORM\_DRIVE OFF\_DRV
-if defined OFF\_DRV (
-set "\_RUN\_CMD=manage-bde -off !OFF\_DRV!"
-call :EXEC\_VAR \_RUN\_CMD
-)
-pause
-goto :OPT\_BITLOCKER\_MENU
-
-:BL\_SUSPEND\_RESUME
-cls
-if "%HAS\_BDE%"=="0" (echo \[INFO] manage-bde.exe not available. \& pause \& goto :OPT\_BITLOCKER\_MENU)
-set "SR\_DRV="
-set /p "SR\_DRV=!L\_P\_DRV! "
-call :CLEAN\_INPUT SR\_DRV
-if not defined SR\_DRV goto :OPT\_BITLOCKER\_MENU
-call :NORM\_DRIVE SR\_DRV
-if not defined SR\_DRV goto :OPT\_BITLOCKER\_MENU
-echo   \[1] Suspend   \[2] Resume
-set "SR\_ACT="
-set /p "SR\_ACT=Select \[1/2]: "
-call :CLEAN\_INPUT SR\_ACT
-if "!SR\_ACT!"=="1" (
-set "\_RUN\_CMD=manage-bde -protectors -disable !SR\_DRV!"
-call :EXEC\_VAR \_RUN\_CMD
-)
-if "!SR\_ACT!"=="2" (
-set "\_RUN\_CMD=manage-bde -protectors -enable !SR\_DRV!"
-call :EXEC\_VAR \_RUN\_CMD
-)
-pause
-goto :OPT\_BITLOCKER\_MENU
-
-:BL\_TURN\_ON
-cls
-if "%HAS\_BDE%"=="0" (echo \[INFO] manage-bde.exe not available. \& pause \& goto :OPT\_BITLOCKER\_MENU)
-if "%IS\_WINPE%"=="1" echo \[WARNING] Turning on BitLocker in WinPE usually fails. Boot Windows first.
-set "ON\_DRV="
-set /p "ON\_DRV=!L\_P\_DRV! "
-call :CLEAN\_INPUT ON\_DRV
-if not defined ON\_DRV goto :OPT\_BITLOCKER\_MENU
-call :NORM\_DRIVE ON\_DRV
-if not defined ON\_DRV goto :OPT\_BITLOCKER\_MENU
-set "\_RUN\_CMD=manage-bde -on !ON\_DRV! -UsedSpaceOnly -RecoveryPassword"
-if "!READ\_ONLY!"=="1" (
-call :EXEC\_VAR \_RUN\_CMD
-pause
-goto :OPT\_BITLOCKER\_MENU
-)
-set "ON\_CONF="
-set /p "ON\_CONF=Type YES to encrypt !ON\_DRV!: "
-call :CLEAN\_INPUT ON\_CONF
-if /i "!ON\_CONF!"=="YES" call :EXEC\_VAR \_RUN\_CMD
-pause
-goto :OPT\_BITLOCKER\_MENU
-
-:: ============================================================================
-:: \[8] OOBE Unattend XML Control \[Preview + Copy]
-:: ============================================================================
-:OPT\_OOBE\_MENU
-cls
-echo ============================================================================
-echo  \[8] !L\_M8!
-echo ============================================================================
-echo   Auto-Apply \[!SKIP\_OOBE!] ^| Mode \[!OOBE\_MODE!] ^| Arch \[!OOBE\_ARCH!] ^| User \[!OOBE\_USER!]
-echo   ComputerName \[!OOBE\_COMPNAME!] ^| FirstLogon \[!OOBE\_FIRSTLOGON!]
-echo ----------------------------------------------------------------------------
-echo   \[1] !L\_OB1! \[!SKIP\_OOBE!]
-echo   \[2] !L\_OB2! \[!OOBE\_MODE!]
-echo   \[3] !L\_OB3!
-echo   \[4] !L\_OB4!
-echo   \[5] !L\_OB5!
-echo   \[6] !L\_OB6! \[!OOBE\_ARCH!]
-echo   \[7] !L\_OB7!
-echo   \[8] !L\_OB8!
-echo   \[C] !L\_COPY\_PREV! \[BypassNRO Reg]   ^|   \[0] !L\_BACK!
-echo ----------------------------------------------------------------------------
-echo   \[!L\_PREV\_HDR!]
-set "\_PT=!TARGET\_DRV!"
-if not defined \_PT set "\_PT=<Target>"
-set "\_P\_NRO=reg add "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\OOBE" /v BypassNRO /t REG\_DWORD /d 1 /f"
-if "!SKIP\_OOBE!"=="Y" (
-set "\_P\_O1=!\_PT!\\Windows\\Panther\\unattend.xml \[!OOBE\_ARCH!]"
-set "\_P\_O2=HideOnline=true / HideWiFi=true / Account=!OOBE\_MODE!"
-if /i "!OOBE\_MODE!"=="USER" set "\_P\_O2=!\_P\_O2!(!OOBE\_USER!)"
-if defined OOBE\_COMPNAME set "\_P\_O2=!\_P\_O2! / PC=!OOBE\_COMPNAME!"
-call :FMT\_TRUNC \_P\_O1 \_PO1 63
-call :FMT\_TRUNC \_P\_O2 \_PO2 63
-echo    XML  : !\_PO1!
-echo    Rule : !\_PO2!
-echo    Reg  : reg add "...\\CurrentVersion\\OOBE" /v BypassNRO /d 1
-) else (
-echo    OOBE : \[Disabled - OS Default OOBE]
-)
-if defined CLIP\_MSG (echo   !CLIP\_MSG! \& set "CLIP\_MSG=")
-echo ============================================================================
-set "OOBE\_SEL="
-set /p "OOBE\_SEL=!L\_P\_OPT! "
-call :CLEAN\_INPUT OOBE\_SEL
-
-if "!OOBE\_SEL!"=="1" (if "!SKIP\_OOBE!"=="Y" (set "SKIP\_OOBE=N") else (set "SKIP\_OOBE=Y") \& goto :OPT\_OOBE\_MENU)
-if "!OOBE\_SEL!"=="2" (if /i "!OOBE\_MODE!"=="PROMPT" (set "OOBE\_MODE=USER") else (set "OOBE\_MODE=PROMPT") \& goto :OPT\_OOBE\_MENU)
-if "!OOBE\_SEL!"=="3" goto :OOBE\_SET\_USER
-if "!OOBE\_SEL!"=="4" goto :OOBE\_SET\_COMP
-if "!OOBE\_SEL!"=="5" goto :OOBE\_SET\_SCRIPT
-if "!OOBE\_SEL!"=="6" goto :OOBE\_SET\_ARCH
-if "!OOBE\_SEL!"=="7" goto :OOBE\_APPLY\_NOW
-if "!OOBE\_SEL!"=="8" goto :OOBE\_REMOVE\_NOW
-if /i "!OOBE\_SEL!"=="C" (call :COPY\_SINGLE\_VAR \_P\_NRO "BypassNRO Reg" \& goto :OPT\_OOBE\_MENU)
-if "!OOBE\_SEL!"=="0" goto :MAIN\_MENU
-goto :OPT\_OOBE\_MENU
-
-:OOBE\_SET\_USER
-set "IN\_OU="
-set /p "IN\_OU=Username \[A-Z 0-9 \_ -, avoid Administrator/Guest, Enter=!OOBE\_USER!]: "
-call :CLEAN\_INPUT IN\_OU
-set "\_NEW\_USER=!OOBE\_USER!"
-if defined IN\_OU (
-call :IS\_SAFE\_USER IN\_OU \_OU\_OK
-if "!\_OU\_OK!"=="1" (
-set "\_RESV=0"
-if /i "!IN\_OU!"=="Administrator" set "\_RESV=1"
-if /i "!IN\_OU!"=="Guest" set "\_RESV=1"
-if /i "!IN\_OU!"=="DefaultAccount" set "\_RESV=1"
-if /i "!IN\_OU!"=="WDAGUtilityAccount" set "\_RESV=1"
-if "!\_RESV!"=="1" (
-echo !L\_ERR\_RESERVE\_USR! \[!IN\_OU!]
-pause
-goto :OPT\_OOBE\_MENU
-)
-set "\_NEW\_USER=!IN\_OU!"
-) else (
-echo \[ERROR] Invalid chars \[A-Z, 0-9, \_, -, max 20 chars].
-pause
-goto :OPT\_OOBE\_MENU
-)
-)
-set "IN\_OP="
-set /p "IN\_OP=Password \[A-Z 0-9 \_ - . @ # +, CLEAR for blank, Enter keeps]: "
-call :CLEAN\_INPUT IN\_OP
-if /i "!IN\_OP!"=="CLEAR" (
-set "OOBE\_PASS="
-) else if defined IN\_OP (
-call :IS\_SAFE\_PASS IN\_OP \_OP\_OK
-if "!\_OP\_OK!"=="1" (
-set "OOBE\_PASS=!IN\_OP!"
-) else (
-echo \[ERROR] Password contains unsupported characters.
-pause
-goto :OPT\_OOBE\_MENU
-)
-)
-set "OOBE\_USER=!\_NEW\_USER!"
-set "OOBE\_MODE=USER"
-goto :OPT\_OOBE\_MENU
-
-:OOBE\_SET\_COMP
-set "IN\_CN="
-set /p "IN\_CN=Computer Name \[1-15 chars, at least 1 letter, CLEAR resets]: "
-call :CLEAN\_INPUT IN\_CN
-if not defined IN\_CN goto :OPT\_OOBE\_MENU
-if /i "!IN\_CN!"=="CLEAR" (set "OOBE\_COMPNAME=" \& goto :OPT\_OOBE\_MENU)
-call :IS\_SAFE\_COMP IN\_CN \_CN\_OK
-if "!\_CN\_OK!"=="1" (
-set "OOBE\_COMPNAME=!IN\_CN!"
-) else (
-echo \[ERROR] Invalid NetBIOS name \[1-15 chars, A-Z 0-9 hyphen, must include a letter].
-pause
-)
-goto :OPT\_OOBE\_MENU
-
-:OOBE\_SET\_SCRIPT
-set "IN\_FL="
-set /p "IN\_FL=FirstLogon .cmd/.bat path \[CLEAR resets]: "
-call :CLEAN\_INPUT IN\_FL
-if not defined IN\_FL goto :OPT\_OOBE\_MENU
-if /i "!IN\_FL!"=="CLEAR" (set "OOBE\_FIRSTLOGON=" \& goto :OPT\_OOBE\_MENU)
-if not exist "!IN\_FL!" (
-if "!READ\_ONLY!"=="1" (
-echo \[READ-ONLY] !L\_RO\_ALLOW\_PATH!
-pause
-) else (
-echo !L\_ERR\_NOTFOUND!
-pause
-goto :OPT\_OOBE\_MENU
-)
-)
-set "OOBE\_FIRSTLOGON=!IN\_FL!"
-goto :OPT\_OOBE\_MENU
-
-:OOBE\_SET\_ARCH
-set "IN\_AR="
-set /p "IN\_AR=Architecture \[1=AUTO, 2=amd64, 3=arm64]: "
-call :CLEAN\_INPUT IN\_AR
-if "!IN\_AR!"=="1" set "OOBE\_ARCH=AUTO"
-if "!IN\_AR!"=="2" set "OOBE\_ARCH=amd64"
-if "!IN\_AR!"=="3" set "OOBE\_ARCH=arm64"
-goto :OPT\_OOBE\_MENU
-
-:OOBE\_APPLY\_NOW
-cls
-call :RUN\_DP VOL
-set "OA\_DRV=!TARGET\_DRV!"
-set "IN\_OAD="
-set /p "IN\_OAD=!L\_P\_WIN\_DRV! \[!OA\_DRV!]: "
-call :CLEAN\_INPUT IN\_OAD
-if defined IN\_OAD set "OA\_DRV=!IN\_OAD!"
-if not defined OA\_DRV goto :OPT\_OOBE\_MENU
-call :NORM\_DRIVE OA\_DRV
-if not defined OA\_DRV goto :OPT\_OOBE\_MENU
-if "%IS\_WINPE%"=="1" if /i "!OA\_DRV!"=="X:" (echo !L\_ERR\_XDRV! \& pause \& goto :OPT\_OOBE\_MENU)
-if "%IS\_WINPE%"=="0" if /i "!OA\_DRV!"=="%SystemDrive%" (echo !L\_ERR\_SYSDRV! \& pause \& goto :OPT\_OOBE\_MENU)
-call :APPLY\_OOBE\_UNATTEND "!OA\_DRV!"
-pause
-goto :OPT\_OOBE\_MENU
-
-:OOBE\_REMOVE\_NOW
-cls
-call :RUN\_DP VOL
-set "OR\_DRV=!TARGET\_DRV!"
-set "IN\_ORD="
-set /p "IN\_ORD=!L\_P\_WIN\_DRV! \[!OR\_DRV!]: "
-call :CLEAN\_INPUT IN\_ORD
-if defined IN\_ORD set "OR\_DRV=!IN\_ORD!"
-if not defined OR\_DRV goto :OPT\_OOBE\_MENU
-call :NORM\_DRIVE OR\_DRV
-if not defined OR\_DRV goto :OPT\_OOBE\_MENU
-if "%IS\_WINPE%"=="1" if /i "!OR\_DRV!"=="X:" (echo !L\_ERR\_XDRV! \& pause \& goto :OPT\_OOBE\_MENU)
-if "!READ\_ONLY!"=="1" (
-set "\_RUN\_CMD=del /f /q "!OR\_DRV!\\Windows\\Panther\\unattend.xml" "!OR\_DRV!\\Windows\\Panther\\autounattend.xml""
-call :EXEC\_VAR \_RUN\_CMD
-pause
-goto :OPT\_OOBE\_MENU
-)
-set "\_RM\_ANY=0"
-if exist "!OR\_DRV!\\Windows\\Panther\\unattend.xml" (
-set "\_RUN\_CMD=del /f /q "!OR\_DRV!\\Windows\\Panther\\unattend.xml""
-call :EXEC\_VAR \_RUN\_CMD
-echo \[OK] Removed unattend.xml
-set "\_RM\_ANY=1"
-)
-if exist "!OR\_DRV!\\Windows\\Panther\\autounattend.xml" (
-set "\_RUN\_CMD=del /f /q "!OR\_DRV!\\Windows\\Panther\\autounattend.xml""
-call :EXEC\_VAR \_RUN\_CMD
-echo \[OK] Removed autounattend.xml
-set "\_RM\_ANY=1"
-)
-if "!\_RM\_ANY!"=="0" echo \[INFO] No unattend.xml found under !OR\_DRV!\\Windows\\Panther.
-pause
-goto :OPT\_OOBE\_MENU
-
-:: ============================================================================
-:: \[O] Optimize and Debloat \[Preview + Copy]
-:: ============================================================================
-:OPT\_OPTIMIZE\_MENU
-cls
-echo ============================================================================
-echo  \[O] !L\_MO!
-echo ============================================================================
-echo   !L\_OPT\_DESC!
-echo   Install Step - Disable Ads/Telemetry : \[!NO\_ADS!]
-echo   Install Step - Remove Bloatware Appx : \[!DEBLOAT\_APPX!]
-echo ----------------------------------------------------------------------------
-echo   \[1] !L\_OP1! \[!NO\_ADS!]
-echo   \[2] !L\_OP2! \[!DEBLOAT\_APPX!]
-echo   \[3] !L\_OP3!
-echo   \[4] !L\_OP4!
-echo   \[5] !L\_OP5!
-echo   \[6] !L\_OP6!
-echo   \[C] !L\_COPY\_PREV! \[DISM List Appx]   ^|   \[0] !L\_BACK!
-echo ----------------------------------------------------------------------------
-echo   \[!L\_PREV\_HDR!]
-set "\_PT=!TARGET\_DRV!"
-if not defined \_PT set "\_PT=<Target>"
-set "\_P\_APX=dism /English /Image:!\_PT!\\ /Get-ProvisionedAppxPackages"
-if "!NO\_ADS!"=="Y" (
-echo    Ads  : reg add \[SOFTWARE+DefaultUser+DiagTrack: 28 keys on !\_PT!]
-) else (
-echo    Ads  : \[Off on Install - use Option 3 to apply now]
-)
-if "!DEBLOAT\_APPX!"=="Y" (
-echo    Appx : dism /Image:!\_PT!\\ /Remove-ProvisionedAppxPackage \[Safe Preset]
-) else (
-echo    Appx : \[Off on Install - use Option 5/6 to run now]
-)
-if defined CLIP\_MSG (echo   !CLIP\_MSG! \& set "CLIP\_MSG=")
-echo ============================================================================
-set "OP\_SEL="
-set /p "OP\_SEL=!L\_P\_OPT! "
-call :CLEAN\_INPUT OP\_SEL
-
-if "!OP\_SEL!"=="1" (if "!NO\_ADS!"=="N" (set "NO\_ADS=Y") else (set "NO\_ADS=N") \& goto :OPT\_OPTIMIZE\_MENU)
-if "!OP\_SEL!"=="2" (if "!DEBLOAT\_APPX!"=="N" (set "DEBLOAT\_APPX=Y") else (set "DEBLOAT\_APPX=N") \& goto :OPT\_OPTIMIZE\_MENU)
-if "!OP\_SEL!"=="3" goto :OP\_ADS\_NOW
-if "!OP\_SEL!"=="4" goto :OP\_APPX\_LIST
-if "!OP\_SEL!"=="5" goto :OP\_APPX\_PRESET\_NOW
-if "!OP\_SEL!"=="6" goto :OP\_APPX\_CUSTOM\_NOW
-if /i "!OP\_SEL!"=="C" (call :COPY\_SINGLE\_VAR \_P\_APX "Get-ProvisionedAppxPackages" \& goto :OPT\_OPTIMIZE\_MENU)
-if "!OP\_SEL!"=="0" goto :MAIN\_MENU
-goto :OPT\_OPTIMIZE\_MENU
-
-:OP\_ADS\_NOW
-cls
-call :RUN\_DP VOL
-set "AD\_DRV=!TARGET\_DRV!"
-if not defined AD\_DRV if "%IS\_WINPE%"=="0" set "AD\_DRV=%SystemDrive%"
-set "IN\_ADD="
-set /p "IN\_ADD=!L\_P\_WIN\_DRV! \[!AD\_DRV!]: "
-call :CLEAN\_INPUT IN\_ADD
-if defined IN\_ADD set "AD\_DRV=!IN\_ADD!"
-if not defined AD\_DRV goto :OPT\_OPTIMIZE\_MENU
-call :NORM\_DRIVE AD\_DRV
-if not defined AD\_DRV goto :OPT\_OPTIMIZE\_MENU
-if "%IS\_WINPE%"=="1" if /i "!AD\_DRV!"=="X:" (echo !L\_ERR\_XDRV! \& pause \& goto :OPT\_OPTIMIZE\_MENU)
-call :APPLY\_ADS\_TELEMETRY "!AD\_DRV!"
-pause
-goto :OPT\_OPTIMIZE\_MENU
-
-:OP\_APPX\_LIST
-cls
-call :RUN\_DP VOL
-set "AP\_DRV=!TARGET\_DRV!"
-if not defined AP\_DRV if "%IS\_WINPE%"=="0" set "AP\_DRV=%SystemDrive%"
-set "IN\_APD="
-set /p "IN\_APD=!L\_P\_WIN\_DRV! \[!AP\_DRV!]: "
-call :CLEAN\_INPUT IN\_APD
-if defined IN\_APD set "AP\_DRV=!IN\_APD!"
-if not defined AP\_DRV goto :OPT\_OPTIMIZE\_MENU
-call :NORM\_DRIVE AP\_DRV
-if not defined AP\_DRV goto :OPT\_OPTIMIZE\_MENU
-if "%IS\_WINPE%"=="1" if /i "!AP\_DRV!"=="X:" (echo !L\_ERR\_XDRV! \& pause \& goto :OPT\_OPTIMIZE\_MENU)
+if "!SCAN_CNT!"=="0" echo   [!L_NO_IMG_FOUND!]
 echo.
-set "\_D\_TGT=/Image:!AP\_DRV!"
-if "%IS\_WINPE%"=="0" if /i "!AP\_DRV!"=="%SystemDrive%" set "\_D\_TGT=/Online"
-set "\_AP\_SUM=dism /English !\_D\_TGT! /Get-ProvisionedAppxPackages"
-call :ANNOUNCE\_CMD \_AP\_SUM
-if "!READ\_ONLY!"=="1" (
-call :FINISH\_CMD \_AP\_SUM 0
-pause
-goto :OPT\_OPTIMIZE\_MENU
+echo !L_P_IMG_HINT!
+set "IN_IMG="
+set /p "IN_IMG=!L_P_PATH! "
+call :CLEAN_INPUT IN_IMG
+if not defined IN_IMG goto :MAIN_MENU
+
+set "MATCHED_SCAN="
+for /L %%N in (1,1,!SCAN_CNT!) do (
+    if "!IN_IMG!"=="%%N" set "MATCHED_SCAN=!SCAN_%%N!"
 )
-dism /English !\_D\_TGT! /Get-ProvisionedAppxPackages > "!APPX\_TMP!" 2>\&1
-set "\_AP\_RC=!ERRORLEVEL!"
-call :FINISH\_CMD \_AP\_SUM !\_AP\_RC!
-if not "!\_AP\_RC!"=="0" (
-echo \[ERROR] DISM /Get-ProvisionedAppxPackages failed \[Code: !\_AP\_RC!].
-echo         Older WinPE may not support servicing newer Windows 11 images.
+
+if defined MATCHED_SCAN (
+    set "IMG_PATH=!MATCHED_SCAN!"
+    set "IMG_SRC_NOTE=Media"
+    set "AUTO_CNT=0"
+    set "AUTO_DRVS="
 ) else (
-findstr /i /b "PackageName" "!APPX\_TMP!"
-if errorlevel 1 echo \[INFO] No provisioned Appx packages found.
+    if not exist "!IN_IMG!" (
+        if "!READ_ONLY!"=="1" (
+            echo [READ-ONLY] !L_RO_ALLOW_PATH!
+            set "IMG_PATH=!IN_IMG!"
+            set "IMG_SRC_NOTE=Virtual"
+            set "AUTO_CNT=0"
+            set "AUTO_DRVS="
+        ) else (
+            echo !L_ERR_NOTFOUND! "!IN_IMG!"
+            pause
+            goto :OPT_SELECT_IMG
+        )
+    ) else (
+        set "IMG_PATH=!IN_IMG!"
+        set "IMG_SRC_NOTE=Manual"
+        set "AUTO_CNT=0"
+        set "AUTO_DRVS="
+    )
 )
-del /f /q "!APPX\_TMP!" >nul 2>\&1
+set "WIM_INDEX="
+call :WARN_IF_SWM_SUBFILE "!IMG_PATH!"
+echo [OK] !IMG_PATH!
+pause
+goto :OPT_SELECT_INDEX
+
+:: ============================================================================
+:: [2] Query WIM/ESD Editions and Select Index
+:: ============================================================================
+:OPT_SELECT_INDEX
+cls
+echo ============================================================================
+echo  [2] !L_M2!
+echo ============================================================================
+if not defined IMG_PATH (
+    echo !L_ERR_NOIMG!
+    pause
+    goto :MAIN_MENU
+)
+echo !L_S_IMG!: "!IMG_PATH!"
+echo ----------------------------------------------------------------------------
+set "_RUN_CMD=dism /Get-WimInfo /WimFile:"!IMG_PATH!""
+if "!READ_ONLY!"=="1" (
+    call :EXEC_VAR _RUN_CMD
+    echo [READ-ONLY] !L_RO_MANUAL_IDX!
+) else (
+    call :EXEC_VAR _RUN_CMD
+    if not "!_EXEC_RC!"=="0" (
+        echo.
+        echo !L_ERR_DISM_READ!
+        pause
+        goto :MAIN_MENU
+    )
+)
+echo ----------------------------------------------------------------------------
+set "IN_IDX="
+set /p "IN_IDX=!L_P_INDEX! "
+call :CLEAN_INPUT IN_IDX
+if not defined IN_IDX goto :MAIN_MENU
+call :IS_NUM IN_IDX _IDX_OK
+if "!_IDX_OK!"=="0" (
+    echo !L_ERR_NUM!
+    pause
+    goto :OPT_SELECT_INDEX
+)
+set "WIM_INDEX=!IN_IDX!"
+goto :MAIN_MENU
+
+:: ============================================================================
+:: [3] DiskPart Disk Management Submenu [Script Preview + One-Click Copy]
+:: ============================================================================
+:OPT_DISKPART_MENU
+cls
+echo ============================================================================
+echo  [3] !L_M3!
+echo ============================================================================
+call :RUN_DP OVERVIEW
+echo ============================================================================
+echo   [1] !L_DP1!
+echo   [2] !L_DP2!
+echo   [3] !L_DP3!
+echo   [4] !L_DP4!
+echo   [5] !L_DP5!
+echo   [6] !L_DP6!
+echo   [7] !L_DP7!
+echo   [0] !L_BACK!
+echo ============================================================================
+set "DP_SEL="
+set /p "DP_SEL=!L_P_OPT! "
+call :CLEAN_INPUT DP_SEL
+
+if "!DP_SEL!"=="1" goto :DP_LIST_PARTS
+if "!DP_SEL!"=="2" goto :DP_AUTO_UEFI
+if "!DP_SEL!"=="3" goto :DP_AUTO_MBR
+if "!DP_SEL!"=="4" goto :DP_FORMAT_VOL
+if "!DP_SEL!"=="5" goto :DP_ASSIGN_EFI
+if "!DP_SEL!"=="6" goto :DP_REMOVE_LTR
+if "!DP_SEL!"=="7" (
+    if "!READ_ONLY!"=="1" (
+        echo [READ-ONLY] !L_RO_BLOCKED!
+        pause
+    ) else (
+        start "DiskPart" cmd /k diskpart
+    )
+    goto :OPT_DISKPART_MENU
+)
+if "!DP_SEL!"=="0" goto :MAIN_MENU
+goto :OPT_DISKPART_MENU
+
+:DP_LIST_PARTS
+echo.
+set "DP_D="
+set /p "DP_D=!L_P_DISKNUM! "
+call :CLEAN_INPUT DP_D
+if not defined DP_D goto :OPT_DISKPART_MENU
+call :IS_NUM DP_D _D_OK
+if "!_D_OK!"=="0" (echo !L_ERR_NUM! & pause & goto :OPT_DISKPART_MENU)
+echo ----------------------------------------------------------------------------
+set "_DP_SUM=diskpart^> select disk !DP_D! ; detail disk ; list partition"
+call :ANNOUNCE_CMD _DP_SUM
+if "!IS_ADMIN!"=="1" call :RUN_DP PARTS !DP_D!
+call :FINISH_CMD _DP_SUM 0
 echo ----------------------------------------------------------------------------
 pause
-goto :OPT\_OPTIMIZE\_MENU
+goto :OPT_DISKPART_MENU
 
-:OP\_APPX\_PRESET\_NOW
+:DP_AUTO_UEFI
 cls
-call :RUN\_DP VOL
-set "AP\_DRV=!TARGET\_DRV!"
-if not defined AP\_DRV if "%IS\_WINPE%"=="0" set "AP\_DRV=%SystemDrive%"
-set "IN\_APD="
-set /p "IN\_APD=!L\_P\_WIN\_DRV! \[!AP\_DRV!]: "
-call :CLEAN\_INPUT IN\_APD
-if defined IN\_APD set "AP\_DRV=!IN\_APD!"
-if not defined AP\_DRV goto :OPT\_OPTIMIZE\_MENU
-call :NORM\_DRIVE AP\_DRV
-if not defined AP\_DRV goto :OPT\_OPTIMIZE\_MENU
-if "%IS\_WINPE%"=="1" if /i "!AP\_DRV!"=="X:" (echo !L\_ERR\_XDRV! \& pause \& goto :OPT\_OPTIMIZE\_MENU)
-if "!READ\_ONLY!"=="1" (
-call :APPLY\_DEBLOAT\_PRESET "!AP\_DRV!"
+echo ============================================================================
+echo  !L_WARN_WIPE!
+echo ============================================================================
+call :RUN_DP OVERVIEW
+echo ----------------------------------------------------------------------------
+set "DP_D="
+set /p "DP_D=!L_P_DISKNUM! "
+call :CLEAN_INPUT DP_D
+if not defined DP_D goto :OPT_DISKPART_MENU
+call :IS_NUM DP_D _D_OK
+if "!_D_OK!"=="0" (echo !L_ERR_NUM! & pause & goto :OPT_DISKPART_MENU)
+
+if "!IS_ADMIN!"=="1" (
+    echo.
+    echo --- Current Details and Partitions on Disk !DP_D! ---
+    call :RUN_DP PARTS !DP_D!
+    echo ----------------------------------------------------------------------------
+    if "%IS_WINPE%"=="0" echo !L_WARN_NOT_OSDISK! [Active OS: %SystemDrive%]
+    echo.
+)
+
+set "EFI_LTR=S"
+set "WIN_LTR=W"
+set "IN_EL="
+set /p "IN_EL=!L_P_EFILTR! [S]: "
+call :CLEAN_INPUT IN_EL
+if defined IN_EL set "EFI_LTR=!IN_EL!"
+set "IN_WL="
+set /p "IN_WL=!L_P_WINLTR! [W]: "
+call :CLEAN_INPUT IN_WL
+if defined IN_WL set "WIN_LTR=!IN_WL!"
+
+call :NORM_LETTER EFI_LTR
+call :NORM_LETTER WIN_LTR
+if not defined EFI_LTR (echo !L_ERR_LTR! & pause & goto :OPT_DISKPART_MENU)
+if not defined WIN_LTR (echo !L_ERR_LTR! & pause & goto :OPT_DISKPART_MENU)
+if "%IS_WINPE%"=="1" if /i "!EFI_LTR!"=="X" (echo !L_ERR_XDRV! & pause & goto :OPT_DISKPART_MENU)
+if "%IS_WINPE%"=="1" if /i "!WIN_LTR!"=="X" (echo !L_ERR_XDRV! & pause & goto :OPT_DISKPART_MENU)
+if /i "!EFI_LTR!"=="!WIN_LTR!" (echo !L_ERR_SAME_LTR! & pause & goto :OPT_DISKPART_MENU)
+
+if "!READ_ONLY!"=="0" (
+    call :IS_LETTER_USED !EFI_LTR! _USED_E
+    if "!_USED_E!"=="1" (echo !L_ERR_USED! !EFI_LTR!: & pause & goto :OPT_DISKPART_MENU)
+    call :IS_LETTER_USED !WIN_LTR! _USED_W
+    if "!_USED_W!"=="1" (echo !L_ERR_USED! !WIN_LTR!: & pause & goto :OPT_DISKPART_MENU)
+)
+
+(
+    echo select disk !DP_D!
+    echo clean
+    echo convert gpt
+    echo create partition efi size=260
+    echo format quick fs=fat32 label="System"
+    echo assign letter=!EFI_LTR!
+    echo create partition msr size=16
+    echo create partition primary
+    echo format quick fs=ntfs label="Windows"
+    echo assign letter=!WIN_LTR!
+    echo list volume
+    echo exit
+) > "!DP_SCRIPT!"
+
+:DP_UEFI_PROMPT
+echo.
+echo --- [!L_PREV_HDR!] DiskPart Script for Disk !DP_D! ---
+for /f "usebackq delims=" %%L in ("!DP_SCRIPT!") do echo   diskpart^> %%L
+echo ----------------------------------------------------------------------------
+if defined CLIP_MSG (echo   !CLIP_MSG! & set "CLIP_MSG=")
+set "_DP_SUM=diskpart^> disk !DP_D! ; clean ; gpt ; efi(260M !EFI_LTR!:) ; win(!WIN_LTR!:)"
+
+if "!READ_ONLY!"=="1" (
+    set "DP_CONF="
+    set /p "DP_CONF=[READ-ONLY] C=Copy script | A=Apply letters to settings | Enter=Back: "
+    call :CLEAN_INPUT DP_CONF
+    if /i "!DP_CONF!"=="C" (
+        call :COPY_FILE "!DP_SCRIPT!" "DiskPart UEFI Script"
+        goto :DP_UEFI_PROMPT
+    )
+    if /i "!DP_CONF!"=="A" (
+        call :ANNOUNCE_CMD _DP_SUM
+        call :FINISH_CMD _DP_SUM 0
+        set "TARGET_DRV=!WIN_LTR!:"
+        set "BOOT_DRV=!EFI_LTR!:"
+        set "FW_MODE=UEFI"
+        set "DO_BCD=Y"
+        set "KEEP_DEF=N"
+        set "WTG_MODE=N"
+        set "BCD_STORE="
+        echo [READ-ONLY] Applied Target=!TARGET_DRV! Boot=!BOOT_DRV! [UEFI] to settings.
+        pause
+    )
+    del /f /q "!DP_SCRIPT!" >nul 2>&1
+    goto :OPT_DISKPART_MENU
+)
+
+set "DP_CONF="
+set /p "DP_CONF=Type CLEAN!DP_D! to run, or C to copy script [empty cancels]: "
+call :CLEAN_INPUT DP_CONF
+if /i "!DP_CONF!"=="C" (
+    call :COPY_FILE "!DP_SCRIPT!" "DiskPart UEFI Script"
+    goto :DP_UEFI_PROMPT
+)
+if /i not "!DP_CONF!"=="CLEAN!DP_D!" (
+    del /f /q "!DP_SCRIPT!" >nul 2>&1
+    goto :OPT_DISKPART_MENU
+)
+
+call :ANNOUNCE_CMD _DP_SUM
+echo.
+diskpart /s "!DP_SCRIPT!"
+set "DP_RC=!ERRORLEVEL!"
+del /f /q "!DP_SCRIPT!" >nul 2>&1
+call :FINISH_CMD _DP_SUM !DP_RC!
+
+if "!DP_RC!"=="0" (
+    set "TARGET_DRV=!WIN_LTR!:"
+    set "BOOT_DRV=!EFI_LTR!:"
+    set "FW_MODE=UEFI"
+    set "DO_BCD=Y"
+    set "KEEP_DEF=N"
+    set "WTG_MODE=N"
+    set "BCD_STORE="
+    echo.
+    echo [OK] Target=!TARGET_DRV! Boot=!BOOT_DRV! [UEFI]
+) else (
+    echo.
+    echo [ERROR] DiskPart Code !DP_RC!
+)
 pause
-goto :OPT\_OPTIMIZE\_MENU
+goto :OPT_DISKPART_MENU
+
+:DP_AUTO_MBR
+cls
+echo ============================================================================
+echo  !L_WARN_WIPE!
+echo ============================================================================
+call :RUN_DP OVERVIEW
+echo ----------------------------------------------------------------------------
+set "DP_D="
+set /p "DP_D=!L_P_DISKNUM! "
+call :CLEAN_INPUT DP_D
+if not defined DP_D goto :OPT_DISKPART_MENU
+call :IS_NUM DP_D _D_OK
+if "!_D_OK!"=="0" (echo !L_ERR_NUM! & pause & goto :OPT_DISKPART_MENU)
+
+if "!IS_ADMIN!"=="1" (
+    echo.
+    echo --- Current Details and Partitions on Disk !DP_D! ---
+    call :RUN_DP PARTS !DP_D!
+    echo ----------------------------------------------------------------------------
+    if "%IS_WINPE%"=="0" echo !L_WARN_NOT_OSDISK! [Active OS: %SystemDrive%]
+    echo.
+)
+
+set "WIN_LTR=W"
+set "IN_WL="
+set /p "IN_WL=!L_P_WINLTR! [W]: "
+call :CLEAN_INPUT IN_WL
+if defined IN_WL set "WIN_LTR=!IN_WL!"
+call :NORM_LETTER WIN_LTR
+if not defined WIN_LTR (echo !L_ERR_LTR! & pause & goto :OPT_DISKPART_MENU)
+if "%IS_WINPE%"=="1" if /i "!WIN_LTR!"=="X" (echo !L_ERR_XDRV! & pause & goto :OPT_DISKPART_MENU)
+
+if "!READ_ONLY!"=="0" (
+    call :IS_LETTER_USED !WIN_LTR! _USED_W
+    if "!_USED_W!"=="1" (echo !L_ERR_USED! !WIN_LTR!: & pause & goto :OPT_DISKPART_MENU)
+)
+
+(
+    echo select disk !DP_D!
+    echo clean
+    echo convert mbr
+    echo create partition primary
+    echo format quick fs=ntfs label="Windows"
+    echo active
+    echo assign letter=!WIN_LTR!
+    echo list volume
+    echo exit
+) > "!DP_SCRIPT!"
+
+:DP_MBR_PROMPT
+echo.
+echo --- [!L_PREV_HDR!] DiskPart Script for Disk !DP_D! ---
+for /f "usebackq delims=" %%L in ("!DP_SCRIPT!") do echo   diskpart^> %%L
+echo ----------------------------------------------------------------------------
+if defined CLIP_MSG (echo   !CLIP_MSG! & set "CLIP_MSG=")
+set "_DP_SUM=diskpart^> disk !DP_D! ; clean ; mbr ; primary active(!WIN_LTR!:)"
+
+if "!READ_ONLY!"=="1" (
+    set "DP_CONF="
+    set /p "DP_CONF=[READ-ONLY] C=Copy script | A=Apply letter to settings | Enter=Back: "
+    call :CLEAN_INPUT DP_CONF
+    if /i "!DP_CONF!"=="C" (
+        call :COPY_FILE "!DP_SCRIPT!" "DiskPart MBR Script"
+        goto :DP_MBR_PROMPT
+    )
+    if /i "!DP_CONF!"=="A" (
+        call :ANNOUNCE_CMD _DP_SUM
+        call :FINISH_CMD _DP_SUM 0
+        set "TARGET_DRV=!WIN_LTR!:"
+        set "BOOT_DRV=!WIN_LTR!:"
+        set "FW_MODE=BIOS"
+        set "DO_BCD=Y"
+        set "KEEP_DEF=N"
+        set "WTG_MODE=N"
+        set "BCD_STORE="
+        echo [READ-ONLY] Applied Target=!TARGET_DRV! Boot=!BOOT_DRV! [BIOS] to settings.
+        pause
+    )
+    del /f /q "!DP_SCRIPT!" >nul 2>&1
+    goto :OPT_DISKPART_MENU
+)
+
+set "DP_CONF="
+set /p "DP_CONF=Type CLEAN!DP_D! to run, or C to copy script [empty cancels]: "
+call :CLEAN_INPUT DP_CONF
+if /i "!DP_CONF!"=="C" (
+    call :COPY_FILE "!DP_SCRIPT!" "DiskPart MBR Script"
+    goto :DP_MBR_PROMPT
+)
+if /i not "!DP_CONF!"=="CLEAN!DP_D!" (
+    del /f /q "!DP_SCRIPT!" >nul 2>&1
+    goto :OPT_DISKPART_MENU
+)
+
+call :ANNOUNCE_CMD _DP_SUM
+echo.
+diskpart /s "!DP_SCRIPT!"
+set "DP_RC=!ERRORLEVEL!"
+del /f /q "!DP_SCRIPT!" >nul 2>&1
+call :FINISH_CMD _DP_SUM !DP_RC!
+
+if "!DP_RC!"=="0" (
+    set "TARGET_DRV=!WIN_LTR!:"
+    set "BOOT_DRV=!WIN_LTR!:"
+    set "FW_MODE=BIOS"
+    set "DO_BCD=Y"
+    set "KEEP_DEF=N"
+    set "WTG_MODE=N"
+    set "BCD_STORE="
+    echo.
+    echo [OK] Target=!TARGET_DRV! Boot=!BOOT_DRV! [BIOS]
+) else (
+    echo.
+    echo [ERROR] DiskPart Code !DP_RC!
+)
+pause
+goto :OPT_DISKPART_MENU
+
+:DP_FORMAT_VOL
+cls
+echo ============================================================================
+echo  [3-4] !L_DP4!
+echo ============================================================================
+call :RUN_DP VOL
+echo ----------------------------------------------------------------------------
+set "DP_V="
+set /p "DP_V=!L_P_VOLNUM! "
+call :CLEAN_INPUT DP_V
+if not defined DP_V goto :OPT_DISKPART_MENU
+call :IS_NUM DP_V _V_OK
+if "!_V_OK!"=="0" (echo !L_ERR_NUM! & pause & goto :OPT_DISKPART_MENU)
+
+if "!IS_ADMIN!"=="1" (
+    echo.
+    call :RUN_DP VDETAIL !DP_V!
+    echo ----------------------------------------------------------------------------
+)
+if defined IMG_PATH echo [CHECK] Image Drive: !IMG_PATH:~0,2!
+if "%IS_WINPE%"=="0" echo [CHECK] Active OS: %SystemDrive%
+echo.
+
+set "FMT_LBL=Windows"
+set "IN_LBL="
+set /p "IN_LBL=Volume label [A-Z 0-9 _ -, NONE for blank, Enter=Windows]: "
+call :CLEAN_INPUT IN_LBL
+if /i "!IN_LBL!"=="NONE" (
+    set "FMT_LBL="
+) else if defined IN_LBL (
+    call :IS_SAFE_LABEL IN_LBL _LBL_OK
+    if "!_LBL_OK!"=="1" (
+        set "FMT_LBL=!IN_LBL!"
+    ) else (
+        echo [ERROR] Invalid label characters [use A-Z, 0-9, _, -, space, max 32 chars].
+        pause
+        goto :OPT_DISKPART_MENU
+    )
+)
+
+(
+    echo select volume !DP_V!
+    if defined FMT_LBL (
+        echo format quick fs=ntfs label="!FMT_LBL!"
+    ) else (
+        echo format quick fs=ntfs
+    )
+    echo exit
+) > "!DP_SCRIPT!"
+
+:DP_FMT_PROMPT
+echo.
+echo --- [!L_PREV_HDR!] DiskPart Script ---
+for /f "usebackq delims=" %%L in ("!DP_SCRIPT!") do echo   diskpart^> %%L
+echo ----------------------------------------------------------------------------
+if defined CLIP_MSG (echo   !CLIP_MSG! & set "CLIP_MSG=")
+set "_DP_SUM=diskpart^> select volume !DP_V! ; format quick fs=ntfs"
+if defined FMT_LBL set "_DP_SUM=!_DP_SUM! label="!FMT_LBL!""
+
+if "!READ_ONLY!"=="1" (
+    set "DP_CONF="
+    set /p "DP_CONF=[READ-ONLY] C=Copy script | Enter=Back: "
+    call :CLEAN_INPUT DP_CONF
+    if /i "!DP_CONF!"=="C" (
+        call :COPY_FILE "!DP_SCRIPT!" "DiskPart Format Script"
+        goto :DP_FMT_PROMPT
+    )
+    call :ANNOUNCE_CMD _DP_SUM
+    call :FINISH_CMD _DP_SUM 0
+    del /f /q "!DP_SCRIPT!" >nul 2>&1
+    goto :OPT_DISKPART_MENU
+)
+
+set "DP_CONF="
+set /p "DP_CONF=Type FORMAT!DP_V! to run, or C to copy script [empty cancels]: "
+call :CLEAN_INPUT DP_CONF
+if /i "!DP_CONF!"=="C" (
+    call :COPY_FILE "!DP_SCRIPT!" "DiskPart Format Script"
+    goto :DP_FMT_PROMPT
+)
+if /i not "!DP_CONF!"=="FORMAT!DP_V!" (
+    del /f /q "!DP_SCRIPT!" >nul 2>&1
+    goto :OPT_DISKPART_MENU
+)
+
+call :ANNOUNCE_CMD _DP_SUM
+diskpart /s "!DP_SCRIPT!"
+set "DP_RC=!ERRORLEVEL!"
+del /f /q "!DP_SCRIPT!" >nul 2>&1
+call :FINISH_CMD _DP_SUM !DP_RC!
+pause
+goto :OPT_DISKPART_MENU
+
+:DP_ASSIGN_EFI
+cls
+echo ============================================================================
+echo  [3-5] !L_DP5!
+echo ============================================================================
+call :RUN_DP DISK
+echo ----------------------------------------------------------------------------
+set "DP_D="
+set /p "DP_D=!L_P_DISKNUM! "
+call :CLEAN_INPUT DP_D
+if not defined DP_D goto :OPT_DISKPART_MENU
+call :IS_NUM DP_D _D_OK
+if "!_D_OK!"=="0" (echo !L_ERR_NUM! & pause & goto :OPT_DISKPART_MENU)
+
+if "!IS_ADMIN!"=="1" (
+    echo ----------------------------------------------------------------------------
+    call :RUN_DP PARTS_ONLY !DP_D!
+    echo ----------------------------------------------------------------------------
+)
+set "DP_P="
+set /p "DP_P=!L_P_PARTNUM! "
+call :CLEAN_INPUT DP_P
+if not defined DP_P goto :OPT_DISKPART_MENU
+call :IS_NUM DP_P _P_OK
+if "!_P_OK!"=="0" (echo !L_ERR_NUM! & pause & goto :OPT_DISKPART_MENU)
+
+set "EFI_LTR=S"
+set "IN_EL="
+set /p "IN_EL=!L_P_EFILTR! [S]: "
+call :CLEAN_INPUT IN_EL
+if defined IN_EL set "EFI_LTR=!IN_EL!"
+call :NORM_LETTER EFI_LTR
+if not defined EFI_LTR (echo !L_ERR_LTR! & pause & goto :OPT_DISKPART_MENU)
+if "%IS_WINPE%"=="1" if /i "!EFI_LTR!"=="X" (echo !L_ERR_XDRV! & pause & goto :OPT_DISKPART_MENU)
+if "!READ_ONLY!"=="0" (
+    call :IS_LETTER_USED !EFI_LTR! _USED_E
+    if "!_USED_E!"=="1" (echo !L_ERR_USED! !EFI_LTR!: & pause & goto :OPT_DISKPART_MENU)
+)
+
+(
+    echo select disk !DP_D!
+    echo select partition !DP_P!
+    echo assign letter=!EFI_LTR!
+    echo exit
+) > "!DP_SCRIPT!"
+
+set "_DP_SUM=diskpart^> disk !DP_D! ; partition !DP_P! ; assign letter=!EFI_LTR!"
+if "!READ_ONLY!"=="1" (
+    call :ANNOUNCE_CMD _DP_SUM
+    call :FINISH_CMD _DP_SUM 0
+    call :COPY_FILE "!DP_SCRIPT!" "DiskPart Assign Script"
+    del /f /q "!DP_SCRIPT!" >nul 2>&1
+    set "BOOT_DRV=!EFI_LTR!:"
+    set "FW_MODE=UEFI"
+    set "DO_BCD=Y"
+    echo [READ-ONLY] !CLIP_MSG!
+    echo [READ-ONLY] Set Boot Drive = !EFI_LTR!: [UEFI] in settings.
+    set "CLIP_MSG="
+    pause
+    goto :OPT_DISKPART_MENU
+)
+
+call :ANNOUNCE_CMD _DP_SUM
+diskpart /s "!DP_SCRIPT!"
+set "DP_RC=!ERRORLEVEL!"
+del /f /q "!DP_SCRIPT!" >nul 2>&1
+call :FINISH_CMD _DP_SUM !DP_RC!
+
+if "!DP_RC!"=="0" (
+    set "BOOT_DRV=!EFI_LTR!:"
+    set "FW_MODE=UEFI"
+    set "DO_BCD=Y"
+    if exist "!EFI_LTR!:\EFI\Microsoft\Boot\BCD" (
+        set "BCD_STORE=!EFI_LTR!:\EFI\Microsoft\Boot\BCD"
+    ) else (
+        set "BCD_STORE="
+    )
+    echo [OK] EFI = !EFI_LTR!:
+)
+pause
+goto :OPT_DISKPART_MENU
+
+:DP_REMOVE_LTR
+cls
+echo ============================================================================
+echo  [3-6] !L_DP6!
+echo ============================================================================
+call :RUN_DP VOL
+echo ----------------------------------------------------------------------------
+set "RM_LTR="
+set /p "RM_LTR=!L_P_DRV! "
+call :CLEAN_INPUT RM_LTR
+if not defined RM_LTR goto :OPT_DISKPART_MENU
+call :NORM_LETTER RM_LTR
+if not defined RM_LTR (echo !L_ERR_LTR! & pause & goto :OPT_DISKPART_MENU)
+if "%IS_WINPE%"=="0" if /i "!RM_LTR!:"=="%SystemDrive%" (echo !L_ERR_SYSDRV! & pause & goto :OPT_DISKPART_MENU)
+if "%IS_WINPE%"=="1" if /i "!RM_LTR!"=="X" (echo !L_ERR_XDRV! & pause & goto :OPT_DISKPART_MENU)
+
+(
+    echo select volume !RM_LTR!
+    echo remove letter=!RM_LTR!
+    echo exit
+) > "!DP_SCRIPT!"
+
+set "_DP_SUM=diskpart^> select volume !RM_LTR! ; remove letter=!RM_LTR!"
+if "!READ_ONLY!"=="1" (
+    call :ANNOUNCE_CMD _DP_SUM
+    call :FINISH_CMD _DP_SUM 0
+    call :COPY_FILE "!DP_SCRIPT!" "DiskPart Remove Letter Script"
+    del /f /q "!DP_SCRIPT!" >nul 2>&1
+    echo [READ-ONLY] !CLIP_MSG!
+    set "CLIP_MSG="
+    pause
+    goto :OPT_DISKPART_MENU
+)
+
+call :ANNOUNCE_CMD _DP_SUM
+diskpart /s "!DP_SCRIPT!"
+set "DP_RC=!ERRORLEVEL!"
+del /f /q "!DP_SCRIPT!" >nul 2>&1
+call :FINISH_CMD _DP_SUM !DP_RC!
+
+if "!DP_RC!"=="0" (
+    if /i "!BOOT_DRV!"=="!RM_LTR!:" set "BOOT_DRV=AUTO"
+    if /i "!TARGET_DRV!"=="!RM_LTR!:" set "TARGET_DRV="
+    if defined BCD_STORE if /i "!BCD_STORE:~0,2!"=="!RM_LTR!:" set "BCD_STORE="
+    if defined IMG_PATH if /i "!IMG_PATH:~0,2!"=="!RM_LTR!:" (
+        set "IMG_PATH="
+        set "IMG_SRC_NOTE="
+        set "WIM_INDEX="
+    )
+    if defined DRV_DIR if /i "!DRV_DIR:~0,2!"=="!RM_LTR!:" set "DRV_DIR="
+    if defined OOBE_FIRSTLOGON if /i "!OOBE_FIRSTLOGON:~0,2!"=="!RM_LTR!:" set "OOBE_FIRSTLOGON="
+    echo [OK] Removed letter !RM_LTR!: and invalidated referencing paths.
+)
+pause
+goto :OPT_DISKPART_MENU
+
+:: ============================================================================
+:: [4] Target Drive, Bootloader and Install Options [Preview + Copy + RO Toggle]
+:: ============================================================================
+:OPT_TARGET_BOOT
+call :BUILD_INSTALL_CMDS
+cls
+echo ============================================================================
+echo  [4] !L_M4!
+echo ============================================================================
+call :RUN_DP VOL
+echo ----------------------------------------------------------------------------
+echo   Target [!TARGET_DRV!] ^| BCDBoot [!DO_BCD!] ^| Boot [!BOOT_DRV!] ^| FW [!FW_MODE!] ^| KeepDef [!KEEP_DEF!]
+echo   Compact [!USE_COMPACT!] ^| Verify [!USE_VERIFY!] ^| AutoBL Off [!NO_BITLOCKER!] ^| OOBE [!SKIP_OOBE!]
+echo ----------------------------------------------------------------------------
+echo   [1] !L_TB1! [!TARGET_DRV!]
+echo   [2] !L_TB2!
+echo   [3] !L_TB3! [!USE_COMPACT!]
+echo   [4] !L_TB4! [!USE_VERIFY!]
+echo   [5] !L_TB5! [!NO_BITLOCKER!]
+echo   [6] !L_TB6! [!SKIP_OOBE!]
+echo   [7] !L_TB7! [!SHOW_CMD_DOCK!]
+echo   [8] !L_TB8! [!READ_ONLY!]
+echo   [C] !L_COPY_PREV! [C=Apply / CB=Boot]   ^|   [0] !L_BACK!
+echo ----------------------------------------------------------------------------
+echo   [!L_PREV_HDR!]
+call :FMT_TRUNC PREV_APPLY _PA 63
+echo    Apply: !_PA!
+if defined PREV_BCD (
+    call :FMT_TRUNC PREV_BCD _PB 63
+    echo    Boot : !_PB!
+) else (
+    echo    Boot : [Disabled]
+)
+if defined CLIP_MSG (echo   !CLIP_MSG! & set "CLIP_MSG=")
+echo ============================================================================
+set "TB_SEL="
+set /p "TB_SEL=!L_P_OPT! "
+call :CLEAN_INPUT TB_SEL
+
+if "!TB_SEL!"=="1" goto :TB_SET_TARGET
+if "!TB_SEL!"=="2" goto :TB_SET_BOOT
+if "!TB_SEL!"=="3" (if "!USE_COMPACT!"=="N" (set "USE_COMPACT=Y") else (set "USE_COMPACT=N") & goto :OPT_TARGET_BOOT)
+if "!TB_SEL!"=="4" (if "!USE_VERIFY!"=="N" (set "USE_VERIFY=Y") else (set "USE_VERIFY=N") & goto :OPT_TARGET_BOOT)
+if "!TB_SEL!"=="5" (if "!NO_BITLOCKER!"=="Y" (set "NO_BITLOCKER=N") else (set "NO_BITLOCKER=Y") & goto :OPT_TARGET_BOOT)
+if "!TB_SEL!"=="6" (if "!SKIP_OOBE!"=="Y" (set "SKIP_OOBE=N") else (set "SKIP_OOBE=Y") & goto :OPT_TARGET_BOOT)
+if "!TB_SEL!"=="7" (if "!SHOW_CMD_DOCK!"=="Y" (set "SHOW_CMD_DOCK=N") else (set "SHOW_CMD_DOCK=Y") & goto :OPT_TARGET_BOOT)
+if "!TB_SEL!"=="8" (
+    if "!IS_ADMIN!"=="0" (
+        set "CLIP_MSG=[LOCKED] !L_RO_NOADMIN_LOCK!"
+    ) else (
+        if "!READ_ONLY!"=="0" (set "READ_ONLY=1") else (set "READ_ONLY=0")
+        call :UPDATE_TITLE
+    )
+    goto :OPT_TARGET_BOOT
+)
+if /i "!TB_SEL!"=="C" (call :COPY_SINGLE_VAR PREV_APPLY "Apply-Image" & goto :OPT_TARGET_BOOT)
+if /i "!TB_SEL!"=="CB" (
+    if defined PREV_BCD (call :COPY_SINGLE_VAR PREV_BCD "BCDBoot") else (set "CLIP_MSG=[INFO] BCDBoot is disabled.")
+    goto :OPT_TARGET_BOOT
+)
+if "!TB_SEL!"=="0" goto :MAIN_MENU
+goto :OPT_TARGET_BOOT
+
+:TB_SET_TARGET
+echo.
+set "IN_TGT="
+set /p "IN_TGT=!L_P_DRV! "
+call :CLEAN_INPUT IN_TGT
+if not defined IN_TGT goto :OPT_TARGET_BOOT
+call :NORM_DRIVE IN_TGT
+if not defined IN_TGT (echo !L_ERR_LTR! & pause & goto :OPT_TARGET_BOOT)
+if "%IS_WINPE%"=="1" if /i "!IN_TGT!"=="X:" (echo !L_ERR_XDRV! & pause & goto :OPT_TARGET_BOOT)
+if "%IS_WINPE%"=="0" if /i "!IN_TGT!"=="%SystemDrive%" (echo !L_ERR_SYSDRV! & pause & goto :OPT_TARGET_BOOT)
+if not exist "!IN_TGT!\" (
+    if "!READ_ONLY!"=="1" (
+        echo [READ-ONLY] !L_RO_ALLOW_PATH!
+    ) else (
+        echo !L_ERR_NOTFOUND! !IN_TGT!\
+        pause
+        goto :OPT_TARGET_BOOT
+    )
+)
+set "TARGET_DRV=!IN_TGT!"
+goto :OPT_TARGET_BOOT
+
+:TB_SET_BOOT
+echo.
+set "IN_BCD="
+set /p "IN_BCD=Run BCDBoot [Y/N, current !DO_BCD!]: "
+call :CLEAN_INPUT IN_BCD
+if /i "!IN_BCD!"=="Y" set "DO_BCD=Y"
+if /i "!IN_BCD!"=="N" set "DO_BCD=N"
+if /i not "!DO_BCD!"=="Y" goto :OPT_TARGET_BOOT
+
+echo.
+set "IN_BOOT="
+set /p "IN_BOOT=Boot/EFI Drive [e.g. S or AUTO, current !BOOT_DRV!]: "
+call :CLEAN_INPUT IN_BOOT
+if defined IN_BOOT (
+    if /i "!IN_BOOT!"=="AUTO" (
+        set "BOOT_DRV=AUTO"
+    ) else (
+        call :NORM_DRIVE IN_BOOT
+        if not defined IN_BOOT (echo !L_ERR_LTR! & pause & goto :OPT_TARGET_BOOT)
+        if "%IS_WINPE%"=="1" if /i "!IN_BOOT!"=="X:" (echo !L_ERR_XDRV! & pause & goto :OPT_TARGET_BOOT)
+        if not exist "!IN_BOOT!\" (
+            if "!READ_ONLY!"=="1" (
+                echo [READ-ONLY] !L_RO_ALLOW_PATH!
+            ) else (
+                echo !L_ERR_NOTFOUND! !IN_BOOT!\
+                pause
+                goto :OPT_TARGET_BOOT
+            )
+        )
+        set "BOOT_DRV=!IN_BOOT!"
+    )
+)
+if /i not "!BOOT_DRV!"=="AUTO" (
+    echo.
+    set "IN_FW="
+    set /p "IN_FW=Firmware [1=ALL, 2=UEFI, 3=BIOS, current !FW_MODE!]: "
+    call :CLEAN_INPUT IN_FW
+    if "!IN_FW!"=="1" set "FW_MODE=ALL"
+    if "!IN_FW!"=="2" set "FW_MODE=UEFI"
+    if "!IN_FW!"=="3" set "FW_MODE=BIOS"
+)
+echo.
+set "IN_KD="
+set /p "IN_KD=Keep existing default boot order /d [Y/N, current !KEEP_DEF!]: "
+call :CLEAN_INPUT IN_KD
+if /i "!IN_KD!"=="Y" set "KEEP_DEF=Y"
+if /i "!IN_KD!"=="N" set "KEEP_DEF=N"
+goto :OPT_TARGET_BOOT
+
+:: ============================================================================
+:: [5] DISM Driver Export and Inject Tools [Preview + Copy]
+:: ============================================================================
+:OPT_DRIVER_MENU
+call :BUILD_INSTALL_CMDS
+cls
+echo ============================================================================
+echo  [5] !L_M5!
+echo ============================================================================
+echo   !L_S_DRV! : !DRV_DIR!  ^|  /ForceUnsigned: [!DRV_UNSIGNED!]
+echo   !L_NOTE_26H2_DRV!
+echo ----------------------------------------------------------------------------
+echo   [1] !L_DR1!
+echo   [2] !L_DR2!
+echo   [3] !L_DR3!
+echo   [4] !L_DR4!
+echo   [5] !L_DR5!
+echo   [6] !L_DR6!
+echo   [7] !L_DR7! [!DRV_UNSIGNED!]
+echo   [C] !L_COPY_PREV!   ^|   [0] !L_BACK!
+echo ----------------------------------------------------------------------------
+echo   [!L_PREV_HDR!]
+if defined PREV_DRV (
+    call :FMT_TRUNC PREV_DRV _PD 63
+    echo    Drv  : !_PD!
+) else (
+    echo    Drv  : [None - set folder in Option 6 to auto-inject on install]
+)
+if defined CLIP_MSG (echo   !CLIP_MSG! & set "CLIP_MSG=")
+echo ============================================================================
+set "DRV_SEL="
+set /p "DRV_SEL=!L_P_OPT! "
+call :CLEAN_INPUT DRV_SEL
+
+if "!DRV_SEL!"=="1" goto :DRV_EXPORT_ONLINE
+if "!DRV_SEL!"=="2" goto :DRV_EXPORT_OFFLINE
+if "!DRV_SEL!"=="3" goto :DRV_EXPORT_IMAGE
+if "!DRV_SEL!"=="4" goto :DRV_INJECT_NOW
+if "!DRV_SEL!"=="5" goto :DRV_LIST_INSTALLED
+if "!DRV_SEL!"=="6" goto :DRV_SET_AUTODIR
+if "!DRV_SEL!"=="7" (if "!DRV_UNSIGNED!"=="N" (set "DRV_UNSIGNED=Y") else (set "DRV_UNSIGNED=N") & goto :OPT_DRIVER_MENU)
+if /i "!DRV_SEL!"=="C" (
+    if defined PREV_DRV (call :COPY_SINGLE_VAR PREV_DRV "Add-Driver") else (set "CLIP_MSG=[INFO] Driver folder not set.")
+    goto :OPT_DRIVER_MENU
+)
+if "!DRV_SEL!"=="0" goto :MAIN_MENU
+goto :OPT_DRIVER_MENU
+
+:DRV_EXPORT_ONLINE
+cls
+echo ============================================================================
+echo  [5-1] !L_DR1!
+echo ============================================================================
+if "%IS_WINPE%"=="1" (
+    echo [INFO] Not available in WinPE. Use [2] Offline Windows Drive instead.
+    pause
+    goto :OPT_DRIVER_MENU
+)
+set "DEF_DRV_OUT=%~d0\ExportedDrivers"
+set "DRV_OUT="
+set /p "DRV_OUT=!L_P_OUT_DIR! [!DEF_DRV_OUT!]: "
+call :CLEAN_INPUT DRV_OUT
+if not defined DRV_OUT set "DRV_OUT=!DEF_DRV_OUT!"
+if "!DRV_OUT:~-1!"=="\" set "DRV_OUT=!DRV_OUT:~0,-1!"
+if "!READ_ONLY!"=="0" (
+    if not exist "!DRV_OUT!\" mkdir "!DRV_OUT!" >nul 2>&1
+    if not exist "!DRV_OUT!\" (echo [ERROR] mkdir failed & pause & goto :OPT_DRIVER_MENU)
+)
+set "_RUN_CMD=dism /Online /Export-Driver /Destination:"!DRV_OUT!""
+call :EXEC_VAR _RUN_CMD
+if "!READ_ONLY!"=="1" (pause & goto :OPT_DRIVER_MENU)
+if "!_EXEC_RC!"=="0" (
+    echo [OK] !DRV_OUT!
+    call :PROMPT_USE_DRV_DIR "!DRV_OUT!"
+) else (
+    echo [ERROR] DISM failed [Code: !_EXEC_RC!].
+    pause
+)
+goto :OPT_DRIVER_MENU
+
+:DRV_EXPORT_OFFLINE
+cls
+echo ============================================================================
+echo  [5-2] !L_DR2!
+echo ============================================================================
+call :RUN_DP VOL
+echo ----------------------------------------------------------------------------
+set "SRC_OS="
+set /p "SRC_OS=!L_P_WIN_DRV! "
+call :CLEAN_INPUT SRC_OS
+if not defined SRC_OS goto :OPT_DRIVER_MENU
+call :NORM_DRIVE SRC_OS
+if not defined SRC_OS (echo !L_ERR_LTR! & pause & goto :OPT_DRIVER_MENU)
+if "%IS_WINPE%"=="1" if /i "!SRC_OS!"=="X:" (echo !L_ERR_XDRV! & pause & goto :OPT_DRIVER_MENU)
+if "!READ_ONLY!"=="0" if not exist "!SRC_OS!\Windows\System32" (echo !L_ERR_NOWIN! & pause & goto :OPT_DRIVER_MENU)
+
+set "DEF_DRV_OUT=!SRC_OS!\ExportedDrivers"
+if "%IS_WINPE%"=="1" if /i not "%~d0"=="X:" set "DEF_DRV_OUT=%~d0\ExportedDrivers"
+set "DRV_OUT="
+set /p "DRV_OUT=!L_P_OUT_DIR! [!DEF_DRV_OUT!]: "
+call :CLEAN_INPUT DRV_OUT
+if not defined DRV_OUT set "DRV_OUT=!DEF_DRV_OUT!"
+if "!DRV_OUT:~-1!"=="\" set "DRV_OUT=!DRV_OUT:~0,-1!"
+if "!READ_ONLY!"=="0" (
+    if not exist "!DRV_OUT!\" mkdir "!DRV_OUT!" >nul 2>&1
+    if not exist "!DRV_OUT!\" (echo [ERROR] mkdir failed & pause & goto :OPT_DRIVER_MENU)
+)
+
+set "_IS_LIVE=0"
+if "%IS_WINPE%"=="0" if /i "!SRC_OS!"=="%SystemDrive%" set "_IS_LIVE=1"
+if "!_IS_LIVE!"=="1" (
+    set "_RUN_CMD=dism /Online /Export-Driver /Destination:"!DRV_OUT!""
+) else (
+    set "_RUN_CMD=dism /Image:!SRC_OS!\ /Export-Driver /Destination:"!DRV_OUT!""
+)
+call :EXEC_VAR _RUN_CMD
+if "!READ_ONLY!"=="1" (pause & goto :OPT_DRIVER_MENU)
+if "!_EXEC_RC!"=="0" (
+    echo [OK] !DRV_OUT!
+    call :PROMPT_USE_DRV_DIR "!DRV_OUT!"
+) else (
+    echo [ERROR] Code !_EXEC_RC!
+    pause
+)
+goto :OPT_DRIVER_MENU
+
+:DRV_EXPORT_IMAGE
+cls
+echo ============================================================================
+echo  [5-3] !L_DR3!
+echo ============================================================================
+if defined IMG_PATH echo Current: "!IMG_PATH!"
+set "DRV_SRC_IN="
+set /p "DRV_SRC_IN=!L_P_PATH! [Enter=Current]: "
+call :CLEAN_INPUT DRV_SRC_IN
+if not defined DRV_SRC_IN (
+    if defined IMG_PATH (set "DRV_SRC_IN=!IMG_PATH!") else (goto :OPT_DRIVER_MENU)
+)
+if "!READ_ONLY!"=="0" if not exist "!DRV_SRC_IN!" (echo !L_ERR_NOTFOUND! & pause & goto :OPT_DRIVER_MENU)
+
+set "DRV_EXT="
+for %%F in ("!DRV_SRC_IN!") do set "DRV_EXT=%%~xF"
+set "DRV_IMG=!DRV_SRC_IN!"
+set "CLEAN_ISO_DIR="
+
+if /i "!DRV_EXT!"==".iso" (
+    if "!READ_ONLY!"=="1" (
+        call :FIND_7Z
+        if defined SEVENZ (
+            set "_RO_ISO_CMD="!SEVENZ!" x "!DRV_SRC_IN!" -o"D:\ExportedDrivers" -y"
+        ) else (
+            set "_RO_ISO_CMD=7z.exe x "!DRV_SRC_IN!" -o"D:\ExportedDrivers" -y"
+        )
+        call :ANNOUNCE_CMD _RO_ISO_CMD
+        call :FINISH_CMD _RO_ISO_CMD 0
+        echo [READ-ONLY] Mount ISO first and pass its .wim/.esd path, or use the 7-Zip command above [pushed to Dock].
+        pause
+        goto :OPT_DRIVER_MENU
+    )
+    call :FIND_7Z
+    if "%IS_WINPE%"=="0" (
+        set "ISO_MNT="
+        call :MOUNT_ISO_WIN "!DRV_SRC_IN!" ISO_MNT
+        if not defined ISO_MNT (pause & goto :OPT_DRIVER_MENU)
+        set "DRV_IMG="
+        if exist "!ISO_MNT!\sources\" call :PICK_IMG_IN_FOLDER "!ISO_MNT!\sources" DRV_IMG
+        if not defined DRV_IMG (
+            dir /s /b "!ISO_MNT!\*.inf" >nul 2>&1
+            if not errorlevel 1 (
+                echo.
+                echo [INFO] Detected a Driver ISO [contains .inf files directly on !ISO_MNT!].
+                echo   [1] Copy all driver files from !ISO_MNT!\ to a local folder
+                echo   [2] Use mounted !ISO_MNT!\ directly as Auto-Inject Drivers Folder
+                echo   [0] Cancel
+                set "DI_ACT="
+                set /p "DI_ACT=Select [1/2/0]: "
+                call :CLEAN_INPUT DI_ACT
+                if "!DI_ACT!"=="2" (
+                    set "DRV_DIR=!ISO_MNT!"
+                    echo [OK] Auto-Inject Drivers Folder set to: !DRV_DIR!
+                    pause
+                    goto :OPT_DRIVER_MENU
+                )
+                if "!DI_ACT!"=="1" (
+                    set "DEF_DRV_OUT=%~d0\ExportedDrivers"
+                    set "DRV_OUT="
+                    set /p "DRV_OUT=!L_P_OUT_DIR! [!DEF_DRV_OUT!]: "
+                    call :CLEAN_INPUT DRV_OUT
+                    if not defined DRV_OUT set "DRV_OUT=!DEF_DRV_OUT!"
+                    if "!DRV_OUT:~-1!"=="\" set "DRV_OUT=!DRV_OUT:~0,-1!"
+                    if not exist "!DRV_OUT!\" mkdir "!DRV_OUT!" >nul 2>&1
+                    if not exist "!DRV_OUT!\" (echo [ERROR] mkdir failed & pause & goto :OPT_DRIVER_MENU)
+                    set "_RUN_CMD=xcopy "!ISO_MNT!\*.*" "!DRV_OUT!\" /E /I /H /Y"
+                    call :ANNOUNCE_CMD _RUN_CMD
+                    xcopy "!ISO_MNT!\*.*" "!DRV_OUT!\" /E /I /H /Y >nul
+                    set "_XC_RC=!ERRORLEVEL!"
+                    call :FINISH_CMD _RUN_CMD !_XC_RC!
+                    if "!_XC_RC!"=="0" (
+                        echo [OK] Copied Driver ISO contents to: "!DRV_OUT!"
+                        call :PROMPT_USE_DRV_DIR "!DRV_OUT!"
+                    ) else (
+                        echo [ERROR] Failed to copy files from !ISO_MNT!\ [Code: !_XC_RC!].
+                        pause
+                    )
+                )
+                goto :OPT_DRIVER_MENU
+            )
+            echo [ERROR] Neither \sources\install.* nor .inf drivers found on !ISO_MNT!\.
+            pause
+            goto :OPT_DRIVER_MENU
+        )
+    ) else (
+        if not defined SEVENZ (
+            set "IN_7Z="
+            set /p "IN_7Z=7z.exe path: "
+            call :CLEAN_INPUT IN_7Z
+            if not defined IN_7Z goto :OPT_DRIVER_MENU
+            if not exist "!IN_7Z!" (echo !L_ERR_NOTFOUND! & pause & goto :OPT_DRIVER_MENU)
+            set "SEVENZ=!IN_7Z!"
+        )
+        echo   [1] Windows Setup ISO [sources\install.*]
+        echo   [2] Windows Setup ISO [sources\boot.wim]
+        echo   [3] Direct Driver ISO [extract all contents to destination folder]
+        set "ISO_T="
+        set /p "ISO_T=Select [1/2/3, default 1]: "
+        call :CLEAN_INPUT ISO_T
+        if "!ISO_T!"=="3" (
+            call :RUN_DP VOL
+            set "DRV_OUT="
+            set /p "DRV_OUT=!L_P_OUT_DIR! [e.g. D:\ExportedDrivers, NOT X:]: "
+            call :CLEAN_INPUT DRV_OUT
+            if not defined DRV_OUT goto :OPT_DRIVER_MENU
+            if "!DRV_OUT:~-1!"=="\" set "DRV_OUT=!DRV_OUT:~0,-1!"
+            if /i "!DRV_OUT:~0,2!"=="X:" (echo !L_ERR_XDRV! & pause & goto :OPT_DRIVER_MENU)
+            if not exist "!DRV_OUT!\" mkdir "!DRV_OUT!" >nul 2>&1
+            if not exist "!DRV_OUT!\" (echo [ERROR] mkdir failed & pause & goto :OPT_DRIVER_MENU)
+            set "_RUN_CMD="!SEVENZ!" x "!DRV_SRC_IN!" -o"!DRV_OUT!" -y"
+            call :EXEC_VAR _RUN_CMD
+            if "!_EXEC_RC!"=="0" (
+                echo [OK] Extracted Driver ISO to: "!DRV_OUT!"
+                call :PROMPT_USE_DRV_DIR "!DRV_OUT!"
+            ) else (
+                echo [ERROR] 7-Zip extraction failed [Code: !_EXEC_RC!].
+                pause
+            )
+            goto :OPT_DRIVER_MENU
+        )
+        call :RUN_DP VOL
+        set "TMP_I_DRV="
+        set /p "TMP_I_DRV=Temp NTFS drive [NOT X:, e.g. D]: "
+        call :CLEAN_INPUT TMP_I_DRV
+        call :NORM_DRIVE TMP_I_DRV
+        if not defined TMP_I_DRV goto :OPT_DRIVER_MENU
+        if /i "!TMP_I_DRV!"=="X:" (echo !L_ERR_XDRV! & pause & goto :OPT_DRIVER_MENU)
+        set "CLEAN_ISO_DIR=!TMP_I_DRV!\DismIsoDrvTmp"
+        if exist "!CLEAN_ISO_DIR!\" rd /s /q "!CLEAN_ISO_DIR!" >nul 2>&1
+        mkdir "!CLEAN_ISO_DIR!" >nul 2>&1
+        if "!ISO_T!"=="2" (
+            set "_RUN_CMD="!SEVENZ!" e "!DRV_SRC_IN!" sources\boot.wim -o"!CLEAN_ISO_DIR!" -y"
+        ) else (
+            set "_RUN_CMD="!SEVENZ!" e "!DRV_SRC_IN!" sources\install*.wim sources\install*.esd sources\install*.swm -o"!CLEAN_ISO_DIR!" -y"
+        )
+        call :EXEC_VAR _RUN_CMD
+        if not "!_EXEC_RC!"=="0" (
+            rd /s /q "!CLEAN_ISO_DIR!" >nul 2>&1
+            pause
+            goto :OPT_DRIVER_MENU
+        )
+        call :PICK_IMG_IN_FOLDER "!CLEAN_ISO_DIR!" DRV_IMG
+        if not defined DRV_IMG (
+            echo !L_ERR_NOTFOUND!
+            rd /s /q "!CLEAN_ISO_DIR!" >nul 2>&1
+            pause
+            goto :OPT_DRIVER_MENU
+        )
+    )
+)
+
+for %%F in ("!DRV_IMG!") do set "DRV_IMG_EXT=%%~xF"
+if /i not "!DRV_IMG_EXT!"==".wim" if /i not "!DRV_IMG_EXT!"==".esd" if /i not "!DRV_IMG_EXT!"==".swm" (
+    if defined CLEAN_ISO_DIR rd /s /q "!CLEAN_ISO_DIR!" >nul 2>&1
+    echo [ERROR] Use .iso, .wim, .esd or .swm
+    pause
+    goto :OPT_DRIVER_MENU
+)
+
+if "!READ_ONLY!"=="0" (
+    set "_RUN_CMD=dism /Get-WimInfo /WimFile:"!DRV_IMG!""
+    call :EXEC_VAR _RUN_CMD
+    if not "!_EXEC_RC!"=="0" (
+        if defined CLEAN_ISO_DIR rd /s /q "!CLEAN_ISO_DIR!" >nul 2>&1
+        pause
+        goto :OPT_DRIVER_MENU
+    )
+)
+
+set "DRV_IDX="
+set /p "DRV_IDX=!L_P_INDEX! "
+call :CLEAN_INPUT DRV_IDX
+if not defined DRV_IDX (
+    if defined CLEAN_ISO_DIR rd /s /q "!CLEAN_ISO_DIR!" >nul 2>&1
+    goto :OPT_DRIVER_MENU
+)
+call :IS_NUM DRV_IDX _DI_OK
+if "!_DI_OK!"=="0" (
+    echo !L_ERR_NUM!
+    if defined CLEAN_ISO_DIR rd /s /q "!CLEAN_ISO_DIR!" >nul 2>&1
+    pause
+    goto :OPT_DRIVER_MENU
+)
+
+call :RUN_DP VOL
+set "WORK_DRV="
+set /p "WORK_DRV=Temp NTFS drive for DISM Mount [NOT FAT32/X:, e.g. D]: "
+call :CLEAN_INPUT WORK_DRV
+call :NORM_DRIVE WORK_DRV
+if not defined WORK_DRV (
+    if defined CLEAN_ISO_DIR rd /s /q "!CLEAN_ISO_DIR!" >nul 2>&1
+    goto :OPT_DRIVER_MENU
+)
+if "!READ_ONLY!"=="0" if not exist "!WORK_DRV!\" (
+    echo !L_ERR_NOTFOUND! !WORK_DRV!\
+    if defined CLEAN_ISO_DIR rd /s /q "!CLEAN_ISO_DIR!" >nul 2>&1
+    pause
+    goto :OPT_DRIVER_MENU
+)
+if "%IS_WINPE%"=="1" if /i "!WORK_DRV!"=="X:" (
+    echo !L_ERR_XDRV!
+    if defined CLEAN_ISO_DIR rd /s /q "!CLEAN_ISO_DIR!" >nul 2>&1
+    pause
+    goto :OPT_DRIVER_MENU
+)
+
+set "DEF_DRV_OUT=!WORK_DRV!\ExportedDrivers"
+set "DRV_OUT="
+set /p "DRV_OUT=!L_P_OUT_DIR! [!DEF_DRV_OUT!]: "
+call :CLEAN_INPUT DRV_OUT
+if not defined DRV_OUT set "DRV_OUT=!DEF_DRV_OUT!"
+if "!DRV_OUT:~-1!"=="\" set "DRV_OUT=!DRV_OUT:~0,-1!"
+
+set "WORK_DIR=!WORK_DRV!\DismDrvWork"
+set "MNT_DIR=!WORK_DIR!\Mount"
+
+if "!READ_ONLY!"=="1" (
+    set "_RUN_CMD=dism /Mount-Wim /WimFile:"!DRV_IMG!" /Index:!DRV_IDX! /MountDir:"!MNT_DIR!" /ReadOnly"
+    call :EXEC_VAR _RUN_CMD
+    set "_RUN_CMD=dism /Image:"!MNT_DIR!" /Export-Driver /Destination:"!DRV_OUT!""
+    call :EXEC_VAR _RUN_CMD
+    set "_RUN_CMD=dism /Unmount-Wim /MountDir:"!MNT_DIR!" /Discard"
+    call :EXEC_VAR _RUN_CMD
+    pause
+    goto :OPT_DRIVER_MENU
+)
+
+if not exist "!DRV_OUT!\" mkdir "!DRV_OUT!" >nul 2>&1
+if not exist "!DRV_OUT!\" (
+    echo [ERROR] Cannot create output folder: "!DRV_OUT!"
+    if defined CLEAN_ISO_DIR rd /s /q "!CLEAN_ISO_DIR!" >nul 2>&1
+    pause
+    goto :OPT_DRIVER_MENU
+)
+
+set "TMP_WIM="
+set "MNT_WIM=!DRV_IMG!"
+set "MNT_IDX=!DRV_IDX!"
+if not exist "!WORK_DIR!\" mkdir "!WORK_DIR!" >nul 2>&1
+if exist "!MNT_DIR!\Windows\" (
+    echo [INFO] Cleaning up stale DISM mountpoint at "!MNT_DIR!" ...
+    dism /Unmount-Wim /MountDir:"!MNT_DIR!" /Discard >nul 2>&1
+)
+if exist "!MNT_DIR!\" rd /s /q "!MNT_DIR!" >nul 2>&1
+mkdir "!MNT_DIR!" >nul 2>&1
+
+if /i "!DRV_IMG_EXT!"==".esd" goto :DRV_CONV_TEMP_WIM
+if /i "!DRV_IMG_EXT!"==".swm" goto :DRV_CONV_TEMP_WIM
+goto :DRV_DO_MOUNT
+
+:DRV_CONV_TEMP_WIM
+set "TMP_WIM=!WORK_DIR!\temp_index.wim"
+if exist "!TMP_WIM!" del /f /q "!TMP_WIM!" >nul 2>&1
+set "DRV_SWM="
+if /i "!DRV_IMG_EXT!"==".swm" (
+    for %%F in ("!DRV_IMG!") do set "_SWM_B=%%~dpnF"
+    set "DRV_SWM=/SWMFile:"!_SWM_B!*.swm""
+)
+set "_RUN_CMD=dism /Export-Image /SourceImageFile:"!DRV_IMG!""
+if defined DRV_SWM set "_RUN_CMD=!_RUN_CMD! !DRV_SWM!"
+set "_RUN_CMD=!_RUN_CMD! /SourceIndex:!DRV_IDX! /DestinationImageFile:"!TMP_WIM!" /Compress:fast"
+call :EXEC_VAR _RUN_CMD
+if not "!_EXEC_RC!"=="0" (
+    if exist "!TMP_WIM!" del /f /q "!TMP_WIM!" >nul 2>&1
+    if defined CLEAN_ISO_DIR rd /s /q "!CLEAN_ISO_DIR!" >nul 2>&1
+    pause
+    goto :OPT_DRIVER_MENU
+)
+set "MNT_WIM=!TMP_WIM!"
+set "MNT_IDX=1"
+
+:DRV_DO_MOUNT
+set "_RUN_CMD=dism /Mount-Wim /WimFile:"!MNT_WIM!" /Index:!MNT_IDX! /MountDir:"!MNT_DIR!" /ReadOnly"
+call :EXEC_VAR _RUN_CMD
+if not "!_EXEC_RC!"=="0" (
+    if exist "!TMP_WIM!" del /f /q "!TMP_WIM!" >nul 2>&1
+    if defined CLEAN_ISO_DIR rd /s /q "!CLEAN_ISO_DIR!" >nul 2>&1
+    pause
+    goto :OPT_DRIVER_MENU
+)
+set "_RUN_CMD=dism /Image:"!MNT_DIR!" /Export-Driver /Destination:"!DRV_OUT!""
+call :EXEC_VAR _RUN_CMD
+set "EXP_RC=!_EXEC_RC!"
+
+set "_RUN_CMD=dism /Unmount-Wim /MountDir:"!MNT_DIR!" /Discard"
+call :EXEC_VAR _RUN_CMD
+if "!_EXEC_RC!"=="0" (
+    rd /s /q "!MNT_DIR!" >nul 2>&1
+    if defined TMP_WIM if exist "!TMP_WIM!" del /f /q "!TMP_WIM!" >nul 2>&1
+    rd "!WORK_DIR!" >nul 2>&1
+) else (
+    echo [WARNING] Unmount failed. Run manually: dism /Unmount-Wim /MountDir:"!MNT_DIR!" /Discard
+)
+if defined CLEAN_ISO_DIR if exist "!CLEAN_ISO_DIR!\" rd /s /q "!CLEAN_ISO_DIR!" >nul 2>&1
+if "!EXP_RC!"=="0" (
+    dir /s /b "!DRV_OUT!\*.inf" >nul 2>&1
+    if errorlevel 1 (
+        echo [DONE] 0 OEM drivers found in this image.
+        pause
+    ) else (
+        echo [OK] !DRV_OUT!
+        call :PROMPT_USE_DRV_DIR "!DRV_OUT!"
+    )
+) else (
+    echo [ERROR] Code !EXP_RC!
+    pause
+)
+goto :OPT_DRIVER_MENU
+
+:DRV_INJECT_NOW
+cls
+echo ============================================================================
+echo  [5-4] !L_DR4!
+echo ============================================================================
+call :RUN_DP VOL
+echo ----------------------------------------------------------------------------
+set "INJ_TGT=!TARGET_DRV!"
+set "IN_ITGT="
+set /p "IN_ITGT=!L_P_WIN_DRV! [!INJ_TGT!]: "
+call :CLEAN_INPUT IN_ITGT
+if defined IN_ITGT set "INJ_TGT=!IN_ITGT!"
+if not defined INJ_TGT goto :OPT_DRIVER_MENU
+call :NORM_DRIVE INJ_TGT
+if not defined INJ_TGT (echo !L_ERR_LTR! & pause & goto :OPT_DRIVER_MENU)
+if "%IS_WINPE%"=="1" if /i "!INJ_TGT!"=="X:" (echo !L_ERR_XDRV! & pause & goto :OPT_DRIVER_MENU)
+if "%IS_WINPE%"=="0" if /i "!INJ_TGT!"=="%SystemDrive%" (echo [INFO] Offline Windows only. & pause & goto :OPT_DRIVER_MENU)
+if "!READ_ONLY!"=="0" if not exist "!INJ_TGT!\Windows\System32" (echo !L_ERR_NOWIN! & pause & goto :OPT_DRIVER_MENU)
+
+set "INJ_SRC=!DRV_DIR!"
+set "IN_ISRC="
+set /p "IN_ISRC=!L_P_PATH! [!INJ_SRC!]: "
+call :CLEAN_INPUT IN_ISRC
+if defined IN_ISRC set "INJ_SRC=!IN_ISRC!"
+if not defined INJ_SRC goto :OPT_DRIVER_MENU
+if "!INJ_SRC:~-1!"=="\" set "INJ_SRC=!INJ_SRC:~0,-1!"
+if "!READ_ONLY!"=="0" if not exist "!INJ_SRC!\" (echo !L_ERR_NOTFOUND! & pause & goto :OPT_DRIVER_MENU)
+
+set "_RUN_CMD=dism /Image:!INJ_TGT!\ /Add-Driver /Driver:"!INJ_SRC!" /Recurse"
+if "!DRV_UNSIGNED!"=="Y" set "_RUN_CMD=!_RUN_CMD! /ForceUnsigned"
+call :EXEC_VAR _RUN_CMD
+pause
+goto :OPT_DRIVER_MENU
+
+:DRV_LIST_INSTALLED
+cls
+echo ============================================================================
+echo  [5-5] !L_DR5!
+echo ============================================================================
+call :RUN_DP VOL
+set "LST_DRV=!TARGET_DRV!"
+if not defined LST_DRV if "%IS_WINPE%"=="0" set "LST_DRV=%SystemDrive%"
+set "IN_LD="
+set /p "IN_LD=!L_P_WIN_DRV! [!LST_DRV!]: "
+call :CLEAN_INPUT IN_LD
+if defined IN_LD set "LST_DRV=!IN_LD!"
+if not defined LST_DRV goto :OPT_DRIVER_MENU
+call :NORM_DRIVE LST_DRV
+if not defined LST_DRV goto :OPT_DRIVER_MENU
+if "%IS_WINPE%"=="1" if /i "!LST_DRV!"=="X:" (echo !L_ERR_XDRV! & pause & goto :OPT_DRIVER_MENU)
+
+set "_IS_LIVE=0"
+if "%IS_WINPE%"=="0" if /i "!LST_DRV!"=="%SystemDrive%" set "_IS_LIVE=1"
+if "!_IS_LIVE!"=="1" (
+    set "_RUN_CMD=dism /Online /Get-Drivers /Format:Table"
+) else (
+    set "_RUN_CMD=dism /Image:!LST_DRV!\ /Get-Drivers /Format:Table"
+)
+call :EXEC_VAR _RUN_CMD
+pause
+goto :OPT_DRIVER_MENU
+
+:DRV_SET_AUTODIR
+cls
+echo ============================================================================
+echo  [5-6] !L_DR6!
+echo ============================================================================
+echo Current: !DRV_DIR!
+set "IN_AD="
+set /p "IN_AD=!L_P_PATH! [CLEAR to remove]: "
+call :CLEAN_INPUT IN_AD
+if not defined IN_AD goto :OPT_DRIVER_MENU
+if /i "!IN_AD!"=="CLEAR" (set "DRV_DIR=" & goto :OPT_DRIVER_MENU)
+if "!IN_AD:~-1!"=="\" set "IN_AD=!IN_AD:~0,-1!"
+if not exist "!IN_AD!\" (
+    if "!READ_ONLY!"=="1" (
+        echo [READ-ONLY] !L_RO_ALLOW_PATH!
+        pause
+    ) else (
+        echo !L_ERR_NOTFOUND!
+        pause
+        goto :OPT_DRIVER_MENU
+    )
+)
+set "DRV_DIR=!IN_AD!"
+goto :OPT_DRIVER_MENU
+
+:: ============================================================================
+:: [6] BCD Boot Menu Manager [Preview + Copy + GUID Whitelist Validation]
+:: ============================================================================
+:OPT_BCD_MENU
+call :AUTO_DETECT_BCD_STORE
+call :BUILD_BCD_OPT
+call :BUILD_INSTALL_CMDS
+cls
+echo ============================================================================
+echo  [6] !L_M6!
+echo ============================================================================
+if defined BCD_STORE (
+    echo   BCD Store : !BCD_STORE!
+) else (
+    echo   BCD Store : [Default / Local]
+)
+echo ----------------------------------------------------------------------------
+echo   [1] !L_BC1!
+echo   [2] !L_BC2!
+echo   [3] !L_BC3!
+echo   [4] !L_BC4!
+echo   [5] !L_BC5!
+echo   [6] !L_BC6!
+echo   [C] !L_COPY_PREV! [C=BCDBoot / CE=BCDEdit]   ^|   [0] !L_BACK!
+echo ----------------------------------------------------------------------------
+echo   [!L_PREV_HDR!]
+set "_P_BCDE=bcdedit /enum osloader"
+if defined BCD_OPT set "_P_BCDE=bcdedit !BCD_OPT! /enum osloader"
+call :FMT_TRUNC _P_BCDE _PE 63
+echo    Edit : !_PE!
+if defined PREV_BCD (
+    call :FMT_TRUNC PREV_BCD _PB 63
+    echo    Boot : !_PB!
+) else (
+    echo    Boot : [BCDBoot Disabled in Menu 4]
+)
+if defined CLIP_MSG (echo   !CLIP_MSG! & set "CLIP_MSG=")
+echo ============================================================================
+set "BCD_SEL="
+set /p "BCD_SEL=!L_P_OPT! "
+call :CLEAN_INPUT BCD_SEL
+
+if "!BCD_SEL!"=="1" goto :BCD_ADD_WIN
+if "!BCD_SEL!"=="2" goto :BCD_VIEW
+if "!BCD_SEL!"=="3" goto :BCD_DEFAULT_TIME
+if "!BCD_SEL!"=="4" goto :BCD_RENAME
+if "!BCD_SEL!"=="5" goto :BCD_DELETE
+if "!BCD_SEL!"=="6" goto :BCD_SET_STORE
+if /i "!BCD_SEL!"=="C" (
+    if defined PREV_BCD (call :COPY_SINGLE_VAR PREV_BCD "BCDBoot") else (set "CLIP_MSG=[INFO] BCDBoot is disabled.")
+    goto :OPT_BCD_MENU
+)
+if /i "!BCD_SEL!"=="CE" (call :COPY_SINGLE_VAR _P_BCDE "BCDEdit" & goto :OPT_BCD_MENU)
+if "!BCD_SEL!"=="0" goto :MAIN_MENU
+goto :OPT_BCD_MENU
+
+:BCD_ADD_WIN
+cls
+echo ============================================================================
+echo  [6-1] !L_BC1!
+echo ============================================================================
+call :RUN_DP VOL
+echo ----------------------------------------------------------------------------
+set "ADD_WIN=!TARGET_DRV!"
+set "IN_ADD_WIN="
+set /p "IN_ADD_WIN=!L_P_WIN_DRV! [!ADD_WIN!]: "
+call :CLEAN_INPUT IN_ADD_WIN
+if defined IN_ADD_WIN set "ADD_WIN=!IN_ADD_WIN!"
+if not defined ADD_WIN goto :OPT_BCD_MENU
+call :NORM_DRIVE ADD_WIN
+if not defined ADD_WIN (echo !L_ERR_LTR! & pause & goto :OPT_BCD_MENU)
+if "%IS_WINPE%"=="1" if /i "!ADD_WIN!"=="X:" (echo !L_ERR_XDRV! & pause & goto :OPT_BCD_MENU)
+if "!READ_ONLY!"=="0" (
+    set "HAS_WIN=0"
+    if exist "!ADD_WIN!\Windows\System32\winload.efi" set "HAS_WIN=1"
+    if exist "!ADD_WIN!\Windows\System32\winload.exe" set "HAS_WIN=1"
+    if "!HAS_WIN!"=="0" (echo !L_ERR_NOWIN! & pause & goto :OPT_BCD_MENU)
+)
+
+set "ADD_BOOT=!BOOT_DRV!"
+set "IN_ADD_BOOT="
+set /p "IN_ADD_BOOT=Boot/EFI Drive [e.g. S or AUTO, current !ADD_BOOT!]: "
+call :CLEAN_INPUT IN_ADD_BOOT
+if defined IN_ADD_BOOT (
+    if /i "!IN_ADD_BOOT!"=="AUTO" (
+        set "ADD_BOOT=AUTO"
+    ) else (
+        call :NORM_DRIVE IN_ADD_BOOT
+        if not defined IN_ADD_BOOT (echo !L_ERR_LTR! & pause & goto :OPT_BCD_MENU)
+        if "%IS_WINPE%"=="1" if /i "!IN_ADD_BOOT!"=="X:" (echo !L_ERR_XDRV! & pause & goto :OPT_BCD_MENU)
+        set "ADD_BOOT=!IN_ADD_BOOT!"
+    )
+)
+if "!READ_ONLY!"=="0" if /i not "!ADD_BOOT!"=="AUTO" (
+    if not exist "!ADD_BOOT!\" (
+        echo !L_ERR_NOTFOUND! !ADD_BOOT!\
+        pause
+        goto :OPT_BCD_MENU
+    )
+)
+
+set "ADD_FW=!FW_MODE!"
+if /i not "!ADD_BOOT!"=="AUTO" (
+    set "IN_AFW="
+    set /p "IN_AFW=Firmware [1=ALL, 2=UEFI, 3=BIOS, current !ADD_FW!]: "
+    call :CLEAN_INPUT IN_AFW
+    if "!IN_AFW!"=="1" set "ADD_FW=ALL"
+    if "!IN_AFW!"=="2" set "ADD_FW=UEFI"
+    if "!IN_AFW!"=="3" set "ADD_FW=BIOS"
+
+    if /i "!ADD_BOOT!"=="!ADD_WIN!" if /i not "!ADD_FW!"=="BIOS" (
+        echo !L_ERR_SAME_UEFI!
+        pause
+        goto :OPT_BCD_MENU
+    )
+)
+
+set "ADD_KD=N"
+set "IN_AKD="
+set /p "IN_AKD=Keep Default /d [Y/N, default N]: "
+call :CLEAN_INPUT IN_AKD
+if /i "!IN_AKD!"=="Y" set "ADD_KD=Y"
+
+set "_RUN_CMD=bcdboot !ADD_WIN!\Windows"
+if /i not "!ADD_BOOT!"=="AUTO" set "_RUN_CMD=!_RUN_CMD! /s !ADD_BOOT! /f !ADD_FW!"
+if /i "!ADD_KD!"=="Y" set "_RUN_CMD=!_RUN_CMD! /d"
+call :EXEC_VAR _RUN_CMD
+if "!READ_ONLY!"=="0" if "!_EXEC_RC!"=="0" (
+    if /i not "!ADD_BOOT!"=="AUTO" (
+        if exist "!ADD_BOOT!\EFI\Microsoft\Boot\BCD" (
+            set "BCD_STORE=!ADD_BOOT!\EFI\Microsoft\Boot\BCD"
+        ) else if exist "!ADD_BOOT!\Boot\BCD" (
+            set "BCD_STORE=!ADD_BOOT!\Boot\BCD"
+        )
+    )
+)
+pause
+goto :OPT_BCD_MENU
+
+:BCD_VIEW
+cls
+call :BUILD_BCD_OPT
+set "_RUN_CMD=bcdedit"
+if defined BCD_OPT set "_RUN_CMD=!_RUN_CMD! !BCD_OPT!"
+set "_RUN_CMD=!_RUN_CMD! /enum {bootmgr}"
+call :EXEC_VAR _RUN_CMD
+echo.
+set "_RUN_CMD=bcdedit"
+if defined BCD_OPT set "_RUN_CMD=!_RUN_CMD! !BCD_OPT!"
+set "_RUN_CMD=!_RUN_CMD! /enum osloader"
+call :EXEC_VAR _RUN_CMD
+pause
+goto :OPT_BCD_MENU
+
+:BCD_DEFAULT_TIME
+cls
+call :BUILD_BCD_OPT
+if "!IS_ADMIN!"=="1" (
+    bcdedit !BCD_OPT! /enum osloader
+) else (
+    echo [NoAdmin] bcdedit /enum skipped; enter GUID manually [e.g. {current}].
+)
+echo ----------------------------------------------------------------------------
+set "IN_GUID="
+set /p "IN_GUID=Default GUID [with braces, empty skips]: "
+call :CLEAN_INPUT IN_GUID
+if defined IN_GUID (
+    call :IS_SAFE_GUID IN_GUID _G_OK
+    if "!_G_OK!"=="1" (
+        set "_RUN_CMD=bcdedit"
+        if defined BCD_OPT set "_RUN_CMD=!_RUN_CMD! !BCD_OPT!"
+        set "_RUN_CMD=!_RUN_CMD! /default !IN_GUID!"
+        call :EXEC_VAR _RUN_CMD
+    ) else (
+        echo !L_ERR_GUID!
+    )
+)
+set "IN_SEC="
+set /p "IN_SEC=Timeout seconds [0=immediate boot/no menu, e.g. 5 or 10, empty skips]: "
+call :CLEAN_INPUT IN_SEC
+if defined IN_SEC (
+    call :IS_NUM IN_SEC _SEC_OK
+    if "!_SEC_OK!"=="1" (
+        set "_RUN_CMD=bcdedit"
+        if defined BCD_OPT set "_RUN_CMD=!_RUN_CMD! !BCD_OPT!"
+        set "_RUN_CMD=!_RUN_CMD! /timeout !IN_SEC!"
+        call :EXEC_VAR _RUN_CMD
+    ) else (
+        echo !L_ERR_NUM!
+    )
+)
+pause
+goto :OPT_BCD_MENU
+
+:BCD_RENAME
+cls
+call :BUILD_BCD_OPT
+if "!IS_ADMIN!"=="1" (
+    bcdedit !BCD_OPT! /enum osloader
+) else (
+    echo [NoAdmin] bcdedit /enum skipped; enter GUID manually [e.g. {current}].
+)
+echo ----------------------------------------------------------------------------
+set "IN_GUID="
+set /p "IN_GUID=GUID [with braces]: "
+call :CLEAN_INPUT IN_GUID
+if not defined IN_GUID goto :OPT_BCD_MENU
+call :IS_SAFE_GUID IN_GUID _G_OK
+if "!_G_OK!"=="0" (echo !L_ERR_GUID! & pause & goto :OPT_BCD_MENU)
+set "IN_DESC="
+set /p "IN_DESC=New display name: "
+call :CLEAN_INPUT IN_DESC
+if not defined IN_DESC goto :OPT_BCD_MENU
+set "_RUN_CMD=bcdedit"
+if defined BCD_OPT set "_RUN_CMD=!_RUN_CMD! !BCD_OPT!"
+set "_RUN_CMD=!_RUN_CMD! /set !IN_GUID! description "!IN_DESC!""
+call :EXEC_VAR _RUN_CMD
+pause
+goto :OPT_BCD_MENU
+
+:BCD_DELETE
+cls
+call :BUILD_BCD_OPT
+if "!IS_ADMIN!"=="1" (
+    bcdedit !BCD_OPT! /enum osloader
+) else (
+    echo [NoAdmin] bcdedit /enum skipped; enter GUID manually.
+)
+echo ----------------------------------------------------------------------------
+set "IN_GUID="
+set /p "IN_GUID=GUID to delete: "
+call :CLEAN_INPUT IN_GUID
+if not defined IN_GUID goto :OPT_BCD_MENU
+call :IS_SAFE_GUID IN_GUID _G_OK
+if "!_G_OK!"=="0" (echo !L_ERR_GUID! & pause & goto :OPT_BCD_MENU)
+set "_RUN_CMD=bcdedit"
+if defined BCD_OPT set "_RUN_CMD=!_RUN_CMD! !BCD_OPT!"
+set "_RUN_CMD=!_RUN_CMD! /delete !IN_GUID!"
+if "!READ_ONLY!"=="1" (
+    call :EXEC_VAR _RUN_CMD
+    pause
+    goto :OPT_BCD_MENU
+)
+set "DEL_CONF="
+set /p "DEL_CONF=Type DELETE to confirm: "
+call :CLEAN_INPUT DEL_CONF
+if /i "!DEL_CONF!"=="DELETE" call :EXEC_VAR _RUN_CMD
+pause
+goto :OPT_BCD_MENU
+
+:BCD_SET_STORE
+cls
+call :RUN_DP VOL
+echo ----------------------------------------------------------------------------
+set "IN_BDRV="
+set /p "IN_BDRV=Boot/EFI Drive [e.g. S] or DEFAULT: "
+call :CLEAN_INPUT IN_BDRV
+if not defined IN_BDRV goto :OPT_BCD_MENU
+if /i "!IN_BDRV!"=="DEFAULT" (set "BCD_STORE=" & goto :OPT_BCD_MENU)
+call :NORM_DRIVE IN_BDRV
+if not defined IN_BDRV goto :OPT_BCD_MENU
+if "%IS_WINPE%"=="1" if /i "!IN_BDRV!"=="X:" (echo !L_ERR_XDRV! & pause & goto :OPT_BCD_MENU)
+if "!READ_ONLY!"=="1" (
+    set "BCD_STORE=!IN_BDRV!\EFI\Microsoft\Boot\BCD"
+    echo [READ-ONLY] Virtual BCD Store set to: !BCD_STORE!
+    pause
+    goto :OPT_BCD_MENU
+)
+if exist "!IN_BDRV!\EFI\Microsoft\Boot\BCD" (
+    set "BCD_STORE=!IN_BDRV!\EFI\Microsoft\Boot\BCD"
+) else if exist "!IN_BDRV!\Boot\BCD" (
+    set "BCD_STORE=!IN_BDRV!\Boot\BCD"
+) else (
+    echo !L_ERR_NOTFOUND! BCD
+)
+pause
+goto :OPT_BCD_MENU
+
+:: ============================================================================
+:: [7] BitLocker Control and Management [Preview + Copy + Key Masking]
+:: ============================================================================
+:OPT_BITLOCKER_MENU
+cls
+echo ============================================================================
+echo  [7] !L_M7!
+echo ============================================================================
+echo   Disable Auto BitLocker [!NO_BITLOCKER!]  ^|  manage-bde.exe [!HAS_BDE!]
+echo ----------------------------------------------------------------------------
+echo   [1] !L_BL1! [!NO_BITLOCKER!]
+echo   [2] !L_BL2!
+echo   [3] !L_BL3!
+echo   [4] !L_BL4!
+echo   [5] !L_BL5!
+echo   [6] !L_BL6!
+echo   [7] !L_BL7!
+echo   [C] !L_COPY_PREV!   ^|   [0] !L_BACK!
+echo ----------------------------------------------------------------------------
+echo   [!L_PREV_HDR!]
+set "_PT=!TARGET_DRV!"
+if not defined _PT set "_PT=<Target>"
+set "_P_BLREG=reg add "HKLM\SYSTEM\CurrentControlSet\Control\BitLocker" /v PreventDeviceEncryption /t REG_DWORD /d 1 /f"
+if "!NO_BITLOCKER!"=="Y" (
+    echo    Reg  : reg add "...\Control\BitLocker" /v PreventDeviceEncryption /d 1
+    echo    Tgt  : !_PT!\Windows\System32\config\SYSTEM [Auto Encryption OFF]
+) else (
+    echo    Reg  : [Disabled - OS Default BitLocker behavior on !_PT!]
+)
+if defined CLIP_MSG (echo   !CLIP_MSG! & set "CLIP_MSG=")
+echo ============================================================================
+set "BL_SEL="
+set /p "BL_SEL=!L_P_OPT! "
+call :CLEAN_INPUT BL_SEL
+
+if "!BL_SEL!"=="1" (if "!NO_BITLOCKER!"=="Y" (set "NO_BITLOCKER=N") else (set "NO_BITLOCKER=Y") & goto :OPT_BITLOCKER_MENU)
+if "!BL_SEL!"=="2" goto :BL_OFFLINE_REG
+if "!BL_SEL!"=="3" goto :BL_STATUS
+if "!BL_SEL!"=="4" goto :BL_UNLOCK
+if "!BL_SEL!"=="5" goto :BL_TURN_OFF
+if "!BL_SEL!"=="6" goto :BL_SUSPEND_RESUME
+if "!BL_SEL!"=="7" goto :BL_TURN_ON
+if /i "!BL_SEL!"=="C" (call :COPY_SINGLE_VAR _P_BLREG "BitLocker Reg" & goto :OPT_BITLOCKER_MENU)
+if "!BL_SEL!"=="0" goto :MAIN_MENU
+goto :OPT_BITLOCKER_MENU
+
+:BL_OFFLINE_REG
+cls
+call :RUN_DP VOL
+set "BL_DRV=!TARGET_DRV!"
+if not defined BL_DRV if "%IS_WINPE%"=="0" set "BL_DRV=%SystemDrive%"
+set "IN_BLD="
+set /p "IN_BLD=!L_P_WIN_DRV! [!BL_DRV!]: "
+call :CLEAN_INPUT IN_BLD
+if defined IN_BLD set "BL_DRV=!IN_BLD!"
+if not defined BL_DRV goto :OPT_BITLOCKER_MENU
+call :NORM_DRIVE BL_DRV
+if not defined BL_DRV goto :OPT_BITLOCKER_MENU
+if "%IS_WINPE%"=="1" if /i "!BL_DRV!"=="X:" (echo !L_ERR_XDRV! & pause & goto :OPT_BITLOCKER_MENU)
+echo   [1] PreventDeviceEncryption = 1 [Disable Auto]
+echo   [2] PreventDeviceEncryption = 0 [OS Default]
+set "BL_ACT="
+set /p "BL_ACT=Select [1/2]: "
+call :CLEAN_INPUT BL_ACT
+if "!BL_ACT!"=="1" call :APPLY_BITLOCKER_POLICY "!BL_DRV!" 1
+if "!BL_ACT!"=="2" call :APPLY_BITLOCKER_POLICY "!BL_DRV!" 0
+pause
+goto :OPT_BITLOCKER_MENU
+
+:BL_STATUS
+cls
+if "%HAS_BDE%"=="0" (echo [INFO] manage-bde.exe not available. & pause & goto :OPT_BITLOCKER_MENU)
+set "_RUN_CMD=manage-bde -status"
+call :EXEC_VAR _RUN_CMD
+pause
+goto :OPT_BITLOCKER_MENU
+
+:BL_UNLOCK
+cls
+if "%HAS_BDE%"=="0" (echo [INFO] manage-bde.exe not available. & pause & goto :OPT_BITLOCKER_MENU)
+if "!IS_ADMIN!"=="1" manage-bde -status
+set "UL_DRV="
+set /p "UL_DRV=!L_P_DRV! "
+call :CLEAN_INPUT UL_DRV
+if not defined UL_DRV goto :OPT_BITLOCKER_MENU
+call :NORM_DRIVE UL_DRV
+if not defined UL_DRV goto :OPT_BITLOCKER_MENU
+echo   [1] 48-digit Recovery Key   [2] Password
+set "UL_MODE="
+set /p "UL_MODE=Select [1/2]: "
+call :CLEAN_INPUT UL_MODE
+if "!UL_MODE!"=="1" (
+    set "UL_KEY="
+    set /p "UL_KEY=Recovery Key [with hyphens]: "
+    call :CLEAN_INPUT UL_KEY
+    if defined UL_KEY (
+        set "_RUN_CMD=manage-bde -unlock !UL_DRV! -RecoveryPassword !UL_KEY!"
+        set "_MASK_CMD=manage-bde -unlock !UL_DRV! -RecoveryPassword [REDACTED]"
+        call :EXEC_VAR _RUN_CMD _MASK_CMD
+        set "UL_KEY="
+    )
+) else if "!UL_MODE!"=="2" (
+    set "_RUN_CMD=manage-bde -unlock !UL_DRV! -Password"
+    call :EXEC_VAR _RUN_CMD
+)
+pause
+goto :OPT_BITLOCKER_MENU
+
+:BL_TURN_OFF
+cls
+if "%HAS_BDE%"=="0" (echo [INFO] manage-bde.exe not available. & pause & goto :OPT_BITLOCKER_MENU)
+if "!IS_ADMIN!"=="1" manage-bde -status
+set "OFF_DRV="
+set /p "OFF_DRV=!L_P_DRV! "
+call :CLEAN_INPUT OFF_DRV
+if not defined OFF_DRV goto :OPT_BITLOCKER_MENU
+call :NORM_DRIVE OFF_DRV
+if defined OFF_DRV (
+    set "_RUN_CMD=manage-bde -off !OFF_DRV!"
+    call :EXEC_VAR _RUN_CMD
+)
+pause
+goto :OPT_BITLOCKER_MENU
+
+:BL_SUSPEND_RESUME
+cls
+if "%HAS_BDE%"=="0" (echo [INFO] manage-bde.exe not available. & pause & goto :OPT_BITLOCKER_MENU)
+set "SR_DRV="
+set /p "SR_DRV=!L_P_DRV! "
+call :CLEAN_INPUT SR_DRV
+if not defined SR_DRV goto :OPT_BITLOCKER_MENU
+call :NORM_DRIVE SR_DRV
+if not defined SR_DRV goto :OPT_BITLOCKER_MENU
+echo   [1] Suspend   [2] Resume
+set "SR_ACT="
+set /p "SR_ACT=Select [1/2]: "
+call :CLEAN_INPUT SR_ACT
+if "!SR_ACT!"=="1" (
+    set "_RUN_CMD=manage-bde -protectors -disable !SR_DRV!"
+    call :EXEC_VAR _RUN_CMD
+)
+if "!SR_ACT!"=="2" (
+    set "_RUN_CMD=manage-bde -protectors -enable !SR_DRV!"
+    call :EXEC_VAR _RUN_CMD
+)
+pause
+goto :OPT_BITLOCKER_MENU
+
+:BL_TURN_ON
+cls
+if "%HAS_BDE%"=="0" (echo [INFO] manage-bde.exe not available. & pause & goto :OPT_BITLOCKER_MENU)
+if "%IS_WINPE%"=="1" echo [WARNING] Turning on BitLocker in WinPE usually fails. Boot Windows first.
+set "ON_DRV="
+set /p "ON_DRV=!L_P_DRV! "
+call :CLEAN_INPUT ON_DRV
+if not defined ON_DRV goto :OPT_BITLOCKER_MENU
+call :NORM_DRIVE ON_DRV
+if not defined ON_DRV goto :OPT_BITLOCKER_MENU
+set "_RUN_CMD=manage-bde -on !ON_DRV! -UsedSpaceOnly -RecoveryPassword"
+if "!READ_ONLY!"=="1" (
+    call :EXEC_VAR _RUN_CMD
+    pause
+    goto :OPT_BITLOCKER_MENU
+)
+set "ON_CONF="
+set /p "ON_CONF=Type YES to encrypt !ON_DRV!: "
+call :CLEAN_INPUT ON_CONF
+if /i "!ON_CONF!"=="YES" call :EXEC_VAR _RUN_CMD
+pause
+goto :OPT_BITLOCKER_MENU
+
+:: ============================================================================
+:: [8] OOBE Unattend XML Control [Preview + Copy]
+:: ============================================================================
+:OPT_OOBE_MENU
+cls
+echo ============================================================================
+echo  [8] !L_M8!
+echo ============================================================================
+echo   Auto-Apply [!SKIP_OOBE!] ^| Mode [!OOBE_MODE!] ^| Arch [!OOBE_ARCH!] ^| User [!OOBE_USER!]
+echo   ComputerName [!OOBE_COMPNAME!] ^| FirstLogon [!OOBE_FIRSTLOGON!]
+echo ----------------------------------------------------------------------------
+echo   [1] !L_OB1! [!SKIP_OOBE!]
+echo   [2] !L_OB2! [!OOBE_MODE!]
+echo   [3] !L_OB3!
+echo   [4] !L_OB4!
+echo   [5] !L_OB5!
+echo   [6] !L_OB6! [!OOBE_ARCH!]
+echo   [7] !L_OB7!
+echo   [8] !L_OB8!
+echo   [C] !L_COPY_PREV! [BypassNRO Reg]   ^|   [0] !L_BACK!
+echo ----------------------------------------------------------------------------
+echo   [!L_PREV_HDR!]
+set "_PT=!TARGET_DRV!"
+if not defined _PT set "_PT=<Target>"
+set "_P_NRO=reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE" /v BypassNRO /t REG_DWORD /d 1 /f"
+if "!SKIP_OOBE!"=="Y" (
+    set "_P_O1=!_PT!\Windows\Panther\unattend.xml [!OOBE_ARCH!]"
+    set "_P_O2=HideOnline=true / HideWiFi=true / Account=!OOBE_MODE!"
+    if /i "!OOBE_MODE!"=="USER" set "_P_O2=!_P_O2!(!OOBE_USER!)"
+    if defined OOBE_COMPNAME set "_P_O2=!_P_O2! / PC=!OOBE_COMPNAME!"
+    call :FMT_TRUNC _P_O1 _PO1 63
+    call :FMT_TRUNC _P_O2 _PO2 63
+    echo    XML  : !_PO1!
+    echo    Rule : !_PO2!
+    echo    Reg  : reg add "...\CurrentVersion\OOBE" /v BypassNRO /d 1
+) else (
+    echo    OOBE : [Disabled - OS Default OOBE]
+)
+if defined CLIP_MSG (echo   !CLIP_MSG! & set "CLIP_MSG=")
+echo ============================================================================
+set "OOBE_SEL="
+set /p "OOBE_SEL=!L_P_OPT! "
+call :CLEAN_INPUT OOBE_SEL
+
+if "!OOBE_SEL!"=="1" (if "!SKIP_OOBE!"=="Y" (set "SKIP_OOBE=N") else (set "SKIP_OOBE=Y") & goto :OPT_OOBE_MENU)
+if "!OOBE_SEL!"=="2" (if /i "!OOBE_MODE!"=="PROMPT" (set "OOBE_MODE=USER") else (set "OOBE_MODE=PROMPT") & goto :OPT_OOBE_MENU)
+if "!OOBE_SEL!"=="3" goto :OOBE_SET_USER
+if "!OOBE_SEL!"=="4" goto :OOBE_SET_COMP
+if "!OOBE_SEL!"=="5" goto :OOBE_SET_SCRIPT
+if "!OOBE_SEL!"=="6" goto :OOBE_SET_ARCH
+if "!OOBE_SEL!"=="7" goto :OOBE_APPLY_NOW
+if "!OOBE_SEL!"=="8" goto :OOBE_REMOVE_NOW
+if /i "!OOBE_SEL!"=="C" (call :COPY_SINGLE_VAR _P_NRO "BypassNRO Reg" & goto :OPT_OOBE_MENU)
+if "!OOBE_SEL!"=="0" goto :MAIN_MENU
+goto :OPT_OOBE_MENU
+
+:OOBE_SET_USER
+set "IN_OU="
+set /p "IN_OU=Username [A-Z 0-9 _ -, avoid Administrator/Guest, Enter=!OOBE_USER!]: "
+call :CLEAN_INPUT IN_OU
+set "_NEW_USER=!OOBE_USER!"
+if defined IN_OU (
+    call :IS_SAFE_USER IN_OU _OU_OK
+    if "!_OU_OK!"=="1" (
+        set "_RESV=0"
+        if /i "!IN_OU!"=="Administrator" set "_RESV=1"
+        if /i "!IN_OU!"=="Guest" set "_RESV=1"
+        if /i "!IN_OU!"=="DefaultAccount" set "_RESV=1"
+        if /i "!IN_OU!"=="WDAGUtilityAccount" set "_RESV=1"
+        if "!_RESV!"=="1" (
+            echo !L_ERR_RESERVE_USR! [!IN_OU!]
+            pause
+            goto :OPT_OOBE_MENU
+        )
+        set "_NEW_USER=!IN_OU!"
+    ) else (
+        echo [ERROR] Invalid chars [A-Z, 0-9, _, -, max 20 chars].
+        pause
+        goto :OPT_OOBE_MENU
+    )
+)
+set "IN_OP="
+set /p "IN_OP=Password [A-Z 0-9 _ - . @ # +, CLEAR for blank, Enter keeps]: "
+call :CLEAN_INPUT IN_OP
+if /i "!IN_OP!"=="CLEAR" (
+    set "OOBE_PASS="
+) else if defined IN_OP (
+    call :IS_SAFE_PASS IN_OP _OP_OK
+    if "!_OP_OK!"=="1" (
+        set "OOBE_PASS=!IN_OP!"
+    ) else (
+        echo [ERROR] Password contains unsupported characters.
+        pause
+        goto :OPT_OOBE_MENU
+    )
+)
+set "OOBE_USER=!_NEW_USER!"
+set "OOBE_MODE=USER"
+goto :OPT_OOBE_MENU
+
+:OOBE_SET_COMP
+set "IN_CN="
+set /p "IN_CN=Computer Name [1-15 chars, at least 1 letter, CLEAR resets]: "
+call :CLEAN_INPUT IN_CN
+if not defined IN_CN goto :OPT_OOBE_MENU
+if /i "!IN_CN!"=="CLEAR" (set "OOBE_COMPNAME=" & goto :OPT_OOBE_MENU)
+call :IS_SAFE_COMP IN_CN _CN_OK
+if "!_CN_OK!"=="1" (
+    set "OOBE_COMPNAME=!IN_CN!"
+) else (
+    echo [ERROR] Invalid NetBIOS name [1-15 chars, A-Z 0-9 hyphen, must include a letter].
+    pause
+)
+goto :OPT_OOBE_MENU
+
+:OOBE_SET_SCRIPT
+set "IN_FL="
+set /p "IN_FL=FirstLogon .cmd/.bat path [CLEAR resets]: "
+call :CLEAN_INPUT IN_FL
+if not defined IN_FL goto :OPT_OOBE_MENU
+if /i "!IN_FL!"=="CLEAR" (set "OOBE_FIRSTLOGON=" & goto :OPT_OOBE_MENU)
+if not exist "!IN_FL!" (
+    if "!READ_ONLY!"=="1" (
+        echo [READ-ONLY] !L_RO_ALLOW_PATH!
+        pause
+    ) else (
+        echo !L_ERR_NOTFOUND!
+        pause
+        goto :OPT_OOBE_MENU
+    )
+)
+set "OOBE_FIRSTLOGON=!IN_FL!"
+goto :OPT_OOBE_MENU
+
+:OOBE_SET_ARCH
+set "IN_AR="
+set /p "IN_AR=Architecture [1=AUTO, 2=amd64, 3=arm64]: "
+call :CLEAN_INPUT IN_AR
+if "!IN_AR!"=="1" set "OOBE_ARCH=AUTO"
+if "!IN_AR!"=="2" set "OOBE_ARCH=amd64"
+if "!IN_AR!"=="3" set "OOBE_ARCH=arm64"
+goto :OPT_OOBE_MENU
+
+:OOBE_APPLY_NOW
+cls
+call :RUN_DP VOL
+set "OA_DRV=!TARGET_DRV!"
+set "IN_OAD="
+set /p "IN_OAD=!L_P_WIN_DRV! [!OA_DRV!]: "
+call :CLEAN_INPUT IN_OAD
+if defined IN_OAD set "OA_DRV=!IN_OAD!"
+if not defined OA_DRV goto :OPT_OOBE_MENU
+call :NORM_DRIVE OA_DRV
+if not defined OA_DRV goto :OPT_OOBE_MENU
+if "%IS_WINPE%"=="1" if /i "!OA_DRV!"=="X:" (echo !L_ERR_XDRV! & pause & goto :OPT_OOBE_MENU)
+if "%IS_WINPE%"=="0" if /i "!OA_DRV!"=="%SystemDrive%" (echo !L_ERR_SYSDRV! & pause & goto :OPT_OOBE_MENU)
+call :APPLY_OOBE_UNATTEND "!OA_DRV!"
+pause
+goto :OPT_OOBE_MENU
+
+:OOBE_REMOVE_NOW
+cls
+call :RUN_DP VOL
+set "OR_DRV=!TARGET_DRV!"
+set "IN_ORD="
+set /p "IN_ORD=!L_P_WIN_DRV! [!OR_DRV!]: "
+call :CLEAN_INPUT IN_ORD
+if defined IN_ORD set "OR_DRV=!IN_ORD!"
+if not defined OR_DRV goto :OPT_OOBE_MENU
+call :NORM_DRIVE OR_DRV
+if not defined OR_DRV goto :OPT_OOBE_MENU
+if "%IS_WINPE%"=="1" if /i "!OR_DRV!"=="X:" (echo !L_ERR_XDRV! & pause & goto :OPT_OOBE_MENU)
+if "!READ_ONLY!"=="1" (
+    set "_RUN_CMD=del /f /q "!OR_DRV!\Windows\Panther\unattend.xml" "!OR_DRV!\Windows\Panther\autounattend.xml""
+    call :EXEC_VAR _RUN_CMD
+    pause
+    goto :OPT_OOBE_MENU
+)
+set "_RM_ANY=0"
+if exist "!OR_DRV!\Windows\Panther\unattend.xml" (
+    set "_RUN_CMD=del /f /q "!OR_DRV!\Windows\Panther\unattend.xml""
+    call :EXEC_VAR _RUN_CMD
+    echo [OK] Removed unattend.xml
+    set "_RM_ANY=1"
+)
+if exist "!OR_DRV!\Windows\Panther\autounattend.xml" (
+    set "_RUN_CMD=del /f /q "!OR_DRV!\Windows\Panther\autounattend.xml""
+    call :EXEC_VAR _RUN_CMD
+    echo [OK] Removed autounattend.xml
+    set "_RM_ANY=1"
+)
+if "!_RM_ANY!"=="0" echo [INFO] No unattend.xml found under !OR_DRV!\Windows\Panther\.
+pause
+goto :OPT_OOBE_MENU
+
+:: ============================================================================
+:: [O] Optimize and Debloat [Preview + Copy]
+:: ============================================================================
+:OPT_OPTIMIZE_MENU
+cls
+echo ============================================================================
+echo  [O] !L_MO!
+echo ============================================================================
+echo   !L_OPT_DESC!
+echo   Install Step - Disable Ads/Telemetry : [!NO_ADS!]
+echo   Install Step - Remove Bloatware Appx : [!DEBLOAT_APPX!]
+echo ----------------------------------------------------------------------------
+echo   [1] !L_OP1! [!NO_ADS!]
+echo   [2] !L_OP2! [!DEBLOAT_APPX!]
+echo   [3] !L_OP3!
+echo   [4] !L_OP4!
+echo   [5] !L_OP5!
+echo   [6] !L_OP6!
+echo   [C] !L_COPY_PREV! [DISM List Appx]   ^|   [0] !L_BACK!
+echo ----------------------------------------------------------------------------
+echo   [!L_PREV_HDR!]
+set "_PT=!TARGET_DRV!"
+if not defined _PT set "_PT=<Target>"
+set "_P_APX=dism /English /Image:!_PT!\ /Get-ProvisionedAppxPackages"
+if "!NO_ADS!"=="Y" (
+    echo    Ads  : reg add [SOFTWARE+DefaultUser+DiagTrack: 28 keys on !_PT!]
+) else (
+    echo    Ads  : [Off on Install - use Option 3 to apply now]
+)
+if "!DEBLOAT_APPX!"=="Y" (
+    echo    Appx : dism /Image:!_PT!\ /Remove-ProvisionedAppxPackage [Safe Preset]
+) else (
+    echo    Appx : [Off on Install - use Option 5/6 to run now]
+)
+if defined CLIP_MSG (echo   !CLIP_MSG! & set "CLIP_MSG=")
+echo ============================================================================
+set "OP_SEL="
+set /p "OP_SEL=!L_P_OPT! "
+call :CLEAN_INPUT OP_SEL
+
+if "!OP_SEL!"=="1" (if "!NO_ADS!"=="N" (set "NO_ADS=Y") else (set "NO_ADS=N") & goto :OPT_OPTIMIZE_MENU)
+if "!OP_SEL!"=="2" (if "!DEBLOAT_APPX!"=="N" (set "DEBLOAT_APPX=Y") else (set "DEBLOAT_APPX=N") & goto :OPT_OPTIMIZE_MENU)
+if "!OP_SEL!"=="3" goto :OP_ADS_NOW
+if "!OP_SEL!"=="4" goto :OP_APPX_LIST
+if "!OP_SEL!"=="5" goto :OP_APPX_PRESET_NOW
+if "!OP_SEL!"=="6" goto :OP_APPX_CUSTOM_NOW
+if /i "!OP_SEL!"=="C" (call :COPY_SINGLE_VAR _P_APX "Get-ProvisionedAppxPackages" & goto :OPT_OPTIMIZE_MENU)
+if "!OP_SEL!"=="0" goto :MAIN_MENU
+goto :OPT_OPTIMIZE_MENU
+
+:OP_ADS_NOW
+cls
+call :RUN_DP VOL
+set "AD_DRV=!TARGET_DRV!"
+if not defined AD_DRV if "%IS_WINPE%"=="0" set "AD_DRV=%SystemDrive%"
+set "IN_ADD="
+set /p "IN_ADD=!L_P_WIN_DRV! [!AD_DRV!]: "
+call :CLEAN_INPUT IN_ADD
+if defined IN_ADD set "AD_DRV=!IN_ADD!"
+if not defined AD_DRV goto :OPT_OPTIMIZE_MENU
+call :NORM_DRIVE AD_DRV
+if not defined AD_DRV goto :OPT_OPTIMIZE_MENU
+if "%IS_WINPE%"=="1" if /i "!AD_DRV!"=="X:" (echo !L_ERR_XDRV! & pause & goto :OPT_OPTIMIZE_MENU)
+call :APPLY_ADS_TELEMETRY "!AD_DRV!"
+pause
+goto :OPT_OPTIMIZE_MENU
+
+:OP_APPX_LIST
+cls
+call :RUN_DP VOL
+set "AP_DRV=!TARGET_DRV!"
+if not defined AP_DRV if "%IS_WINPE%"=="0" set "AP_DRV=%SystemDrive%"
+set "IN_APD="
+set /p "IN_APD=!L_P_WIN_DRV! [!AP_DRV!]: "
+call :CLEAN_INPUT IN_APD
+if defined IN_APD set "AP_DRV=!IN_APD!"
+if not defined AP_DRV goto :OPT_OPTIMIZE_MENU
+call :NORM_DRIVE AP_DRV
+if not defined AP_DRV goto :OPT_OPTIMIZE_MENU
+if "%IS_WINPE%"=="1" if /i "!AP_DRV!"=="X:" (echo !L_ERR_XDRV! & pause & goto :OPT_OPTIMIZE_MENU)
+echo.
+set "_D_TGT=/Image:!AP_DRV!\"
+if "%IS_WINPE%"=="0" if /i "!AP_DRV!"=="%SystemDrive%" set "_D_TGT=/Online"
+set "_AP_SUM=dism /English !_D_TGT! /Get-ProvisionedAppxPackages"
+call :ANNOUNCE_CMD _AP_SUM
+if "!READ_ONLY!"=="1" (
+    call :FINISH_CMD _AP_SUM 0
+    pause
+    goto :OPT_OPTIMIZE_MENU
+)
+dism /English !_D_TGT! /Get-ProvisionedAppxPackages > "!APPX_TMP!" 2>&1
+set "_AP_RC=!ERRORLEVEL!"
+call :FINISH_CMD _AP_SUM !_AP_RC!
+if not "!_AP_RC!"=="0" (
+    echo [ERROR] DISM /Get-ProvisionedAppxPackages failed [Code: !_AP_RC!].
+    echo         Older WinPE may not support servicing newer Windows 11 images.
+) else (
+    findstr /i /b "PackageName" "!APPX_TMP!"
+    if errorlevel 1 echo [INFO] No provisioned Appx packages found.
+)
+del /f /q "!APPX_TMP!" >nul 2>&1
+echo ----------------------------------------------------------------------------
+pause
+goto :OPT_OPTIMIZE_MENU
+
+:OP_APPX_PRESET_NOW
+cls
+call :RUN_DP VOL
+set "AP_DRV=!TARGET_DRV!"
+if not defined AP_DRV if "%IS_WINPE%"=="0" set "AP_DRV=%SystemDrive%"
+set "IN_APD="
+set /p "IN_APD=!L_P_WIN_DRV! [!AP_DRV!]: "
+call :CLEAN_INPUT IN_APD
+if defined IN_APD set "AP_DRV=!IN_APD!"
+if not defined AP_DRV goto :OPT_OPTIMIZE_MENU
+call :NORM_DRIVE AP_DRV
+if not defined AP_DRV goto :OPT_OPTIMIZE_MENU
+if "%IS_WINPE%"=="1" if /i "!AP_DRV!"=="X:" (echo !L_ERR_XDRV! & pause & goto :OPT_OPTIMIZE_MENU)
+if "!READ_ONLY!"=="1" (
+    call :APPLY_DEBLOAT_PRESET "!AP_DRV!"
+    pause
+    goto :OPT_OPTIMIZE_MENU
 )
 echo.
 echo Safe Preset targets: Bing, Clipchamp, Xbox, Solitaire, Teams, Copilot,
 echo FeedbackHub, GetHelp, OfficeHub, YourPhone, Zune, Maps, People, etc.
-echo \[Keeps Store, Calculator, Photos, Notepad, Terminal, Codecs, VCLibs]
-set "AP\_CONF="
-set /p "AP\_CONF=Type YES to remove preset bloatware on !AP\_DRV!: "
-call :CLEAN\_INPUT AP\_CONF
-if /i "!AP\_CONF!"=="YES" call :APPLY\_DEBLOAT\_PRESET "!AP\_DRV!"
+echo [Keeps Store, Calculator, Photos, Notepad, Terminal, Codecs, VCLibs]
+set "AP_CONF="
+set /p "AP_CONF=Type YES to remove preset bloatware on !AP_DRV!: "
+call :CLEAN_INPUT AP_CONF
+if /i "!AP_CONF!"=="YES" call :APPLY_DEBLOAT_PRESET "!AP_DRV!"
 pause
-goto :OPT\_OPTIMIZE\_MENU
+goto :OPT_OPTIMIZE_MENU
 
-:OP\_APPX\_CUSTOM\_NOW
+:OP_APPX_CUSTOM_NOW
 cls
-call :RUN\_DP VOL
-set "AP\_DRV=!TARGET\_DRV!"
-if not defined AP\_DRV if "%IS\_WINPE%"=="0" set "AP\_DRV=%SystemDrive%"
-set "IN\_APD="
-set /p "IN\_APD=!L\_P\_WIN\_DRV! \[!AP\_DRV!]: "
-call :CLEAN\_INPUT IN\_APD
-if defined IN\_APD set "AP\_DRV=!IN\_APD!"
-if not defined AP\_DRV goto :OPT\_OPTIMIZE\_MENU
-call :NORM\_DRIVE AP\_DRV
-if not defined AP\_DRV goto :OPT\_OPTIMIZE\_MENU
-if "%IS\_WINPE%"=="1" if /i "!AP\_DRV!"=="X:" (echo !L\_ERR\_XDRV! \& pause \& goto :OPT\_OPTIMIZE\_MENU)
+call :RUN_DP VOL
+set "AP_DRV=!TARGET_DRV!"
+if not defined AP_DRV if "%IS_WINPE%"=="0" set "AP_DRV=%SystemDrive%"
+set "IN_APD="
+set /p "IN_APD=!L_P_WIN_DRV! [!AP_DRV!]: "
+call :CLEAN_INPUT IN_APD
+if defined IN_APD set "AP_DRV=!IN_APD!"
+if not defined AP_DRV goto :OPT_OPTIMIZE_MENU
+call :NORM_DRIVE AP_DRV
+if not defined AP_DRV goto :OPT_OPTIMIZE_MENU
+if "%IS_WINPE%"=="1" if /i "!AP_DRV!"=="X:" (echo !L_ERR_XDRV! & pause & goto :OPT_OPTIMIZE_MENU)
 
-set "AP\_KW="
-set /p "AP\_KW=Enter keyword to match \[e.g. Xbox, Bing, Clipchamp]: "
-call :CLEAN\_INPUT AP\_KW
-if not defined AP\_KW goto :OPT\_OPTIMIZE\_MENU
+set "AP_KW="
+set /p "AP_KW=Enter keyword to match [e.g. Xbox, Bing, Clipchamp]: "
+call :CLEAN_INPUT AP_KW
+if not defined AP_KW goto :OPT_OPTIMIZE_MENU
 
-set "\_D\_TGT=/Image:!AP\_DRV!"
-if "%IS\_WINPE%"=="0" if /i "!AP\_DRV!"=="%SystemDrive%" set "\_D\_TGT=/Online"
+set "_D_TGT=/Image:!AP_DRV!\"
+if "%IS_WINPE%"=="0" if /i "!AP_DRV!"=="%SystemDrive%" set "_D_TGT=/Online"
 
-if "!READ\_ONLY!"=="1" (
-set "\_KW\_SUM=dism /English !\_D\_TGT! /Remove-ProvisionedAppxPackage \[Keyword:!AP\_KW!]"
-call :ANNOUNCE\_CMD \_KW\_SUM
-call :FINISH\_CMD \_KW\_SUM 0
-pause
-goto :OPT\_OPTIMIZE\_MENU
+if "!READ_ONLY!"=="1" (
+    set "_KW_SUM=dism /English !_D_TGT! /Remove-ProvisionedAppxPackage [Keyword:!AP_KW!]"
+    call :ANNOUNCE_CMD _KW_SUM
+    call :FINISH_CMD _KW_SUM 0
+    pause
+    goto :OPT_OPTIMIZE_MENU
 )
 
-dism /English !\_D\_TGT! /Get-ProvisionedAppxPackages > "!APPX\_TMP!" 2>\&1
+dism /English !_D_TGT! /Get-ProvisionedAppxPackages > "!APPX_TMP!" 2>&1
 if errorlevel 1 (
-echo \[ERROR] DISM /Get-ProvisionedAppxPackages failed \[Code: !ERRORLEVEL!].
-echo         Older WinPE may not support servicing newer Windows 11 images.
-del /f /q "!APPX\_TMP!" >nul 2>\&1
-pause
-goto :OPT\_OPTIMIZE\_MENU
+    echo [ERROR] DISM /Get-ProvisionedAppxPackages failed [Code: !ERRORLEVEL!].
+    echo         Older WinPE may not support servicing newer Windows 11 images.
+    del /f /q "!APPX_TMP!" >nul 2>&1
+    pause
+    goto :OPT_OPTIMIZE_MENU
 )
 
 echo.
-echo Matching packages on !AP\_DRV!:
-set "\_MC=0"
-for /f "tokens=2 delims=:" %%P in ('findstr /i /b "PackageName" "!APPX\_TMP!"') do (
-set "\_PKG=%%P"
-set "\_PKG=!\_PKG: =!"
-echo !\_PKG! | findstr /i /l /c:"!AP\_KW!" >nul
-if not errorlevel 1 (
-set /a \_MC+=1
-set "*MP*!\_MC!=!\_PKG!"
-echo   \[!\_MC!] !\_PKG!
+echo Matching packages on !AP_DRV!:
+set "_MC=0"
+for /f "tokens=2 delims=:" %%P in ('findstr /i /b "PackageName" "!APPX_TMP!"') do (
+    set "_PKG=%%P"
+    set "_PKG=!_PKG: =!"
+    echo !_PKG! | findstr /i /l /c:"!AP_KW!" >nul
+    if not errorlevel 1 (
+        set /a _MC+=1
+        set "_MP_!_MC!=!_PKG!"
+        echo   [!_MC!] !_PKG!
+    )
 )
-)
-del /f /q "!APPX\_TMP!" >nul 2>\&1
-if "!\_MC!"=="0" (
-echo \[INFO] No provisioned packages matched "!AP\_KW!".
-pause
-goto :OPT\_OPTIMIZE\_MENU
+del /f /q "!APPX_TMP!" >nul 2>&1
+if "!_MC!"=="0" (
+    echo [INFO] No provisioned packages matched "!AP_KW!".
+    pause
+    goto :OPT_OPTIMIZE_MENU
 )
 echo.
-set "AP\_CONF="
-set /p "AP\_CONF=Type YES to remove all !\_MC! matched package\[s]: "
-call :CLEAN\_INPUT AP\_CONF
-if /i not "!AP\_CONF!"=="YES" goto :OPT\_OPTIMIZE\_MENU
+set "AP_CONF="
+set /p "AP_CONF=Type YES to remove all !_MC! matched package[s]: "
+call :CLEAN_INPUT AP_CONF
+if /i not "!AP_CONF!"=="YES" goto :OPT_OPTIMIZE_MENU
 
-set "\_K\_OK=0"
-set "\_K\_NG=0"
-set "\_KW\_SUM=dism !\_D\_TGT! /Remove-ProvisionedAppxPackage \[kw:!AP\_KW!, cnt:!\_MC!]"
-call :ANNOUNCE\_CMD \_KW\_SUM
-for /L %%K in (1,1,!\_MC!) do (
-echo   \[CMD] dism /English !\_D\_TGT! /Remove-ProvisionedAppxPackage /PackageName:!*MP*%%K!
->>"!LOG\_FILE!" echo \[%DATE% %TIME%] CMD: dism /English !\_D\_TGT! /Remove-ProvisionedAppxPackage /PackageName:!*MP*%%K!
-dism /English !\_D\_TGT! /Remove-ProvisionedAppxPackage /PackageName:!*MP*%%K! >nul
-if not errorlevel 1 (
-echo   \[OK] Removed !*MP*%%K!
-set /a \_K\_OK+=1
-) else (
-echo   \[WARN] Failed \[Code: !ERRORLEVEL!]
-set /a \_K\_NG+=1
+set "_K_OK=0"
+set "_K_NG=0"
+set "_KW_SUM=dism !_D_TGT! /Remove-ProvisionedAppxPackage [kw:!AP_KW!, cnt:!_MC!]"
+call :ANNOUNCE_CMD _KW_SUM
+for /L %%K in (1,1,!_MC!) do (
+    echo   [CMD] dism /English !_D_TGT! /Remove-ProvisionedAppxPackage /PackageName:!_MP_%%K!
+    >>"!LOG_FILE!" echo [%DATE% %TIME%] CMD: dism /English !_D_TGT! /Remove-ProvisionedAppxPackage /PackageName:!_MP_%%K!
+    dism /English !_D_TGT! /Remove-ProvisionedAppxPackage /PackageName:!_MP_%%K! >nul
+    if not errorlevel 1 (
+        echo   [OK] Removed !_MP_%%K!
+        set /a _K_OK+=1
+    ) else (
+        echo   [WARN] Failed [Code: !ERRORLEVEL!]
+        set /a _K_NG+=1
+    )
 )
-)
-set "\_KW\_SUM=dism !\_D\_TGT! /Remove-Appx \[kw:!AP\_KW! OK:!\_K\_OK! Fail:!\_K\_NG!]"
-call :FINISH\_CMD \_KW\_SUM !\_K\_NG!
+set "_KW_SUM=dism !_D_TGT! /Remove-Appx [kw:!AP_KW! OK:!_K_OK! Fail:!_K_NG!]"
+call :FINISH_CMD _KW_SUM !_K_NG!
 pause
-goto :OPT\_OPTIMIZE\_MENU
+goto :OPT_OPTIMIZE_MENU
 
 :: ============================================================================
-:: \[W] Windows To Go \[WTG] Mode and USB Disk Prep \[Preview + Copy]
+:: [W] Windows To Go [WTG] Mode and USB Disk Prep [Preview + Copy]
 :: ============================================================================
-:OPT\_WTG\_MENU
-call :BUILD\_INSTALL\_CMDS
+:OPT_WTG_MENU
+call :BUILD_INSTALL_CMDS
 cls
 echo ============================================================================
-echo  \[W] !L\_MW!
+echo  [W] !L_MW!
 echo ============================================================================
-echo   WTG Install Mode           : \[!WTG\_MODE!] \[PortableOperatingSystem=1, No FastStartup]
-echo   Shield Host Internal Disks : \[!WTG\_SAN\_SHIELD!] \[SanPolicy=4]
-echo   Current Target / Boot      : \[!TARGET\_DRV!] / \[!BOOT\_DRV!] \[FW: !FW\_MODE!]
+echo   WTG Install Mode           : [!WTG_MODE!] [PortableOperatingSystem=1, No FastStartup]
+echo   Shield Host Internal Disks : [!WTG_SAN_SHIELD!] [SanPolicy=4]
+echo   Current Target / Boot      : [!TARGET_DRV!] / [!BOOT_DRV!] [FW: !FW_MODE!]
 echo ----------------------------------------------------------------------------
-echo   \[1] !L\_WT1! \[!WTG\_MODE!]
-echo   \[2] !L\_WT2! \[!WTG\_SAN\_SHIELD!]
-echo   \[3] !L\_WT3!
-echo   \[4] !L\_WT4!
-echo   \[5] !L\_WT5!
-echo   \[C] !L\_COPY\_PREV! \[WTG BCDBoot]   ^|   \[0] !L\_BACK!
+echo   [1] !L_WT1! [!WTG_MODE!]
+echo   [2] !L_WT2! [!WTG_SAN_SHIELD!]
+echo   [3] !L_WT3!
+echo   [4] !L_WT4!
+echo   [5] !L_WT5!
+echo   [C] !L_COPY_PREV! [WTG BCDBoot]   ^|   [0] !L_BACK!
 echo ----------------------------------------------------------------------------
-echo   \[!L\_PREV\_HDR!]
-set "\_PT=!TARGET\_DRV!"
-if not defined \_PT set "\_PT=<Target>"
-if "!WTG\_MODE!"=="Y" (
-echo    Reg  : PortableOS=1 / Hiberboot=0 / Hibernate=0 / SanPolicy=!WTG\_SAN\_SHIELD! \[!\_PT!]
-if defined PREV\_BCD (
-call :FMT\_TRUNC PREV\_BCD \_PB 63
-echo    Boot : !\_PB!
+echo   [!L_PREV_HDR!]
+set "_PT=!TARGET_DRV!"
+if not defined _PT set "_PT=<Target>"
+if "!WTG_MODE!"=="Y" (
+    echo    Reg  : PortableOS=1 / Hiberboot=0 / Hibernate=0 / SanPolicy=!WTG_SAN_SHIELD! [!_PT!]
+    if defined PREV_BCD (
+        call :FMT_TRUNC PREV_BCD _PB 63
+        echo    Boot : !_PB!
+    ) else (
+        echo    Boot : [BCDBoot Disabled]
+    )
 ) else (
-echo    Boot : \[BCDBoot Disabled]
+    echo    WTG  : [Off - toggle Option 1 or prep USB in Option 3/4]
 )
-) else (
-echo    WTG  : \[Off - toggle Option 1 or prep USB in Option 3/4]
-)
-if defined CLIP\_MSG (echo   !CLIP\_MSG! \& set "CLIP\_MSG=")
+if defined CLIP_MSG (echo   !CLIP_MSG! & set "CLIP_MSG=")
 echo ============================================================================
-set "WT\_SEL="
-set /p "WT\_SEL=!L\_P\_OPT! "
-call :CLEAN\_INPUT WT\_SEL
+set "WT_SEL="
+set /p "WT_SEL=!L_P_OPT! "
+call :CLEAN_INPUT WT_SEL
 
-if "!WT\_SEL!"=="1" (
-if "!WTG\_MODE!"=="N" (set "WTG\_MODE=Y" \& set "KEEP\_DEF=Y") else (set "WTG\_MODE=N")
-goto :OPT\_WTG\_MENU
+if "!WT_SEL!"=="1" (
+    if "!WTG_MODE!"=="N" (set "WTG_MODE=Y" & set "KEEP_DEF=Y") else (set "WTG_MODE=N")
+    goto :OPT_WTG_MENU
 )
-if "!WT\_SEL!"=="2" (
-if "!WTG\_SAN\_SHIELD!"=="Y" (set "WTG\_SAN\_SHIELD=N") else (set "WTG\_SAN\_SHIELD=Y")
-goto :OPT\_WTG\_MENU
+if "!WT_SEL!"=="2" (
+    if "!WTG_SAN_SHIELD!"=="Y" (set "WTG_SAN_SHIELD=N") else (set "WTG_SAN_SHIELD=Y")
+    goto :OPT_WTG_MENU
 )
-if "!WT\_SEL!"=="3" goto :WTG\_PART\_MBR
-if "!WT\_SEL!"=="4" goto :WTG\_PART\_GPT
-if "!WT\_SEL!"=="5" goto :WTG\_APPLY\_NOW
-if /i "!WT\_SEL!"=="C" (
-if defined PREV\_BCD (call :COPY\_SINGLE\_VAR PREV\_BCD "WTG BCDBoot") else (set "CLIP\_MSG=\[INFO] BCDBoot is disabled.")
-goto :OPT\_WTG\_MENU
+if "!WT_SEL!"=="3" goto :WTG_PART_MBR
+if "!WT_SEL!"=="4" goto :WTG_PART_GPT
+if "!WT_SEL!"=="5" goto :WTG_APPLY_NOW
+if /i "!WT_SEL!"=="C" (
+    if defined PREV_BCD (call :COPY_SINGLE_VAR PREV_BCD "WTG BCDBoot") else (set "CLIP_MSG=[INFO] BCDBoot is disabled.")
+    goto :OPT_WTG_MENU
 )
-if "!WT\_SEL!"=="0" goto :MAIN\_MENU
-goto :OPT\_WTG\_MENU
+if "!WT_SEL!"=="0" goto :MAIN_MENU
+goto :OPT_WTG_MENU
 
-:WTG\_PART\_MBR
+:WTG_PART_MBR
 cls
 echo ============================================================================
-echo  !L\_WARN\_WIPE! \[WTG MBR Dual-Boot: UEFI + Legacy BIOS]
+echo  !L_WARN_WIPE! [WTG MBR Dual-Boot: UEFI + Legacy BIOS]
 echo ============================================================================
-call :RUN\_DP OVERVIEW
+call :RUN_DP OVERVIEW
 echo ----------------------------------------------------------------------------
-set "DP\_D="
-set /p "DP\_D=!L\_P\_DISKNUM! "
-call :CLEAN\_INPUT DP\_D
-if not defined DP\_D goto :OPT\_WTG\_MENU
-call :IS\_NUM DP\_D \_D\_OK
-if "!\_D\_OK!"=="0" (echo !L\_ERR\_NUM! \& pause \& goto :OPT\_WTG\_MENU)
+set "DP_D="
+set /p "DP_D=!L_P_DISKNUM! "
+call :CLEAN_INPUT DP_D
+if not defined DP_D goto :OPT_WTG_MENU
+call :IS_NUM DP_D _D_OK
+if "!_D_OK!"=="0" (echo !L_ERR_NUM! & pause & goto :OPT_WTG_MENU)
 
-if "!IS\_ADMIN!"=="1" (
-echo.
-echo --- Current Details and Partitions on Disk !DP\_D! ---
-call :RUN\_DP PARTS !DP\_D!
-echo ----------------------------------------------------------------------------
-if "%IS\_WINPE%"=="0" echo !L\_WARN\_NOT\_OSDISK! \[Active OS: %SystemDrive%]
-echo.
+if "!IS_ADMIN!"=="1" (
+    echo.
+    echo --- Current Details and Partitions on Disk !DP_D! ---
+    call :RUN_DP PARTS !DP_D!
+    echo ----------------------------------------------------------------------------
+    if "%IS_WINPE%"=="0" echo !L_WARN_NOT_OSDISK! [Active OS: %SystemDrive%]
+    echo.
 )
 
-set "EFI\_LTR=U"
-set "WIN\_LTR=V"
-set "IN\_EL="
-set /p "IN\_EL=USB Boot FAT32 letter \[default U]: "
-call :CLEAN\_INPUT IN\_EL
-if defined IN\_EL set "EFI\_LTR=!IN\_EL!"
-set "IN\_WL="
-set /p "IN\_WL=USB Windows NTFS letter \[default V]: "
-call :CLEAN\_INPUT IN\_WL
-if defined IN\_WL set "WIN\_LTR=!IN\_WL!"
+set "EFI_LTR=U"
+set "WIN_LTR=V"
+set "IN_EL="
+set /p "IN_EL=USB Boot FAT32 letter [default U]: "
+call :CLEAN_INPUT IN_EL
+if defined IN_EL set "EFI_LTR=!IN_EL!"
+set "IN_WL="
+set /p "IN_WL=USB Windows NTFS letter [default V]: "
+call :CLEAN_INPUT IN_WL
+if defined IN_WL set "WIN_LTR=!IN_WL!"
 
-call :NORM\_LETTER EFI\_LTR
-call :NORM\_LETTER WIN\_LTR
-if not defined EFI\_LTR (echo !L\_ERR\_LTR! \& pause \& goto :OPT\_WTG\_MENU)
-if not defined WIN\_LTR (echo !L\_ERR\_LTR! \& pause \& goto :OPT\_WTG\_MENU)
-if "%IS\_WINPE%"=="1" if /i "!EFI\_LTR!"=="X" (echo !L\_ERR\_XDRV! \& pause \& goto :OPT\_WTG\_MENU)
-if "%IS\_WINPE%"=="1" if /i "!WIN\_LTR!"=="X" (echo !L\_ERR\_XDRV! \& pause \& goto :OPT\_WTG\_MENU)
-if /i "!EFI\_LTR!"=="!WIN\_LTR!" (echo !L\_ERR\_SAME\_LTR! \& pause \& goto :OPT\_WTG\_MENU)
-if "!READ\_ONLY!"=="0" (
-call :IS\_LETTER\_USED !EFI\_LTR! \_UE
-if "!\_UE!"=="1" (echo !L\_ERR\_USED! !EFI\_LTR!: \& pause \& goto :OPT\_WTG\_MENU)
-call :IS\_LETTER\_USED !WIN\_LTR! \_UW
-if "!\_UW!"=="1" (echo !L\_ERR\_USED! !WIN\_LTR!: \& pause \& goto :OPT\_WTG\_MENU)
+call :NORM_LETTER EFI_LTR
+call :NORM_LETTER WIN_LTR
+if not defined EFI_LTR (echo !L_ERR_LTR! & pause & goto :OPT_WTG_MENU)
+if not defined WIN_LTR (echo !L_ERR_LTR! & pause & goto :OPT_WTG_MENU)
+if "%IS_WINPE%"=="1" if /i "!EFI_LTR!"=="X" (echo !L_ERR_XDRV! & pause & goto :OPT_WTG_MENU)
+if "%IS_WINPE%"=="1" if /i "!WIN_LTR!"=="X" (echo !L_ERR_XDRV! & pause & goto :OPT_WTG_MENU)
+if /i "!EFI_LTR!"=="!WIN_LTR!" (echo !L_ERR_SAME_LTR! & pause & goto :OPT_WTG_MENU)
+if "!READ_ONLY!"=="0" (
+    call :IS_LETTER_USED !EFI_LTR! _UE
+    if "!_UE!"=="1" (echo !L_ERR_USED! !EFI_LTR!: & pause & goto :OPT_WTG_MENU)
+    call :IS_LETTER_USED !WIN_LTR! _UW
+    if "!_UW!"=="1" (echo !L_ERR_USED! !WIN_LTR!: & pause & goto :OPT_WTG_MENU)
 )
 
 (
-echo select disk !DP\_D!
-echo clean
-echo convert mbr
-echo create partition primary size=300
-echo format quick fs=fat32 label="WTG\_BOOT"
-echo active
-echo assign letter=!EFI\_LTR!
-echo create partition primary
-echo format quick fs=ntfs label="WTG\_WIN"
-echo assign letter=!WIN\_LTR!
-echo list volume
-echo exit
-) > "!DP\_SCRIPT!"
+    echo select disk !DP_D!
+    echo clean
+    echo convert mbr
+    echo create partition primary size=300
+    echo format quick fs=fat32 label="WTG_BOOT"
+    echo active
+    echo assign letter=!EFI_LTR!
+    echo create partition primary
+    echo format quick fs=ntfs label="WTG_WIN"
+    echo assign letter=!WIN_LTR!
+    echo list volume
+    echo exit
+) > "!DP_SCRIPT!"
 
-:WTG\_MBR\_PROMPT
+:WTG_MBR_PROMPT
 echo.
-echo --- \[!L\_PREV\_HDR!] DiskPart WTG MBR Script for Disk !DP\_D! ---
-for /f "usebackq delims=" %%L in ("!DP\_SCRIPT!") do echo   diskpart^> %%L
+echo --- [!L_PREV_HDR!] DiskPart WTG MBR Script for Disk !DP_D! ---
+for /f "usebackq delims=" %%L in ("!DP_SCRIPT!") do echo   diskpart^> %%L
 echo ----------------------------------------------------------------------------
-if defined CLIP\_MSG (echo   !CLIP\_MSG! \& set "CLIP\_MSG=")
-set "\_DP\_SUM=diskpart^> disk !DP\_D! ; clean ; WTG MBR ; boot(!EFI\_LTR!:) ; win(!WIN\_LTR!:)"
+if defined CLIP_MSG (echo   !CLIP_MSG! & set "CLIP_MSG=")
+set "_DP_SUM=diskpart^> disk !DP_D! ; clean ; WTG MBR ; boot(!EFI_LTR!:) ; win(!WIN_LTR!:)"
 
-if "!READ\_ONLY!"=="1" (
-set "DP\_CONF="
-set /p "DP\_CONF=\[READ-ONLY] C=Copy script | A=Apply WTG settings only | Enter=Back: "
-call :CLEAN\_INPUT DP\_CONF
-if /i "!DP\_CONF!"=="C" (
-call :COPY\_FILE "!DP\_SCRIPT!" "DiskPart WTG MBR Script"
-goto :WTG\_MBR\_PROMPT
-)
-if /i "!DP\_CONF!"=="A" (
-call :ANNOUNCE\_CMD \_DP\_SUM
-call :FINISH\_CMD \_DP\_SUM 0
-set "TARGET\_DRV=!WIN\_LTR!:"
-set "BOOT\_DRV=!EFI\_LTR!:"
-set "FW\_MODE=ALL"
-set "DO\_BCD=Y"
-set "KEEP\_DEF=Y"
-set "WTG\_MODE=Y"
-set "NO\_BITLOCKER=Y"
-set "BCD\_STORE="
-echo \[READ-ONLY] Applied WTG MBR Target=!TARGET\_DRV! Boot=!BOOT\_DRV! \[ALL] to settings.
-pause
-)
-del /f /q "!DP\_SCRIPT!" >nul 2>\&1
-goto :OPT\_WTG\_MENU
-)
-
-set "DP\_CONF="
-set /p "DP\_CONF=Type CLEAN!DP\_D! to run, or C to copy script \[empty cancels]: "
-call :CLEAN\_INPUT DP\_CONF
-if /i "!DP\_CONF!"=="C" (
-call :COPY\_FILE "!DP\_SCRIPT!" "DiskPart WTG MBR Script"
-goto :WTG\_MBR\_PROMPT
-)
-if /i not "!DP\_CONF!"=="CLEAN!DP\_D!" (
-del /f /q "!DP\_SCRIPT!" >nul 2>\&1
-goto :OPT\_WTG\_MENU
+if "!READ_ONLY!"=="1" (
+    set "DP_CONF="
+    set /p "DP_CONF=[READ-ONLY] C=Copy script | A=Apply WTG settings only | Enter=Back: "
+    call :CLEAN_INPUT DP_CONF
+    if /i "!DP_CONF!"=="C" (
+        call :COPY_FILE "!DP_SCRIPT!" "DiskPart WTG MBR Script"
+        goto :WTG_MBR_PROMPT
+    )
+    if /i "!DP_CONF!"=="A" (
+        call :ANNOUNCE_CMD _DP_SUM
+        call :FINISH_CMD _DP_SUM 0
+        set "TARGET_DRV=!WIN_LTR!:"
+        set "BOOT_DRV=!EFI_LTR!:"
+        set "FW_MODE=ALL"
+        set "DO_BCD=Y"
+        set "KEEP_DEF=Y"
+        set "WTG_MODE=Y"
+        set "NO_BITLOCKER=Y"
+        set "BCD_STORE="
+        echo [READ-ONLY] Applied WTG MBR Target=!TARGET_DRV! Boot=!BOOT_DRV! [ALL] to settings.
+        pause
+    )
+    del /f /q "!DP_SCRIPT!" >nul 2>&1
+    goto :OPT_WTG_MENU
 )
 
-call :ANNOUNCE\_CMD \_DP\_SUM
-diskpart /s "!DP\_SCRIPT!"
-set "DP\_RC=!ERRORLEVEL!"
-del /f /q "!DP\_SCRIPT!" >nul 2>\&1
-call :FINISH\_CMD \_DP\_SUM !DP\_RC!
+set "DP_CONF="
+set /p "DP_CONF=Type CLEAN!DP_D! to run, or C to copy script [empty cancels]: "
+call :CLEAN_INPUT DP_CONF
+if /i "!DP_CONF!"=="C" (
+    call :COPY_FILE "!DP_SCRIPT!" "DiskPart WTG MBR Script"
+    goto :WTG_MBR_PROMPT
+)
+if /i not "!DP_CONF!"=="CLEAN!DP_D!" (
+    del /f /q "!DP_SCRIPT!" >nul 2>&1
+    goto :OPT_WTG_MENU
+)
 
-if "!DP\_RC!"=="0" (
-set "TARGET\_DRV=!WIN\_LTR!:"
-set "BOOT\_DRV=!EFI\_LTR!:"
-set "FW\_MODE=ALL"
-set "DO\_BCD=Y"
-set "KEEP\_DEF=Y"
-set "WTG\_MODE=Y"
-set "NO\_BITLOCKER=Y"
-set "BCD\_STORE="
-echo \[OK] WTG MBR Ready: Target=!TARGET\_DRV! Boot=!BOOT\_DRV! \[ALL / UEFI+BIOS]
+call :ANNOUNCE_CMD _DP_SUM
+diskpart /s "!DP_SCRIPT!"
+set "DP_RC=!ERRORLEVEL!"
+del /f /q "!DP_SCRIPT!" >nul 2>&1
+call :FINISH_CMD _DP_SUM !DP_RC!
+
+if "!DP_RC!"=="0" (
+    set "TARGET_DRV=!WIN_LTR!:"
+    set "BOOT_DRV=!EFI_LTR!:"
+    set "FW_MODE=ALL"
+    set "DO_BCD=Y"
+    set "KEEP_DEF=Y"
+    set "WTG_MODE=Y"
+    set "NO_BITLOCKER=Y"
+    set "BCD_STORE="
+    echo [OK] WTG MBR Ready: Target=!TARGET_DRV! Boot=!BOOT_DRV! [ALL / UEFI+BIOS]
 ) else (
-echo \[ERROR] DiskPart Code !DP\_RC!
-echo \[TIP] Removable USB flash drives may not allow dual partitions on older Windows.
-echo       Use an external USB SSD \[Fixed Disk] or partition inside WinPE instead.
+    echo [ERROR] DiskPart Code !DP_RC!
+    echo [TIP] Removable USB flash drives may not allow dual partitions on older Windows.
+    echo       Use an external USB SSD [Fixed Disk] or partition inside WinPE instead.
 )
 pause
-goto :OPT\_WTG\_MENU
+goto :OPT_WTG_MENU
 
-:WTG\_PART\_GPT
+:WTG_PART_GPT
 cls
 echo ============================================================================
-echo  !L\_WARN\_WIPE! \[WTG GPT Pure UEFI]
+echo  !L_WARN_WIPE! [WTG GPT Pure UEFI]
 echo ============================================================================
-call :RUN\_DP OVERVIEW
+call :RUN_DP OVERVIEW
 echo ----------------------------------------------------------------------------
-set "DP\_D="
-set /p "DP\_D=!L\_P\_DISKNUM! "
-call :CLEAN\_INPUT DP\_D
-if not defined DP\_D goto :OPT\_WTG\_MENU
-call :IS\_NUM DP\_D \_D\_OK
-if "!\_D\_OK!"=="0" (echo !L\_ERR\_NUM! \& pause \& goto :OPT\_WTG\_MENU)
+set "DP_D="
+set /p "DP_D=!L_P_DISKNUM! "
+call :CLEAN_INPUT DP_D
+if not defined DP_D goto :OPT_WTG_MENU
+call :IS_NUM DP_D _D_OK
+if "!_D_OK!"=="0" (echo !L_ERR_NUM! & pause & goto :OPT_WTG_MENU)
 
-if "!IS\_ADMIN!"=="1" (
-echo.
-echo --- Current Details and Partitions on Disk !DP\_D! ---
-call :RUN\_DP PARTS !DP\_D!
-echo ----------------------------------------------------------------------------
-if "%IS\_WINPE%"=="0" echo !L\_WARN\_NOT\_OSDISK! \[Active OS: %SystemDrive%]
-echo.
+if "!IS_ADMIN!"=="1" (
+    echo.
+    echo --- Current Details and Partitions on Disk !DP_D! ---
+    call :RUN_DP PARTS !DP_D!
+    echo ----------------------------------------------------------------------------
+    if "%IS_WINPE%"=="0" echo !L_WARN_NOT_OSDISK! [Active OS: %SystemDrive%]
+    echo.
 )
 
-set "EFI\_LTR=U"
-set "WIN\_LTR=V"
-set "IN\_EL="
-set /p "IN\_EL=USB EFI FAT32 letter \[default U]: "
-call :CLEAN\_INPUT IN\_EL
-if defined IN\_EL set "EFI\_LTR=!IN\_EL!"
-set "IN\_WL="
-set /p "IN\_WL=USB Windows NTFS letter \[default V]: "
-call :CLEAN\_INPUT IN\_WL
-if defined IN\_WL set "WIN\_LTR=!IN\_WL!"
+set "EFI_LTR=U"
+set "WIN_LTR=V"
+set "IN_EL="
+set /p "IN_EL=USB EFI FAT32 letter [default U]: "
+call :CLEAN_INPUT IN_EL
+if defined IN_EL set "EFI_LTR=!IN_EL!"
+set "IN_WL="
+set /p "IN_WL=USB Windows NTFS letter [default V]: "
+call :CLEAN_INPUT IN_WL
+if defined IN_WL set "WIN_LTR=!IN_WL!"
 
-call :NORM\_LETTER EFI\_LTR
-call :NORM\_LETTER WIN\_LTR
-if not defined EFI\_LTR (echo !L\_ERR\_LTR! \& pause \& goto :OPT\_WTG\_MENU)
-if not defined WIN\_LTR (echo !L\_ERR\_LTR! \& pause \& goto :OPT\_WTG\_MENU)
-if "%IS\_WINPE%"=="1" if /i "!EFI\_LTR!"=="X" (echo !L\_ERR\_XDRV! \& pause \& goto :OPT\_WTG\_MENU)
-if "%IS\_WINPE%"=="1" if /i "!WIN\_LTR!"=="X" (echo !L\_ERR\_XDRV! \& pause \& goto :OPT\_WTG\_MENU)
-if /i "!EFI\_LTR!"=="!WIN\_LTR!" (echo !L\_ERR\_SAME\_LTR! \& pause \& goto :OPT\_WTG\_MENU)
-if "!READ\_ONLY!"=="0" (
-call :IS\_LETTER\_USED !EFI\_LTR! \_UE
-if "!\_UE!"=="1" (echo !L\_ERR\_USED! !EFI\_LTR!: \& pause \& goto :OPT\_WTG\_MENU)
-call :IS\_LETTER\_USED !WIN\_LTR! \_UW
-if "!\_UW!"=="1" (echo !L\_ERR\_USED! !WIN\_LTR!: \& pause \& goto :OPT\_WTG\_MENU)
+call :NORM_LETTER EFI_LTR
+call :NORM_LETTER WIN_LTR
+if not defined EFI_LTR (echo !L_ERR_LTR! & pause & goto :OPT_WTG_MENU)
+if not defined WIN_LTR (echo !L_ERR_LTR! & pause & goto :OPT_WTG_MENU)
+if "%IS_WINPE%"=="1" if /i "!EFI_LTR!"=="X" (echo !L_ERR_XDRV! & pause & goto :OPT_WTG_MENU)
+if "%IS_WINPE%"=="1" if /i "!WIN_LTR!"=="X" (echo !L_ERR_XDRV! & pause & goto :OPT_WTG_MENU)
+if /i "!EFI_LTR!"=="!WIN_LTR!" (echo !L_ERR_SAME_LTR! & pause & goto :OPT_WTG_MENU)
+if "!READ_ONLY!"=="0" (
+    call :IS_LETTER_USED !EFI_LTR! _UE
+    if "!_UE!"=="1" (echo !L_ERR_USED! !EFI_LTR!: & pause & goto :OPT_WTG_MENU)
+    call :IS_LETTER_USED !WIN_LTR! _UW
+    if "!_UW!"=="1" (echo !L_ERR_USED! !WIN_LTR!: & pause & goto :OPT_WTG_MENU)
 )
 
 (
-echo select disk !DP\_D!
-echo clean
-echo convert gpt
-echo create partition efi size=260
-echo format quick fs=fat32 label="WTG\_EFI"
-echo assign letter=!EFI\_LTR!
-echo create partition msr size=16
-echo create partition primary
-echo format quick fs=ntfs label="WTG\_WIN"
-echo assign letter=!WIN\_LTR!
-echo list volume
-echo exit
-) > "!DP\_SCRIPT!"
+    echo select disk !DP_D!
+    echo clean
+    echo convert gpt
+    echo create partition efi size=260
+    echo format quick fs=fat32 label="WTG_EFI"
+    echo assign letter=!EFI_LTR!
+    echo create partition msr size=16
+    echo create partition primary
+    echo format quick fs=ntfs label="WTG_WIN"
+    echo assign letter=!WIN_LTR!
+    echo list volume
+    echo exit
+) > "!DP_SCRIPT!"
 
-:WTG\_GPT\_PROMPT
+:WTG_GPT_PROMPT
 echo.
-echo --- \[!L\_PREV\_HDR!] DiskPart WTG GPT Script for Disk !DP\_D! ---
-for /f "usebackq delims=" %%L in ("!DP\_SCRIPT!") do echo   diskpart^> %%L
+echo --- [!L_PREV_HDR!] DiskPart WTG GPT Script for Disk !DP_D! ---
+for /f "usebackq delims=" %%L in ("!DP_SCRIPT!") do echo   diskpart^> %%L
 echo ----------------------------------------------------------------------------
-if defined CLIP\_MSG (echo   !CLIP\_MSG! \& set "CLIP\_MSG=")
-set "\_DP\_SUM=diskpart^> disk !DP\_D! ; clean ; WTG GPT ; efi(!EFI\_LTR!:) ; win(!WIN\_LTR!:)"
+if defined CLIP_MSG (echo   !CLIP_MSG! & set "CLIP_MSG=")
+set "_DP_SUM=diskpart^> disk !DP_D! ; clean ; WTG GPT ; efi(!EFI_LTR!:) ; win(!WIN_LTR!:)"
 
-if "!READ\_ONLY!"=="1" (
-set "DP\_CONF="
-set /p "DP\_CONF=\[READ-ONLY] C=Copy script | A=Apply WTG settings only | Enter=Back: "
-call :CLEAN\_INPUT DP\_CONF
-if /i "!DP\_CONF!"=="C" (
-call :COPY\_FILE "!DP\_SCRIPT!" "DiskPart WTG GPT Script"
-goto :WTG\_GPT\_PROMPT
-)
-if /i "!DP\_CONF!"=="A" (
-call :ANNOUNCE\_CMD \_DP\_SUM
-call :FINISH\_CMD \_DP\_SUM 0
-set "TARGET\_DRV=!WIN\_LTR!:"
-set "BOOT\_DRV=!EFI\_LTR!:"
-set "FW\_MODE=UEFI"
-set "DO\_BCD=Y"
-set "KEEP\_DEF=Y"
-set "WTG\_MODE=Y"
-set "NO\_BITLOCKER=Y"
-set "BCD\_STORE="
-echo \[READ-ONLY] Applied WTG GPT Target=!TARGET\_DRV! Boot=!BOOT\_DRV! \[UEFI] to settings.
-pause
-)
-del /f /q "!DP\_SCRIPT!" >nul 2>\&1
-goto :OPT\_WTG\_MENU
-)
-
-set "DP\_CONF="
-set /p "DP\_CONF=Type CLEAN!DP\_D! to run, or C to copy script \[empty cancels]: "
-call :CLEAN\_INPUT DP\_CONF
-if /i "!DP\_CONF!"=="C" (
-call :COPY\_FILE "!DP\_SCRIPT!" "DiskPart WTG GPT Script"
-goto :WTG\_GPT\_PROMPT
-)
-if /i not "!DP\_CONF!"=="CLEAN!DP\_D!" (
-del /f /q "!DP\_SCRIPT!" >nul 2>\&1
-goto :OPT\_WTG\_MENU
+if "!READ_ONLY!"=="1" (
+    set "DP_CONF="
+    set /p "DP_CONF=[READ-ONLY] C=Copy script | A=Apply WTG settings only | Enter=Back: "
+    call :CLEAN_INPUT DP_CONF
+    if /i "!DP_CONF!"=="C" (
+        call :COPY_FILE "!DP_SCRIPT!" "DiskPart WTG GPT Script"
+        goto :WTG_GPT_PROMPT
+    )
+    if /i "!DP_CONF!"=="A" (
+        call :ANNOUNCE_CMD _DP_SUM
+        call :FINISH_CMD _DP_SUM 0
+        set "TARGET_DRV=!WIN_LTR!:"
+        set "BOOT_DRV=!EFI_LTR!:"
+        set "FW_MODE=UEFI"
+        set "DO_BCD=Y"
+        set "KEEP_DEF=Y"
+        set "WTG_MODE=Y"
+        set "NO_BITLOCKER=Y"
+        set "BCD_STORE="
+        echo [READ-ONLY] Applied WTG GPT Target=!TARGET_DRV! Boot=!BOOT_DRV! [UEFI] to settings.
+        pause
+    )
+    del /f /q "!DP_SCRIPT!" >nul 2>&1
+    goto :OPT_WTG_MENU
 )
 
-call :ANNOUNCE\_CMD \_DP\_SUM
-diskpart /s "!DP\_SCRIPT!"
-set "DP\_RC=!ERRORLEVEL!"
-del /f /q "!DP\_SCRIPT!" >nul 2>\&1
-call :FINISH\_CMD \_DP\_SUM !DP\_RC!
+set "DP_CONF="
+set /p "DP_CONF=Type CLEAN!DP_D! to run, or C to copy script [empty cancels]: "
+call :CLEAN_INPUT DP_CONF
+if /i "!DP_CONF!"=="C" (
+    call :COPY_FILE "!DP_SCRIPT!" "DiskPart WTG GPT Script"
+    goto :WTG_GPT_PROMPT
+)
+if /i not "!DP_CONF!"=="CLEAN!DP_D!" (
+    del /f /q "!DP_SCRIPT!" >nul 2>&1
+    goto :OPT_WTG_MENU
+)
 
-if "!DP\_RC!"=="0" (
-set "TARGET\_DRV=!WIN\_LTR!:"
-set "BOOT\_DRV=!EFI\_LTR!:"
-set "FW\_MODE=UEFI"
-set "DO\_BCD=Y"
-set "KEEP\_DEF=Y"
-set "WTG\_MODE=Y"
-set "NO\_BITLOCKER=Y"
-set "BCD\_STORE="
-echo \[OK] WTG GPT Ready: Target=!TARGET\_DRV! Boot=!BOOT\_DRV! \[UEFI]
+call :ANNOUNCE_CMD _DP_SUM
+diskpart /s "!DP_SCRIPT!"
+set "DP_RC=!ERRORLEVEL!"
+del /f /q "!DP_SCRIPT!" >nul 2>&1
+call :FINISH_CMD _DP_SUM !DP_RC!
+
+if "!DP_RC!"=="0" (
+    set "TARGET_DRV=!WIN_LTR!:"
+    set "BOOT_DRV=!EFI_LTR!:"
+    set "FW_MODE=UEFI"
+    set "DO_BCD=Y"
+    set "KEEP_DEF=Y"
+    set "WTG_MODE=Y"
+    set "NO_BITLOCKER=Y"
+    set "BCD_STORE="
+    echo [OK] WTG GPT Ready: Target=!TARGET_DRV! Boot=!BOOT_DRV! [UEFI]
 ) else (
-echo \[ERROR] DiskPart Code !DP\_RC!
-echo \[TIP] Removable USB flash drives may not allow GPT/EFI on older Windows.
-echo       Use an external USB SSD \[Fixed Disk] or partition inside WinPE instead.
+    echo [ERROR] DiskPart Code !DP_RC!
+    echo [TIP] Removable USB flash drives may not allow GPT/EFI on older Windows.
+    echo       Use an external USB SSD [Fixed Disk] or partition inside WinPE instead.
 )
 pause
-goto :OPT\_WTG\_MENU
+goto :OPT_WTG_MENU
 
-:WTG\_APPLY\_NOW
+:WTG_APPLY_NOW
 cls
-call :RUN\_DP VOL
-set "WT\_DRV=!TARGET\_DRV!"
-set "IN\_WTD="
-set /p "IN\_WTD=!L\_P\_WIN\_DRV! \[!WT\_DRV!]: "
-call :CLEAN\_INPUT IN\_WTD
-if defined IN\_WTD set "WT\_DRV=!IN\_WTD!"
-if not defined WT\_DRV goto :OPT\_WTG\_MENU
-call :NORM\_DRIVE WT\_DRV
-if not defined WT\_DRV goto :OPT\_WTG\_MENU
-if "%IS\_WINPE%"=="1" if /i "!WT\_DRV!"=="X:" (echo !L\_ERR\_XDRV! \& pause \& goto :OPT\_WTG\_MENU)
-if "%IS\_WINPE%"=="0" if /i "!WT\_DRV!"=="%SystemDrive%" (echo !L\_ERR\_SYSDRV! \& pause \& goto :OPT\_WTG\_MENU)
-call :APPLY\_WTG\_POLICY "!WT\_DRV!"
+call :RUN_DP VOL
+set "WT_DRV=!TARGET_DRV!"
+set "IN_WTD="
+set /p "IN_WTD=!L_P_WIN_DRV! [!WT_DRV!]: "
+call :CLEAN_INPUT IN_WTD
+if defined IN_WTD set "WT_DRV=!IN_WTD!"
+if not defined WT_DRV goto :OPT_WTG_MENU
+call :NORM_DRIVE WT_DRV
+if not defined WT_DRV goto :OPT_WTG_MENU
+if "%IS_WINPE%"=="1" if /i "!WT_DRV!"=="X:" (echo !L_ERR_XDRV! & pause & goto :OPT_WTG_MENU)
+if "%IS_WINPE%"=="0" if /i "!WT_DRV!"=="%SystemDrive%" (echo !L_ERR_SYSDRV! & pause & goto :OPT_WTG_MENU)
+call :APPLY_WTG_POLICY "!WT_DRV!"
 pause
-goto :OPT\_WTG\_MENU
+goto :OPT_WTG_MENU
 
 :: ============================================================================
-:: \[I] Optional Fallback: Extract Install Image from ISO
+:: [I] Optional Fallback: Extract Install Image from ISO
 :: ============================================================================
-:OPT\_EXTRACT\_ISO
+:OPT_EXTRACT_ISO
 cls
 echo ============================================================================
-echo  \[I] !L\_MI!
+echo  [I] !L_MI!
 echo ============================================================================
-call :FIND\_7Z
-if "%IS\_WINPE%"=="1" (
+call :FIND_7Z
+if "%IS_WINPE%"=="1" (
+    if defined SEVENZ (
+        echo [7-Zip] "!SEVENZ!"
+    ) else (
+        echo [INFO] WinPE needs 64-bit 7z.exe + 7z.dll for raw .iso extraction.
+        set "IN_7Z="
+        set /p "IN_7Z=7z.exe path: "
+        call :CLEAN_INPUT IN_7Z
+        if not defined IN_7Z goto :MAIN_MENU
+        if not exist "!IN_7Z!" (echo !L_ERR_NOTFOUND! & pause & goto :OPT_EXTRACT_ISO)
+        set "SEVENZ=!IN_7Z!"
+    )
+)
+set "IN_ISO="
+set /p "IN_ISO=ISO path [drag-and-drop]: "
+call :CLEAN_INPUT IN_ISO
+if not defined IN_ISO goto :MAIN_MENU
+if not exist "!IN_ISO!" (echo !L_ERR_NOTFOUND! & pause & goto :OPT_EXTRACT_ISO)
+
+if "%IS_WINPE%"=="1" goto :EXTRACT_WITH_7Z
 if defined SEVENZ (
-echo \[7-Zip] "!SEVENZ!"
-) else (
-echo \[INFO] WinPE needs 64-bit 7z.exe + 7z.dll for raw .iso extraction.
-set "IN\_7Z="
-set /p "IN\_7Z=7z.exe path: "
-call :CLEAN\_INPUT IN\_7Z
-if not defined IN\_7Z goto :MAIN\_MENU
-if not exist "!IN\_7Z!" (echo !L\_ERR\_NOTFOUND! \& pause \& goto :OPT\_EXTRACT\_ISO)
-set "SEVENZ=!IN\_7Z!"
+    echo   [1] Windows Native ISO Mount [Default]   [2] 7-Zip Extract
+    set "ISO_M="
+    set /p "ISO_M=Select [1/2, default 1]: "
+    call :CLEAN_INPUT ISO_M
+    if "!ISO_M!"=="2" goto :EXTRACT_WITH_7Z
 )
-)
-set "IN\_ISO="
-set /p "IN\_ISO=ISO path \[drag-and-drop]: "
-call :CLEAN\_INPUT IN\_ISO
-if not defined IN\_ISO goto :MAIN\_MENU
-if not exist "!IN\_ISO!" (echo !L\_ERR\_NOTFOUND! \& pause \& goto :OPT\_EXTRACT\_ISO)
+goto :EXTRACT_NATIVE_WIN
 
-if "%IS\_WINPE%"=="1" goto :EXTRACT\_WITH\_7Z
-if defined SEVENZ (
-echo   \[1] Windows Native ISO Mount \[Default]   \[2] 7-Zip Extract
-set "ISO\_M="
-set /p "ISO\_M=Select \[1/2, default 1]: "
-call :CLEAN\_INPUT ISO\_M
-if "!ISO\_M!"=="2" goto :EXTRACT\_WITH\_7Z
+:EXTRACT_WITH_7Z
+for %%F in ("!IN_ISO!") do set "ISO_DRV=%%~dF"
+set "DEF_OUT=!ISO_DRV!\ExtractedWIM"
+set "EXT_DIR="
+set /p "EXT_DIR=!L_P_OUT_DIR! [!DEF_OUT!]: "
+call :CLEAN_INPUT EXT_DIR
+if not defined EXT_DIR set "EXT_DIR=!DEF_OUT!"
+if "!EXT_DIR:~-1!"=="\" set "EXT_DIR=!EXT_DIR:~0,-1!"
+if "!EXT_DIR:~2!"=="" (set "SZ_OUT=-o!EXT_DIR!\") else (set "SZ_OUT=-o"!EXT_DIR!"")
+set "_RUN_CMD="!SEVENZ!" e "!IN_ISO!" sources\install*.wim sources\install*.esd sources\install*.swm !SZ_OUT! -y"
+if "!READ_ONLY!"=="1" (
+    call :EXEC_VAR _RUN_CMD
+    pause
+    goto :MAIN_MENU
 )
-goto :EXTRACT\_NATIVE\_WIN
+if not exist "!EXT_DIR!\" mkdir "!EXT_DIR!" >nul 2>&1
+if not exist "!EXT_DIR!\" (echo [ERROR] Cannot create folder: "!EXT_DIR!" & pause & goto :OPT_EXTRACT_ISO)
+del /f /q "!EXT_DIR!\install.wim" "!EXT_DIR!\install.esd" "!EXT_DIR!\install*.swm" >nul 2>&1
+call :EXEC_VAR _RUN_CMD
+if not "!_EXEC_RC!"=="0" (
+    echo [ERROR] 7-Zip extraction failed [check NTFS / 4GB limit / free space].
+    del /f /q "!EXT_DIR!\install.wim" "!EXT_DIR!\install.esd" "!EXT_DIR!\install*.swm" >nul 2>&1
+    pause
+    goto :MAIN_MENU
+)
+goto :CHECK_EXTRACTED
 
-:EXTRACT\_WITH\_7Z
-for %%F in ("!IN\_ISO!") do set "ISO\_DRV=%%\~dF"
-set "DEF\_OUT=!ISO\_DRV!\\ExtractedWIM"
-set "EXT\_DIR="
-set /p "EXT\_DIR=!L\_P\_OUT\_DIR! \[!DEF\_OUT!]: "
-call :CLEAN\_INPUT EXT\_DIR
-if not defined EXT\_DIR set "EXT\_DIR=!DEF\_OUT!"
-if "!EXT\_DIR:\~-1!"=="" set "EXT\_DIR=!EXT\_DIR:\~0,-1!"
-if "!EXT\_DIR:\~2!"=="" (set "SZ\_OUT=-o!EXT\_DIR!") else (set "SZ\_OUT=-o"!EXT\_DIR!"")
-set "\_RUN\_CMD="!SEVENZ!" e "!IN\_ISO!" sources\\install\*.wim sources\\install\*.esd sources\\install\*.swm !SZ\_OUT! -y"
-if "!READ\_ONLY!"=="1" (
-call :EXEC\_VAR \_RUN\_CMD
-pause
-goto :MAIN\_MENU
+:EXTRACT_NATIVE_WIN
+set "MNT_DRV="
+call :MOUNT_ISO_WIN "!IN_ISO!" MNT_DRV
+if not defined MNT_DRV goto :MAIN_MENU
+if not exist "!MNT_DRV!\sources\install.*" (
+    echo !L_ERR_NOTFOUND! !MNT_DRV!\sources\install.*
+    pause
+    goto :MAIN_MENU
 )
-if not exist "!EXT\_DIR!" mkdir "!EXT\_DIR!" >nul 2>\&1
-if not exist "!EXT\_DIR!" (echo \[ERROR] Cannot create folder: "!EXT\_DIR!" \& pause \& goto :OPT\_EXTRACT\_ISO)
-del /f /q "!EXT\_DIR!\\install.wim" "!EXT\_DIR!\\install.esd" "!EXT\_DIR!\\install\*.swm" >nul 2>\&1
-call :EXEC\_VAR \_RUN\_CMD
-if not "!\_EXEC\_RC!"=="0" (
-echo \[ERROR] 7-Zip extraction failed \[check NTFS / 4GB limit / free space].
-del /f /q "!EXT\_DIR!\\install.wim" "!EXT\_DIR!\\install.esd" "!EXT\_DIR!\\install\*.swm" >nul 2>\&1
-pause
-goto :MAIN\_MENU
+dir /b "!MNT_DRV!\sources\install.*"
+echo   [1] Use directly from mounted ISO [Default]   [2] Copy to folder
+set "EXT_MODE="
+set /p "EXT_MODE=Select [1/2, default 1]: "
+call :CLEAN_INPUT EXT_MODE
+if not "!EXT_MODE!"=="2" (
+    set "FOUND_IMG="
+    if exist "!MNT_DRV!\sources\install.wim" set "FOUND_IMG=!MNT_DRV!\sources\install.wim"
+    if not defined FOUND_IMG if exist "!MNT_DRV!\sources\install.esd" set "FOUND_IMG=!MNT_DRV!\sources\install.esd"
+    if not defined FOUND_IMG if exist "!MNT_DRV!\sources\install.swm" set "FOUND_IMG=!MNT_DRV!\sources\install.swm"
+    if defined FOUND_IMG (
+        set "IMG_PATH=!FOUND_IMG!"
+        set "IMG_SRC_NOTE=ISO Mount"
+        set "AUTO_CNT=0"
+        set "AUTO_DRVS="
+        set "WIM_INDEX="
+        goto :OPT_SELECT_INDEX
+    )
+    goto :MAIN_MENU
 )
-goto :CHECK\_EXTRACTED
-
-:EXTRACT\_NATIVE\_WIN
-set "MNT\_DRV="
-call :MOUNT\_ISO\_WIN "!IN\_ISO!" MNT\_DRV
-if not defined MNT\_DRV goto :MAIN\_MENU
-if not exist "!MNT\_DRV!\\sources\\install.*" (
-echo !L\_ERR\_NOTFOUND! !MNT\_DRV!\\sources\\install.*
-pause
-goto :MAIN\_MENU
+if "!READ_ONLY!"=="1" (
+    echo [READ-ONLY] File copy skipped; select [1] to use mounted ISO path directly.
+    pause
+    goto :MAIN_MENU
 )
-dir /b "!MNT\_DRV!\\sources\\install.*"
-echo   \[1] Use directly from mounted ISO \[Default]   \[2] Copy to folder
-set "EXT\_MODE="
-set /p "EXT\_MODE=Select \[1/2, default 1]: "
-call :CLEAN\_INPUT EXT\_MODE
-if not "!EXT\_MODE!"=="2" (
-set "FOUND\_IMG="
-if exist "!MNT\_DRV!\\sources\\install.wim" set "FOUND\_IMG=!MNT\_DRV!\\sources\\install.wim"
-if not defined FOUND\_IMG if exist "!MNT\_DRV!\\sources\\install.esd" set "FOUND\_IMG=!MNT\_DRV!\\sources\\install.esd"
-if not defined FOUND\_IMG if exist "!MNT\_DRV!\\sources\\install.swm" set "FOUND\_IMG=!MNT\_DRV!\\sources\\install.swm"
-if defined FOUND\_IMG (
-set "IMG\_PATH=!FOUND\_IMG!"
-set "IMG\_SRC\_NOTE=ISO Mount"
-set "AUTO\_CNT=0"
-set "AUTO\_DRVS="
-set "WIM\_INDEX="
-goto :OPT\_SELECT\_INDEX
+for %%F in ("!IN_ISO!") do set "ISO_DRV=%%~dF"
+set "DEF_OUT=!ISO_DRV!\ExtractedWIM"
+set "EXT_DIR="
+set /p "EXT_DIR=!L_P_OUT_DIR! [!DEF_OUT!]: "
+call :CLEAN_INPUT EXT_DIR
+if not defined EXT_DIR set "EXT_DIR=!DEF_OUT!"
+if "!EXT_DIR:~-1!"=="\" set "EXT_DIR=!EXT_DIR:~0,-1!"
+if not exist "!EXT_DIR!\" mkdir "!EXT_DIR!" >nul 2>&1
+if not exist "!EXT_DIR!\" (echo [ERROR] Cannot create folder: "!EXT_DIR!" & pause & goto :OPT_EXTRACT_ISO)
+del /f /q "!EXT_DIR!\install.wim" "!EXT_DIR!\install.esd" "!EXT_DIR!\install*.swm" >nul 2>&1
+set "COPY_ERR=0"
+if exist "!MNT_DRV!\sources\install.wim" (
+    set "_RUN_CMD=copy /y "!MNT_DRV!\sources\install.wim" "!EXT_DIR!\""
+    call :EXEC_VAR _RUN_CMD
+    if not "!_EXEC_RC!"=="0" set "COPY_ERR=1"
 )
-goto :MAIN\_MENU
+if exist "!MNT_DRV!\sources\install.esd" (
+    set "_RUN_CMD=copy /y "!MNT_DRV!\sources\install.esd" "!EXT_DIR!\""
+    call :EXEC_VAR _RUN_CMD
+    if not "!_EXEC_RC!"=="0" set "COPY_ERR=1"
 )
-if "!READ\_ONLY!"=="1" (
-echo \[READ-ONLY] File copy skipped; select \[1] to use mounted ISO path directly.
-pause
-goto :MAIN\_MENU
+if exist "!MNT_DRV!\sources\install*.swm" (
+    set "_RUN_CMD=copy /y "!MNT_DRV!\sources\install*.swm" "!EXT_DIR!\""
+    call :EXEC_VAR _RUN_CMD
+    if not "!_EXEC_RC!"=="0" set "COPY_ERR=1"
 )
-for %%F in ("!IN\_ISO!") do set "ISO\_DRV=%%\~dF"
-set "DEF\_OUT=!ISO\_DRV!\\ExtractedWIM"
-set "EXT\_DIR="
-set /p "EXT\_DIR=!L\_P\_OUT\_DIR! \[!DEF\_OUT!]: "
-call :CLEAN\_INPUT EXT\_DIR
-if not defined EXT\_DIR set "EXT\_DIR=!DEF\_OUT!"
-if "!EXT\_DIR:\~-1!"=="" set "EXT\_DIR=!EXT\_DIR:\~0,-1!"
-if not exist "!EXT\_DIR!" mkdir "!EXT\_DIR!" >nul 2>\&1
-if not exist "!EXT\_DIR!" (echo \[ERROR] Cannot create folder: "!EXT\_DIR!" \& pause \& goto :OPT\_EXTRACT\_ISO)
-del /f /q "!EXT\_DIR!\\install.wim" "!EXT\_DIR!\\install.esd" "!EXT\_DIR!\\install*.swm" >nul 2>\&1
-set "COPY\_ERR=0"
-if exist "!MNT\_DRV!\\sources\\install.wim" (
-set "\_RUN\_CMD=copy /y "!MNT\_DRV!\\sources\\install.wim" "!EXT\_DIR!""
-call :EXEC\_VAR \_RUN\_CMD
-if not "!\_EXEC\_RC!"=="0" set "COPY\_ERR=1"
-)
-if exist "!MNT\_DRV!\\sources\\install.esd" (
-set "\_RUN\_CMD=copy /y "!MNT\_DRV!\\sources\\install.esd" "!EXT\_DIR!""
-call :EXEC\_VAR \_RUN\_CMD
-if not "!\_EXEC\_RC!"=="0" set "COPY\_ERR=1"
-)
-if exist "!MNT\_DRV!\\sources\\install\*.swm" (
-set "\_RUN\_CMD=copy /y "!MNT\_DRV!\\sources\\install\*.swm" "!EXT\_DIR!""
-call :EXEC\_VAR \_RUN\_CMD
-if not "!\_EXEC\_RC!"=="0" set "COPY\_ERR=1"
-)
-if "!COPY\_ERR!"=="1" (
-echo \[ERROR] Copy failed.
-del /f /q "!EXT\_DIR!\\install.wim" "!EXT\_DIR!\\install.esd" "!EXT\_DIR!\\install\*.swm" >nul 2>\&1
-pause
-goto :MAIN\_MENU
+if "!COPY_ERR!"=="1" (
+    echo [ERROR] Copy failed.
+    del /f /q "!EXT_DIR!\install.wim" "!EXT_DIR!\install.esd" "!EXT_DIR!\install*.swm" >nul 2>&1
+    pause
+    goto :MAIN_MENU
 )
 
-:CHECK\_EXTRACTED
-set "FOUND\_EXT="
-if exist "!EXT\_DIR!\\install.wim" set "FOUND\_EXT=!EXT\_DIR!\\install.wim"
-if not defined FOUND\_EXT if exist "!EXT\_DIR!\\install.esd" set "FOUND\_EXT=!EXT\_DIR!\\install.esd"
-if not defined FOUND\_EXT if exist "!EXT\_DIR!\\install.swm" set "FOUND\_EXT=!EXT\_DIR!\\install.swm"
-set "EXT\_SIZE=0"
-if defined FOUND\_EXT for %%S in ("!FOUND\_EXT!") do set "EXT\_SIZE=%%\~zS"
-if defined FOUND\_EXT if not "!EXT\_SIZE!"=="0" (
-set "IMG\_PATH=!FOUND\_EXT!"
-set "IMG\_SRC\_NOTE=ISO Extracted"
-set "AUTO\_CNT=0"
-set "AUTO\_DRVS="
-set "WIM\_INDEX="
-goto :OPT\_SELECT\_INDEX
+:CHECK_EXTRACTED
+set "FOUND_EXT="
+if exist "!EXT_DIR!\install.wim" set "FOUND_EXT=!EXT_DIR!\install.wim"
+if not defined FOUND_EXT if exist "!EXT_DIR!\install.esd" set "FOUND_EXT=!EXT_DIR!\install.esd"
+if not defined FOUND_EXT if exist "!EXT_DIR!\install.swm" set "FOUND_EXT=!EXT_DIR!\install.swm"
+set "EXT_SIZE=0"
+if defined FOUND_EXT for %%S in ("!FOUND_EXT!") do set "EXT_SIZE=%%~zS"
+if defined FOUND_EXT if not "!EXT_SIZE!"=="0" (
+    set "IMG_PATH=!FOUND_EXT!"
+    set "IMG_SRC_NOTE=ISO Extracted"
+    set "AUTO_CNT=0"
+    set "AUTO_DRVS="
+    set "WIM_INDEX="
+    goto :OPT_SELECT_INDEX
 )
-echo \[ERROR] Valid image not found.
+echo [ERROR] Valid image not found.
 pause
-goto :MAIN\_MENU
+goto :MAIN_MENU
 
 :: ============================================================================
-:: \[9] Execute Full Installation Pipeline \[Or Copy / Export in Read-Only Mode]
+:: [9] Execute Full Installation Pipeline [Or Copy / Export in Read-Only Mode]
 :: ============================================================================
-:OPT\_RUN\_INSTALL
+:OPT_RUN_INSTALL
 cls
 echo ============================================================================
-if "!READ\_ONLY!"=="1" (
-echo  \[9] !L\_M9! \[READ-ONLY / GENERATOR]
+if "!READ_ONLY!"=="1" (
+    echo  [9] !L_M9! [READ-ONLY / GENERATOR]
 ) else (
-echo  \[9] !L\_M9!
+    echo  [9] !L_M9!
 )
 echo ============================================================================
-if not defined IMG\_PATH (echo !L\_ERR\_NOIMG! \& pause \& goto :MAIN\_MENU)
-if not defined WIM\_INDEX (echo !L\_ERR\_NOIDX! \& pause \& goto :MAIN\_MENU)
-if not defined TARGET\_DRV (echo !L\_ERR\_NOTGT! \& pause \& goto :MAIN\_MENU)
-if "%IS\_WINPE%"=="1" if /i "!TARGET\_DRV!"=="X:" (echo !L\_ERR\_XDRV! \& pause \& goto :MAIN\_MENU)
-if "%IS\_WINPE%"=="0" if /i "!TARGET\_DRV!"=="%SystemDrive%" (echo !L\_ERR\_SYSDRV! \& pause \& goto :MAIN\_MENU)
+if not defined IMG_PATH (echo !L_ERR_NOIMG! & pause & goto :MAIN_MENU)
+if not defined WIM_INDEX (echo !L_ERR_NOIDX! & pause & goto :MAIN_MENU)
+if not defined TARGET_DRV (echo !L_ERR_NOTGT! & pause & goto :MAIN_MENU)
+if "%IS_WINPE%"=="1" if /i "!TARGET_DRV!"=="X:" (echo !L_ERR_XDRV! & pause & goto :MAIN_MENU)
+if "%IS_WINPE%"=="0" if /i "!TARGET_DRV!"=="%SystemDrive%" (echo !L_ERR_SYSDRV! & pause & goto :MAIN_MENU)
 
-if "!READ\_ONLY!"=="0" (
-if not exist "!IMG\_PATH!" (echo !L\_ERR\_NOTFOUND! "!IMG\_PATH!" \& pause \& goto :MAIN\_MENU)
-if not exist "!TARGET\_DRV!" (echo !L\_ERR\_NOTFOUND! !TARGET\_DRV!\\ \& pause \& goto :MAIN\_MENU)
-)
-
-if /i "!DO\_BCD!"=="Y" (
-if "!WTG\_MODE!"=="Y" if /i "!BOOT\_DRV!"=="AUTO" (
-echo !L\_ERR\_WTG\_BOOT!
-pause
-goto :MAIN\_MENU
-)
-if /i not "!BOOT\_DRV!"=="AUTO" (
-if "!READ\_ONLY!"=="0" if not exist "!BOOT\_DRV!" (
-echo !L\_ERR\_NOTFOUND! !BOOT\_DRV!  
-pause
-goto :MAIN\_MENU
-)
-if /i "!BOOT\_DRV!"=="!TARGET\_DRV!" (
-if "!WTG\_MODE!"=="Y" (echo !L\_ERR\_SAME\_UEFI! \& pause \& goto :MAIN\_MENU)
-if /i not "!FW\_MODE!"=="BIOS" (echo !L\_ERR\_SAME\_UEFI! \& pause \& goto :MAIN\_MENU)
-)
-)
+if "!READ_ONLY!"=="0" (
+    if not exist "!IMG_PATH!" (echo !L_ERR_NOTFOUND! "!IMG_PATH!" & pause & goto :MAIN_MENU)
+    if not exist "!TARGET_DRV!\" (echo !L_ERR_NOTFOUND! !TARGET_DRV!\ & pause & goto :MAIN_MENU)
 )
 
-if "!READ\_ONLY!"=="0" if defined DRV\_DIR if not exist "!DRV\_DIR!" (
-echo !L\_ERR\_NOTFOUND! "!DRV\_DIR!"
-pause
-goto :MAIN\_MENU
+if /i "!DO_BCD!"=="Y" (
+    if "!WTG_MODE!"=="Y" if /i "!BOOT_DRV!"=="AUTO" (
+        echo !L_ERR_WTG_BOOT!
+        pause
+        goto :MAIN_MENU
+    )
+    if /i not "!BOOT_DRV!"=="AUTO" (
+        if "!READ_ONLY!"=="0" if not exist "!BOOT_DRV!\" (
+            echo !L_ERR_NOTFOUND! !BOOT_DRV!\
+            pause
+            goto :MAIN_MENU
+        )
+        if /i "!BOOT_DRV!"=="!TARGET_DRV!" (
+            if "!WTG_MODE!"=="Y" (echo !L_ERR_SAME_UEFI! & pause & goto :MAIN_MENU)
+            if /i not "!FW_MODE!"=="BIOS" (echo !L_ERR_SAME_UEFI! & pause & goto :MAIN_MENU)
+        )
+    )
+)
+
+if "!READ_ONLY!"=="0" if defined DRV_DIR if not exist "!DRV_DIR!\" (
+    echo !L_ERR_NOTFOUND! "!DRV_DIR!"
+    pause
+    goto :MAIN_MENU
 )
 
 :: Build exact commands from Single Source of Truth
-call :BUILD\_INSTALL\_CMDS
+call :BUILD_INSTALL_CMDS
 
-:RUN\_INSTALL\_PROMPT
-if "!READ\_ONLY!"=="0" (
-set "\_FREE\_LINE="
-for /f "delims=" %%L in ('dir "!TARGET\_DRV!" 2^>nul') do set "\_FREE\_LINE=%%L"
-if defined \_FREE\_LINE echo   \[!TARGET\_DRV!] !\_FREE\_LINE!
+:RUN_INSTALL_PROMPT
+if "!READ_ONLY!"=="0" (
+    set "_FREE_LINE="
+    for /f "delims=" %%L in ('dir "!TARGET_DRV!\" 2^>nul') do set "_FREE_LINE=%%L"
+    if defined _FREE_LINE echo   [!TARGET_DRV!] !_FREE_LINE!
 )
-echo   \[Log] !LOG\_FILE!
-if defined \_SWM\_BASE (
-echo   \[SWM] Matched split files \[ensure only one split set is in this folder]:
-for %%M in ("!\_SWM\_BASE!\*.swm") do echo         - %%\~nxM
+echo   [Log] !LOG_FILE!
+if defined _SWM_BASE (
+    echo   [SWM] Matched split files [ensure only one split set is in this folder]:
+    for %%M in ("!_SWM_BASE!*.swm") do echo         - %%~nxM
 )
 echo.
-echo   \[Step 1] !CMD\_APPLY!
-if defined CMD\_DRV echo   \[Step 2] !CMD\_DRV!
-if "!SKIP\_OOBE!"=="Y" echo   \[OOBE  ] unattend.xml + BypassNRO \[!OOBE\_MODE!]
-if "!NO\_BITLOCKER!"=="Y" echo   \[BitLck] PreventDeviceEncryption=1 \[Off]
-if "!NO\_ADS!"=="Y" echo   \[NoAds ] Disable Ads, Consumer Features and Telemetry
-if "!DEBLOAT\_APPX!"=="Y" echo   \[Appx  ] Remove Preset Provisioned Bloatware \[DISM]
-if "!WTG\_MODE!"=="Y" echo   \[WTG   ] PortableOperatingSystem=1, No FastStartup \[SAN:!WTG\_SAN\_SHIELD!]
-if defined CMD\_BCD echo   \[Boot  ] !CMD\_BCD!
+echo   [Step 1] !CMD_APPLY!
+if defined CMD_DRV echo   [Step 2] !CMD_DRV!
+if "!SKIP_OOBE!"=="Y" echo   [OOBE  ] unattend.xml + BypassNRO [!OOBE_MODE!]
+if "!NO_BITLOCKER!"=="Y" echo   [BitLck] PreventDeviceEncryption=1 [Off]
+if "!NO_ADS!"=="Y" echo   [NoAds ] Disable Ads, Consumer Features and Telemetry
+if "!DEBLOAT_APPX!"=="Y" echo   [Appx  ] Remove Preset Provisioned Bloatware [DISM]
+if "!WTG_MODE!"=="Y" echo   [WTG   ] PortableOperatingSystem=1, No FastStartup [SAN:!WTG_SAN_SHIELD!]
+if defined CMD_BCD echo   [Boot  ] !CMD_BCD!
 echo ============================================================================
-if defined CLIP\_MSG (echo   !CLIP\_MSG! \& set "CLIP\_MSG=")
+if defined CLIP_MSG (echo   !CLIP_MSG! & set "CLIP_MSG=")
 
-if "!READ\_ONLY!"=="1" (
-echo   \[READ-ONLY] !L\_RO\_NO\_EXEC!
-set "CONFIRM="
-set /p "CONFIRM=Type COPY to copy commands, EXPORT to save .cmd \[Enter=Back]: "
-call :CLEAN\_INPUT CONFIRM
-if /i "!CONFIRM!"=="COPY" (
-call :COPY\_PIPELINE\_CMDS
-cls
-echo ============================================================================
-echo  \[9] !L\_M9! \[READ-ONLY / GENERATOR]
-echo ============================================================================
-goto :RUN\_INSTALL\_PROMPT
-)
-if /i "!CONFIRM!"=="EXPORT" (
-call :EXPORT\_PIPELINE\_FILE
-cls
-echo ============================================================================
-echo  \[9] !L\_M9! \[READ-ONLY / GENERATOR]
-echo ============================================================================
-goto :RUN\_INSTALL\_PROMPT
-)
-goto :MAIN\_MENU
+if "!READ_ONLY!"=="1" (
+    echo   [READ-ONLY] !L_RO_NO_EXEC!
+    set "CONFIRM="
+    set /p "CONFIRM=Type COPY to copy commands, EXPORT to save .cmd [Enter=Back]: "
+    call :CLEAN_INPUT CONFIRM
+    if /i "!CONFIRM!"=="COPY" (
+        call :COPY_PIPELINE_CMDS
+        cls
+        echo ============================================================================
+        echo  [9] !L_M9! [READ-ONLY / GENERATOR]
+        echo ============================================================================
+        goto :RUN_INSTALL_PROMPT
+    )
+    if /i "!CONFIRM!"=="EXPORT" (
+        call :EXPORT_PIPELINE_FILE
+        cls
+        echo ============================================================================
+        echo  [9] !L_M9! [READ-ONLY / GENERATOR]
+        echo ============================================================================
+        goto :RUN_INSTALL_PROMPT
+    )
+    goto :MAIN_MENU
 )
 
 set "CONFIRM="
 set /p "CONFIRM=Type YES to run, COPY to copy commands, or EXPORT to save .cmd: "
-call :CLEAN\_INPUT CONFIRM
+call :CLEAN_INPUT CONFIRM
 if /i "!CONFIRM!"=="COPY" (
-call :COPY\_PIPELINE\_CMDS
-cls
-echo ============================================================================
-echo  \[9] !L\_M9!
-echo ============================================================================
-goto :RUN\_INSTALL\_PROMPT
+    call :COPY_PIPELINE_CMDS
+    cls
+    echo ============================================================================
+    echo  [9] !L_M9!
+    echo ============================================================================
+    goto :RUN_INSTALL_PROMPT
 )
 if /i "!CONFIRM!"=="EXPORT" (
-call :EXPORT\_PIPELINE\_FILE
-cls
-echo ============================================================================
-echo  \[9] !L\_M9!
-echo ============================================================================
-goto :RUN\_INSTALL\_PROMPT
+    call :EXPORT_PIPELINE_FILE
+    cls
+    echo ============================================================================
+    echo  [9] !L_M9!
+    echo ============================================================================
+    goto :RUN_INSTALL_PROMPT
 )
-if /i not "!CONFIRM!"=="YES" goto :MAIN\_MENU
+if /i not "!CONFIRM!"=="YES" goto :MAIN_MENU
 
-set "LOCKED\_HIVES="
-set "STEP\_WARNS="
-call :LOG\_MSG "================ START INSTALL \[v!APP\_VER! / WinPE=%IS\_WINPE%] ================"
-call :LOG\_VAR IMG\_PATH
-call :LOG\_MSG "Index=!WIM\_INDEX! Target=!TARGET\_DRV! Boot=!BOOT\_DRV! FW=!FW\_MODE! WTG=!WTG\_MODE!"
-
-echo.
-echo === \[1] Applying Windows Image ===
-call :EXEC\_VAR CMD\_APPLY
-if not "!\_EXEC\_RC!"=="0" (echo \[ERROR] DISM /Apply-Image Code !\_EXEC\_RC! \& pause \& goto :MAIN\_MENU)
-
-if defined CMD\_DRV (
-echo.
-echo === \[2] Injecting Offline Drivers ===
-call :EXEC\_VAR CMD\_DRV
-if not "!\_EXEC\_RC!"=="0" (
-echo \[WARNING] Driver injection returned code !\_EXEC\_RC! - continuing...
-set "STEP\_WARNS=!STEP\_WARNS! \[Step2:Add-Driver=!\_EXEC\_RC!]"
-)
-)
-if "!SKIP\_OOBE!"=="Y" (
-echo.
-echo === \[3] Applying OOBE Bypass \[unattend.xml] ===
-call :APPLY\_OOBE\_UNATTEND "!TARGET\_DRV!"
-if not "!\_SUB\_RC!"=="0" set "STEP\_WARNS=!STEP\_WARNS! \[Step3:OOBE=!\_SUB\_RC!]"
-)
-if "!NO\_BITLOCKER!"=="Y" (
-echo.
-echo === \[4] Disabling Auto BitLocker ===
-call :APPLY\_BITLOCKER\_POLICY "!TARGET\_DRV!" 1
-if not "!\_SUB\_RC!"=="0" set "STEP\_WARNS=!STEP\_WARNS! \[Step4:BitLocker=!\_SUB\_RC!]"
-)
-if "!NO\_ADS!"=="Y" (
-echo.
-echo === \[5] Disabling Ads and Telemetry ===
-call :APPLY\_ADS\_TELEMETRY "!TARGET\_DRV!"
-if not "!\_SUB\_RC!"=="0" set "STEP\_WARNS=!STEP\_WARNS! \[Step5:AdsTel=!\_SUB\_RC!]"
-)
-if "!DEBLOAT\_APPX!"=="Y" (
-echo.
-echo === \[6] Removing Provisioned Bloatware Appx ===
-call :APPLY\_DEBLOAT\_PRESET "!TARGET\_DRV!"
-if not "!\_SUB\_RC!"=="0" set "STEP\_WARNS=!STEP\_WARNS! \[Step6:Debloat=!\_SUB\_RC!]"
-)
-if "!WTG\_MODE!"=="Y" (
-echo.
-echo === \[7] Applying Windows To Go Registry Tweaks ===
-call :APPLY\_WTG\_POLICY "!TARGET\_DRV!"
-if not "!\_SUB\_RC!"=="0" set "STEP\_WARNS=!STEP\_WARNS! \[Step7:WTG=!\_SUB\_RC!]"
-)
-if defined CMD\_BCD (
-echo.
-echo === \[8] Creating Bootloader \[BCDBoot] ===
-call :EXEC\_VAR CMD\_BCD
-if not "!\_EXEC\_RC!"=="0" (echo \[ERROR] BCDBoot Code !\_EXEC\_RC! \& pause \& goto :MAIN\_MENU)
-)
-
-call :LOG\_MSG "================ INSTALL COMPLETED ================"
-
-if defined LOCKED\_HIVES (
-echo.
-echo ============================================================================
-echo  \[WARNING] Some offline registry hives remained locked: !LOCKED\_HIVES!
-echo            Unloading is required before ejecting USB or rebooting cleanly.
-echo ============================================================================
-set "RT\_UNL="
-set /p "RT\_UNL=Retry unloading locked hives now? \[Y/N]: "
-call :CLEAN\_INPUT RT\_UNL
-if /i "!RT\_UNL!"=="Y" (
-for %%H in (!LOCKED\_HIVES!) do (
-reg unload %%H >nul 2>\&1
-if errorlevel 1 (
-echo   \[STILL LOCKED] Run manually: reg unload %%H
-) else (
-echo   \[OK] Unloaded %%H
-)
-)
-)
-)
+set "LOCKED_HIVES="
+set "STEP_WARNS="
+call :LOG_MSG "================ START INSTALL [v!APP_VER! / WinPE=%IS_WINPE%] ================"
+call :LOG_VAR IMG_PATH
+call :LOG_MSG "Index=!WIM_INDEX! Target=!TARGET_DRV! Boot=!BOOT_DRV! FW=!FW_MODE! WTG=!WTG_MODE!"
 
 echo.
-echo ============================================================================
-echo  !L\_DONE\_INSTALL!
-if defined STEP\_WARNS (
-echo  \[WARNINGS] Non-zero optional steps:!STEP\_WARNS!
-)
-echo  \[Log saved] !LOG\_FILE!
-echo ============================================================================
-pause
-goto :MAIN\_MENU
+echo === [1] Applying Windows Image ===
+call :EXEC_VAR CMD_APPLY
+if not "!_EXEC_RC!"=="0" (echo [ERROR] DISM /Apply-Image Code !_EXEC_RC! & pause & goto :MAIN_MENU)
 
-:: ============================================================================
-:: COMMAND DOCK, CLIPBOARD COPY \& EXECUTION ENGINE \[Pure ASCII]
-:: ============================================================================
-:UPDATE\_TITLE
-if "!IS\_ADMIN!"=="0" (
-title !L\_APP\_TITLE! \[READ-ONLY / NO ADMIN] - !APP\_URL!
-) else if "!READ\_ONLY!"=="1" (
-title !L\_APP\_TITLE! \[DRY-RUN / READ-ONLY] - !APP\_URL!
-) else (
-title !L\_APP\_TITLE! - !APP\_URL!
-)
-goto :eof
-
-:BUILD\_INSTALL\_CMDS
-:: Single Source of Truth for Previews \[PREV\_*], Execution \[CMD\_*], and Copy/Export
-set "\_PI=!IMG\_PATH!"
-if not defined \_PI set "\_PI=<Image>"
-set "\_PX=!WIM\_INDEX!"
-if not defined \_PX set "\_PX=<Index>"
-set "\_PT=!TARGET\_DRV!"
-if not defined \_PT set "\_PT=<Target>"
-
-set "SWM\_OPT="
-set "\_SWM\_BASE="
-if defined IMG\_PATH (
-for %%F in ("!IMG\_PATH!") do (
-if /i "%%\~xF"==".swm" (
-set "\_SWM\_BASE=%%\~dpnF"
-set "SWM\_OPT=/SWMFile:"!\_SWM\_BASE!\*.swm""
-)
-)
-)
-
-set "PREV\_APPLY=dism /Apply-Image /ImageFile:"!\_PI!""
-if defined SWM\_OPT set "PREV\_APPLY=!PREV\_APPLY! !SWM\_OPT!"
-set "PREV\_APPLY=!PREV\_APPLY! /Index:!\_PX! /ApplyDir:!\_PT!"
-if "!USE\_COMPACT!"=="Y" set "PREV\_APPLY=!PREV\_APPLY! /Compact"
-if "!USE\_VERIFY!"=="Y" set "PREV\_APPLY=!PREV\_APPLY! /Verify"
-
-set "CMD\_APPLY="
-if defined IMG\_PATH if defined WIM\_INDEX if defined TARGET\_DRV set "CMD\_APPLY=!PREV\_APPLY!"
-
-set "PREV\_DRV="
-set "CMD\_DRV="
-if defined DRV\_DIR (
-set "PREV\_DRV=dism /Image:!\_PT!\\ /Add-Driver /Driver:"!DRV\_DIR!" /Recurse"
-if "!DRV\_UNSIGNED!"=="Y" set "PREV\_DRV=!PREV\_DRV! /ForceUnsigned"
-if defined TARGET\_DRV set "CMD\_DRV=!PREV\_DRV!"
-)
-
-set "PREV\_BCD="
-set "CMD\_BCD="
-if /i "!DO\_BCD!"=="Y" (
-set "PREV\_BCD=bcdboot !\_PT!\\Windows"
-if /i not "!BOOT\_DRV!"=="AUTO" set "PREV\_BCD=!PREV\_BCD! /s !BOOT\_DRV! /f !FW\_MODE!"
-if /i "!KEEP\_DEF!"=="Y" (
-set "PREV\_BCD=!PREV\_BCD! /d"
-) else if "!WTG\_MODE!"=="Y" (
-set "PREV\_BCD=!PREV\_BCD! /d"
-)
-if defined TARGET\_DRV set "CMD\_BCD=!PREV\_BCD!"
-)
-goto :eof
-
-:DRAW\_CMD\_DOCK
-call :FMT\_TRUNC LOG\_FILE *LOG\_D 30
-echo ----------------------------------------------------------------------------
-echo   \[!L\_DOCK\_HDR!]   \[C1-C4]   Log: !LOG\_D!
-if not defined CH\_4 (
-echo    1.\[-------] !L\_DOCK\_EMPTY!
-echo    2.\[-------]
-echo    3.\[-------]
-echo    4.\[-------]
-) else (
-for %%N in (1 2 3 4) do (
-if defined CH%%N (
-call :FMT\_TRUNC CH*%%N *D\_LINE 61
-echo    %%N.\[!CR*%%N!] !\_D\_LINE!
-) else (
-echo    %%N.\[-------]
-)
-)
-)
-call :FMT\_TRUNC PREV\_APPLY \_D\_NEXT 62
-echo   \[!L\_DOCK\_NEXT!] !\_D\_NEXT!
-goto :eof
-
-:FMT\_TRUNC
-:: Safely truncates variable %1 into %2 with max length %3 \[immune to quotes/\&/|]
-set "\_FT\_S=!%\~1!"
-set "%\~2="
-if not defined \_FT\_S goto :eof
-set "\_FT\_CHK=!\_FT\_S:\~%\~3,1!"
-if defined \_FT\_CHK (
-set /a \_FT\_CUT=%\~3-3
-for %%L in (!\_FT\_CUT!) do set "%\~2=!\_FT\_S:\~0,%%L!..."
-) else (
-set "%\~2=!\_FT\_S!"
-)
-goto :eof
-
-:COPY\_SINGLE\_VAR
-:: Copies single-line command in variable %1 safely; strips trailing newline when no '=' present
-set "\_CS\_V=!%\~1!"
-set "\_CS\_LBL=%\~2"
-if not defined \_CS\_V (
-set "CLIP\_MSG=\[INFO] Nothing to copy."
-goto :eof
-)
-:: Write first via echo \[100% immune to \&, |, <, >, quotes], then test for '=' safely on file
-
->"!CLIP\_TMP!" echo !\_CS\_V!
-set "\_CS\_NL=0"
-findstr /l "=" "!CLIP\_TMP!" >nul 2>\&1
-if not errorlevel 1 set "\_CS\_NL=1"
-if "!\_CS\_V:\~0,1!"==" " set "\_CS\_NL=1"
-
-if "!\_CS\_NL!"=="0" (
-if "!\_CS\_V:\~0,1!"=="^"" set "\_CS\_V=call !\_CS\_V!"
-<nul set /p "=!\_CS\_V!" > "!CLIP\_TMP!"
-)
-
-if "%HAS\_CLIP%"=="1" (
-clip < "!CLIP\_TMP!"
-del /f /q "!CLIP\_TMP!" >nul 2>\&1
-if "!\_CS\_NL!"=="0" (
-set "CLIP\_MSG=\[COPIED] !\_CS\_LBL! \[no trailing newline - press Enter after paste]"
-) else (
-set "CLIP\_MSG=\[COPIED] !\_CS\_LBL! \[contains '=' - kept full text with newline]"
-)
-) else (
-copy /y "!CLIP\_TMP!" "!EXPORT\_FILE!" >nul 2>\&1
-del /f /q "!CLIP\_TMP!" >nul 2>\&1
-set "CLIP\_MSG=\[SAVED] !EXPORT\_FILE! \[clip.exe unavailable in WinPE]"
-)
-goto :eof
-
-:COPY\_SLOT
-set "*SL\_N=%\~1"
-if not defined CH*%\_SL\_N% (
-set "CLIP\_MSG=\[INFO] Slot %*SL\_N% is empty."
-goto :eof
-)
-call :COPY\_SINGLE\_VAR CH*%\_SL\_N% "Slot %\_SL\_N%"
-goto :eof
-
-:WRITE\_PIPELINE\_TEMP
-:: Writes standalone executable installation plan to %1 \[includes Admin check + full unattend.xml]
-set "\_WP\_OUT=%\~1"
-call :BUILD\_INSTALL\_CMDS
-set "\_PT=!TARGET\_DRV!"
-if not defined \_PT set "\_PT=<Target>"
-set "\_ARCH=amd64"
-if /i "!OOBE\_ARCH!"=="arm64" set "\_ARCH=arm64"
-if /i "!OOBE\_ARCH!"=="AUTO" if /i "%PROCESSOR\_ARCHITECTURE%"=="ARM64" set "\_ARCH=arm64"
-
->"!\_WP\_OUT!" echo @echo off
->>"!\_WP\_OUT!" echo :: DISM Windows Installer v!APP\_VER! \[!APP\_URL!]
->>"!\_WP\_OUT!" echo :: Auto-generated deployment script - review paths before running
->>"!\_WP\_OUT!" echo reg query "HKLM\\SYSTEM\\CurrentControlSet\\Control\\MiniNT" ^>nul 2^>^\&1 ^|^| fltmc ^>nul 2^>^\&1 ^|^| ^(echo \[ERROR] Run as Administrator! ^\& pause ^\& exit /b 1^)
->>"!\_WP\_OUT!" echo.
->>"!\_WP\_OUT!" echo :: \[Step 1] Apply Windows Image
->>"!\_WP\_OUT!" echo !PREV\_APPLY!
-if defined PREV\_DRV (
-    >>"!\_WP\_OUT!" echo.
-    >>"!\_WP\_OUT!" echo :: \[Step 2] Inject Offline Drivers
-    >>"!\_WP\_OUT!" echo !PREV\_DRV!
-)
-if "!SKIP\_OOBE!"=="Y" (
-    >>"!\_WP\_OUT!" echo.
-    >>"!\_WP\_OUT!" echo :: \[Step 3] OOBE Bypass \[Full unattend.xml for Win11 24H2-26H2+ \& BypassNRO]
-    >>"!\_WP\_OUT!" echo if not exist "!\_PT!\\Windows\\Panther\\" mkdir "!\_PT!\\Windows\\Panther"
-    >>"!\_WP\_OUT!" echo ^>"!\_PT!\\Windows\\Panther\\unattend.xml" echo ^^^<?xml version="1.0" encoding="utf-8"?^^^>
-    >>"!\_WP\_OUT!" echo ^>^>"!\_PT!\\Windows\\Panther\\unattend.xml" echo ^^^<unattend xmlns="urn:schemas-microsoft-com:unattend"^^^>
-    if defined OOBE\_COMPNAME (
-        >>"!\_WP\_OUT!" echo ^>^>"!\_PT!\\Windows\\Panther\\unattend.xml" echo   ^^^<settings pass="specialize"^^^>
-        >>"!\_WP\_OUT!" echo ^>^>"!\_PT!\\Windows\\Panther\\unattend.xml" echo     ^^^<component name="Microsoft-Windows-Shell-Setup" processorArchitecture="!\_ARCH!" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIC/2002/State" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"^^^>
-        >>"!\_WP\_OUT!" echo ^>^>"!\_PT!\\Windows\\Panther\\unattend.xml" echo       ^^^<ComputerName^^^>!OOBE\_COMPNAME!^^^</ComputerName^^^>
-        >>"!\_WP\_OUT!" echo ^>^>"!\_PT!\\Windows\\Panther\\unattend.xml" echo     ^^^</component^^^>
-        >>"!\_WP\_OUT!" echo ^>^>"!\_PT!\\Windows\\Panther\\unattend.xml" echo   ^^^</settings^^^>
+if defined CMD_DRV (
+    echo.
+    echo === [2] Injecting Offline Drivers ===
+    call :EXEC_VAR CMD_DRV
+    if not "!_EXEC_RC!"=="0" (
+        echo [WARNING] Driver injection returned code !_EXEC_RC! - continuing...
+        set "STEP_WARNS=!STEP_WARNS! [Step2:Add-Driver=!_EXEC_RC!]"
     )
-    >>"!\_WP\_OUT!" echo ^>^>"!\_PT!\\Windows\\Panther\\unattend.xml" echo   ^^^<settings pass="oobeSystem"^^^>
-    >>"!\_WP\_OUT!" echo ^>^>"!\_PT!\\Windows\\Panther\\unattend.xml" echo     ^^^<component name="Microsoft-Windows-Shell-Setup" processorArchitecture="!\_ARCH!" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIC/2002/State" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"^^^>
-    >>"!\_WP\_OUT!" echo ^>^>"!\_PT!\\Windows\\Panther\\unattend.xml" echo       ^^^<OOBE^^^>
-    >>"!\_WP\_OUT!" echo ^>^>"!\_PT!\\Windows\\Panther\\unattend.xml" echo         ^^^<HideEULAPage^^^>true^^^</HideEULAPage^^^>
-    >>"!\_WP\_OUT!" echo ^>^>"!\_PT!\\Windows\\Panther\\unattend.xml" echo         ^^^<HideLocalAccountScreen^^^>false^^^</HideLocalAccountScreen^^^>
-    >>"!\_WP\_OUT!" echo ^>^>"!\_PT!\\Windows\\Panther\\unattend.xml" echo         ^^^<HideOnlineAccountScreens^^^>true^^^</HideOnlineAccountScreens^^^>
-    >>"!\_WP\_OUT!" echo ^>^>"!\_PT!\\Windows\\Panther\\unattend.xml" echo         ^^^<HideWirelessSetupInOOBE^^^>true^^^</HideWirelessSetupInOOBE^^^>
-    >>"!\_WP\_OUT!" echo ^>^>"!\_PT!\\Windows\\Panther\\unattend.xml" echo         ^^^<ProtectYourPC^^^>3^^^</ProtectYourPC^^^>
-    >>"!\_WP\_OUT!" echo ^>^>"!\_PT!\\Windows\\Panther\\unattend.xml" echo       ^^^</OOBE^^^>
-    if /i "!OOBE\_MODE!"=="USER" (
-        >>"!\_WP\_OUT!" echo ^>^>"!\_PT!\\Windows\\Panther\\unattend.xml" echo       ^^^<UserAccounts^^^>
-        >>"!\_WP\_OUT!" echo ^>^>"!\_PT!\\Windows\\Panther\\unattend.xml" echo         ^^^<LocalAccounts^^^>
-        >>"!\_WP\_OUT!" echo ^>^>"!\_PT!\\Windows\\Panther\\unattend.xml" echo           ^^^<LocalAccount wcm:action="add"^^^>
-        >>"!\_WP\_OUT!" echo ^>^>"!\_PT!\\Windows\\Panther\\unattend.xml" echo             ^^^<Name^^^>!OOBE\_USER!^^^</Name^^^>
-        >>"!\_WP\_OUT!" echo ^>^>"!\_PT!\\Windows\\Panther\\unattend.xml" echo             ^^^<DisplayName^^^>!OOBE\_USER!^^^</DisplayName^^^>
-        >>"!\_WP\_OUT!" echo ^>^>"!\_PT!\\Windows\\Panther\\unattend.xml" echo             ^^^<Group^^^>Administrators^^^</Group^^^>
-        >>"!\_WP\_OUT!" echo ^>^>"!\_PT!\\Windows\\Panther\\unattend.xml" echo             ^^^<Password^^^>
-        if defined OOBE\_PASS (
-            >>"!\_WP\_OUT!" echo ^>^>"!\_PT!\\Windows\\Panther\\unattend.xml" echo               ^^^<Value^^^>!OOBE\_PASS!^^^</Value^^^>
-        ) else (
-            >>"!\_WP\_OUT!" echo ^>^>"!\_PT!\\Windows\\Panther\\unattend.xml" echo               ^^^<Value^^^>^^^</Value^^^>
+)
+if "!SKIP_OOBE!"=="Y" (
+    echo.
+    echo === [3] Applying OOBE Bypass [unattend.xml] ===
+    call :APPLY_OOBE_UNATTEND "!TARGET_DRV!"
+    if not "!_SUB_RC!"=="0" set "STEP_WARNS=!STEP_WARNS! [Step3:OOBE=!_SUB_RC!]"
+)
+if "!NO_BITLOCKER!"=="Y" (
+    echo.
+    echo === [4] Disabling Auto BitLocker ===
+    call :APPLY_BITLOCKER_POLICY "!TARGET_DRV!" 1
+    if not "!_SUB_RC!"=="0" set "STEP_WARNS=!STEP_WARNS! [Step4:BitLocker=!_SUB_RC!]"
+)
+if "!NO_ADS!"=="Y" (
+    echo.
+    echo === [5] Disabling Ads and Telemetry ===
+    call :APPLY_ADS_TELEMETRY "!TARGET_DRV!"
+    if not "!_SUB_RC!"=="0" set "STEP_WARNS=!STEP_WARNS! [Step5:AdsTel=!_SUB_RC!]"
+)
+if "!DEBLOAT_APPX!"=="Y" (
+    echo.
+    echo === [6] Removing Provisioned Bloatware Appx ===
+    call :APPLY_DEBLOAT_PRESET "!TARGET_DRV!"
+    if not "!_SUB_RC!"=="0" set "STEP_WARNS=!STEP_WARNS! [Step6:Debloat=!_SUB_RC!]"
+)
+if "!WTG_MODE!"=="Y" (
+    echo.
+    echo === [7] Applying Windows To Go Registry Tweaks ===
+    call :APPLY_WTG_POLICY "!TARGET_DRV!"
+    if not "!_SUB_RC!"=="0" set "STEP_WARNS=!STEP_WARNS! [Step7:WTG=!_SUB_RC!]"
+)
+if defined CMD_BCD (
+    echo.
+    echo === [8] Creating Bootloader [BCDBoot] ===
+    call :EXEC_VAR CMD_BCD
+    if not "!_EXEC_RC!"=="0" (echo [ERROR] BCDBoot Code !_EXEC_RC! & pause & goto :MAIN_MENU)
+)
+
+call :LOG_MSG "================ INSTALL COMPLETED ================"
+
+if defined LOCKED_HIVES (
+    echo.
+    echo ============================================================================
+    echo  [WARNING] Some offline registry hives remained locked: !LOCKED_HIVES!
+    echo            Unloading is required before ejecting USB or rebooting cleanly.
+    echo ============================================================================
+    set "RT_UNL="
+    set /p "RT_UNL=Retry unloading locked hives now? [Y/N]: "
+    call :CLEAN_INPUT RT_UNL
+    if /i "!RT_UNL!"=="Y" (
+        for %%H in (!LOCKED_HIVES!) do (
+            reg unload %%H >nul 2>&1
+            if errorlevel 1 (
+                echo   [STILL LOCKED] Run manually: reg unload %%H
+            ) else (
+                echo   [OK] Unloaded %%H
+            )
         )
-        >>"!\_WP\_OUT!" echo ^>^>"!\_PT!\\Windows\\Panther\\unattend.xml" echo               ^^^<PlainText^^^>true^^^</PlainText^^^>
-        >>"!\_WP\_OUT!" echo ^>^>"!\_PT!\\Windows\\Panther\\unattend.xml" echo             ^^^</Password^^^>
-        >>"!\_WP\_OUT!" echo ^>^>"!\_PT!\\Windows\\Panther\\unattend.xml" echo           ^^^</LocalAccount^^^>
-        >>"!\_WP\_OUT!" echo ^>^>"!\_PT!\\Windows\\Panther\\unattend.xml" echo         ^^^</LocalAccounts^^^>
-        >>"!\_WP\_OUT!" echo ^>^>"!\_PT!\\Windows\\Panther\\unattend.xml" echo       ^^^</UserAccounts^^^>
     )
-    >>"!\_WP\_OUT!" echo ^>^>"!\_PT!\\Windows\\Panther\\unattend.xml" echo     ^^^</component^^^>
-    >>"!\_WP\_OUT!" echo ^>^>"!\_PT!\\Windows\\Panther\\unattend.xml" echo   ^^^</settings^^^>
-    >>"!\_WP\_OUT!" echo ^>^>"!\_PT!\\Windows\\Panther\\unattend.xml" echo ^^^</unattend^^^>
-    >>"!\_WP\_OUT!" echo reg load HKLM\\OFFLINE\_SW "!\_PT!\\Windows\\System32\\config\\SOFTWARE"
-    >>"!\_WP\_OUT!" echo reg add "HKLM\\OFFLINE\_SW\\Microsoft\\Windows\\CurrentVersion\\OOBE" /v BypassNRO /t REG\_DWORD /d 1 /f
-    >>"!\_WP\_OUT!" echo reg unload HKLM\\OFFLINE\_SW
 )
-if "!NO\_BITLOCKER!"=="Y" (
-    >>"!\_WP\_OUT!" echo.
-    >>"!\_WP\_OUT!" echo :: \[Step 4] Disable Auto BitLocker Device Encryption
-    >>"!\_WP\_OUT!" echo reg load HKLM\\OFFLINE\_SYS "!\_PT!\\Windows\\System32\\config\\SYSTEM"
-    >>"!\_WP\_OUT!" echo reg add "HKLM\\OFFLINE\_SYS\\ControlSet001\\Control\\BitLocker" /v PreventDeviceEncryption /t REG\_DWORD /d 1 /f
-    >>"!\_WP\_OUT!" echo reg unload HKLM\\OFFLINE\_SYS
+
+echo.
+echo ============================================================================
+echo  !L_DONE_INSTALL!
+if defined STEP_WARNS (
+    echo  [WARNINGS] Non-zero optional steps:!STEP_WARNS!
 )
-if "!NO\_ADS!"=="Y" (
-    >>"!\_WP\_OUT!" echo.
-    >>"!\_WP\_OUT!" echo :: \[Step 5] Disable Ads and Telemetry \[Core policies; run main tool for full 28-key set]
-    >>"!\_WP\_OUT!" echo reg load HKLM\\OFFLINE\_SW "!\_PT!\\Windows\\System32\\config\\SOFTWARE"
-    >>"!\_WP\_OUT!" echo reg add "HKLM\\OFFLINE\_SW\\Policies\\Microsoft\\Windows\\DataCollection" /v AllowTelemetry /t REG\_DWORD /d 0 /f
-    >>"!\_WP\_OUT!" echo reg add "HKLM\\OFFLINE\_SW\\Policies\\Microsoft\\Windows\\CloudContent" /v DisableWindowsConsumerFeatures /t REG\_DWORD /d 1 /f
-    >>"!\_WP\_OUT!" echo reg unload HKLM\\OFFLINE\_SW
+echo  [Log saved] !LOG_FILE!
+echo ============================================================================
+pause
+goto :MAIN_MENU
+
+:: ============================================================================
+:: COMMAND DOCK, CLIPBOARD COPY & EXECUTION ENGINE [Pure ASCII]
+:: ============================================================================
+:UPDATE_TITLE
+if "!IS_ADMIN!"=="0" (
+    title !L_APP_TITLE! [READ-ONLY / NO ADMIN] - !APP_URL!
+) else if "!READ_ONLY!"=="1" (
+    title !L_APP_TITLE! [DRY-RUN / READ-ONLY] - !APP_URL!
+) else (
+    title !L_APP_TITLE! - !APP_URL!
 )
-if "!DEBLOAT\_APPX!"=="Y" (
-    >>"!\_WP\_OUT!" echo.
-    >>"!\_WP\_OUT!" echo :: \[Step 6] List Provisioned Appx \[Automatic preset batch removal requires main tool]
-    >>"!\_WP\_OUT!" echo dism /English /Image:!\_PT!\\ /Get-ProvisionedAppxPackages
-)
-if "!WTG\_MODE!"=="Y" (
-    >>"!\_WP\_OUT!" echo.
-    >>"!\_WP\_OUT!" echo :: \[Step 7] Windows To Go \[WTG] PortableOS and SAN Policy
-    >>"!\_WP\_OUT!" echo reg load HKLM\\OFFLINE\_SYS "!\_PT!\\Windows\\System32\\config\\SYSTEM"
-    >>"!\_WP\_OUT!" echo reg add "HKLM\\OFFLINE\_SYS\\ControlSet001\\Control" /v PortableOperatingSystem /t REG\_DWORD /d 1 /f
-    >>"!\_WP\_OUT!" echo reg add "HKLM\\OFFLINE\_SYS\\ControlSet001\\Control\\Session Manager\\Power" /v HiberbootEnabled /t REG\_DWORD /d 0 /f
-    if "!WTG\_SAN\_SHIELD!"=="Y" (
-        >>"!\_WP\_OUT!" echo reg add "HKLM\\OFFLINE\_SYS\\ControlSet001\\Services\\partmgr\\Parameters" /v SanPolicy /t REG\_DWORD /d 4 /f
+goto :eof
+
+:BUILD_INSTALL_CMDS
+:: Single Source of Truth for Previews [PREV_*], Execution [CMD_*], and Copy/Export
+set "_PI=!IMG_PATH!"
+if not defined _PI set "_PI=<Image>"
+set "_PX=!WIM_INDEX!"
+if not defined _PX set "_PX=<Index>"
+set "_PT=!TARGET_DRV!"
+if not defined _PT set "_PT=<Target>"
+
+set "SWM_OPT="
+set "_SWM_BASE="
+if defined IMG_PATH (
+    for %%F in ("!IMG_PATH!") do (
+        if /i "%%~xF"==".swm" (
+            set "_SWM_BASE=%%~dpnF"
+            set "SWM_OPT=/SWMFile:"!_SWM_BASE!*.swm""
+        )
     )
-    >>"!\_WP\_OUT!" echo reg unload HKLM\\OFFLINE\_SYS
 )
-if defined PREV\_BCD (
-    >>"!\_WP\_OUT!" echo.
-    >>"!\_WP\_OUT!" echo :: \[Step 8] Create Bootloader
-    >>"!\_WP\_OUT!" echo !PREV\_BCD!
+
+set "PREV_APPLY=dism /Apply-Image /ImageFile:"!_PI!""
+if defined SWM_OPT set "PREV_APPLY=!PREV_APPLY! !SWM_OPT!"
+set "PREV_APPLY=!PREV_APPLY! /Index:!_PX! /ApplyDir:!_PT!\"
+if "!USE_COMPACT!"=="Y" set "PREV_APPLY=!PREV_APPLY! /Compact"
+if "!USE_VERIFY!"=="Y" set "PREV_APPLY=!PREV_APPLY! /Verify"
+
+set "CMD_APPLY="
+if defined IMG_PATH if defined WIM_INDEX if defined TARGET_DRV set "CMD_APPLY=!PREV_APPLY!"
+
+set "PREV_DRV="
+set "CMD_DRV="
+if defined DRV_DIR (
+    set "PREV_DRV=dism /Image:!_PT!\ /Add-Driver /Driver:"!DRV_DIR!" /Recurse"
+    if "!DRV_UNSIGNED!"=="Y" set "PREV_DRV=!PREV_DRV! /ForceUnsigned"
+    if defined TARGET_DRV set "CMD_DRV=!PREV_DRV!"
 )
-<nul set /p "=:: \[End of generated commands - review before running]" >>"!\_WP\_OUT!"
+
+set "PREV_BCD="
+set "CMD_BCD="
+if /i "!DO_BCD!"=="Y" (
+    set "PREV_BCD=bcdboot !_PT!\Windows"
+    if /i not "!BOOT_DRV!"=="AUTO" set "PREV_BCD=!PREV_BCD! /s !BOOT_DRV! /f !FW_MODE!"
+    if /i "!KEEP_DEF!"=="Y" (
+        set "PREV_BCD=!PREV_BCD! /d"
+    ) else if "!WTG_MODE!"=="Y" (
+        set "PREV_BCD=!PREV_BCD! /d"
+    )
+    if defined TARGET_DRV set "CMD_BCD=!PREV_BCD!"
+)
 goto :eof
 
-:COPY\_PIPELINE\_CMDS
-call :WRITE\_PIPELINE\_TEMP "!CLIP\_TMP!"
-if "%HAS\_CLIP%"=="1" (
-clip < "!CLIP\_TMP!"
-del /f /q "!CLIP\_TMP!" >nul 2>\&1
-set "CLIP\_MSG=\[COPIED] Full Step 9 command list copied to clipboard."
+:DRAW_CMD_DOCK
+call :FMT_TRUNC LOG_FILE _LOG_D 30
+echo ----------------------------------------------------------------------------
+echo   [!L_DOCK_HDR!]   [C1-C4]   Log: !_LOG_D!
+if not defined CH_4 (
+    echo    1.[-------] !L_DOCK_EMPTY!
+    echo    2.[-------]
+    echo    3.[-------]
+    echo    4.[-------]
 ) else (
-copy /y "!CLIP\_TMP!" "!EXPORT\_FILE!" >nul 2>\&1
-del /f /q "!CLIP\_TMP!" >nul 2>\&1
-set "CLIP\_MSG=\[SAVED] !EXPORT\_FILE! \[clip.exe unavailable in WinPE]"
+    for %%N in (1 2 3 4) do (
+        if defined CH_%%N (
+            call :FMT_TRUNC CH_%%N _D_LINE 61
+            echo    %%N.[!CR_%%N!] !_D_LINE!
+        ) else (
+            echo    %%N.[-------]
+        )
+    )
 )
+call :FMT_TRUNC PREV_APPLY _D_NEXT 62
+echo   [!L_DOCK_NEXT!] !_D_NEXT!
 goto :eof
 
-:EXPORT\_PIPELINE\_FILE
-call :WRITE\_PIPELINE\_TEMP "!EXPORT\_FILE!"
-set "CLIP\_MSG=\[EXPORTED] Saved standalone script: !EXPORT\_FILE!"
-goto :eof
-
-:COPY\_FILE
-:: Copies a multi-line script file %1 to clipboard \[or exports to EXPORT\_FILE in WinPE]
-set "\_CF\_SRC=%\~1"
-set "\_CF\_LBL=%\~2"
-if "%HAS\_CLIP%"=="1" (
-clip < "!\_CF\_SRC!"
-set "CLIP\_MSG=\[COPIED] !\_CF\_LBL! copied to clipboard."
+:FMT_TRUNC
+:: Safely truncates variable %1 into %2 with max length %3 [immune to quotes/&/|]
+set "_FT_S=!%~1!"
+set "%~2="
+if not defined _FT_S goto :eof
+set "_FT_CHK=!_FT_S:~%~3,1!"
+if defined _FT_CHK (
+    set /a _FT_CUT=%~3-3
+    for %%L in (!_FT_CUT!) do set "%~2=!_FT_S:~0,%%L!..."
 ) else (
-copy /y "!\_CF\_SRC!" "!EXPORT\_FILE!" >nul 2>\&1
-set "CLIP\_MSG=\[SAVED] !EXPORT\_FILE! \[clip.exe unavailable in WinPE]"
+    set "%~2=!_FT_S!"
 )
 goto :eof
 
-:EXEC\_VAR
-:: Executes command stored in variable %1; skips execution if READ\_ONLY=1
-set "\_EV\_CMD=!%\~1!"
-if not "%\~2"=="" (
-set "\_EV\_DISP=!%\~2!"
+:COPY_SINGLE_VAR
+:: Copies single-line command in variable %1 safely; strips trailing newline when no '=' present
+set "_CS_V=!%~1!"
+set "_CS_LBL=%~2"
+if not defined _CS_V (
+    set "CLIP_MSG=[INFO] Nothing to copy."
+    goto :eof
+)
+>"!CLIP_TMP!" echo !_CS_V!
+set "_CS_NL=0"
+findstr /l "=" "!CLIP_TMP!" >nul 2>&1
+if not errorlevel 1 set "_CS_NL=1"
+if "!_CS_V:~0,1!"==" " set "_CS_NL=1"
+
+if "!_CS_NL!"=="0" (
+    if "!_CS_V:~0,1!"=="^"" set "_CS_V=call !_CS_V!"
+    <nul set /p "=!_CS_V!" > "!CLIP_TMP!"
+)
+
+if "%HAS_CLIP%"=="1" (
+    clip < "!CLIP_TMP!"
+    del /f /q "!CLIP_TMP!" >nul 2>&1
+    if "!_CS_NL!"=="0" (
+        set "CLIP_MSG=[COPIED] !_CS_LBL! [no trailing newline - press Enter after paste]"
+    ) else (
+        set "CLIP_MSG=[COPIED] !_CS_LBL! [contains '=' - kept full text with newline]"
+    )
 ) else (
-set "\_EV\_DISP=!\_EV\_CMD!"
+    copy /y "!CLIP_TMP!" "!EXPORT_FILE!" >nul 2>&1
+    del /f /q "!CLIP_TMP!" >nul 2>&1
+    set "CLIP_MSG=[SAVED] !EXPORT_FILE! [clip.exe unavailable in WinPE]"
 )
-if "!READ\_ONLY!"=="1" (
-echo \[READ-ONLY] !\_EV\_DISP!
-call :PUSH\_CMD \_EV\_DISP RO
-set "\_EXEC\_RC=0"
-goto :eof
-)
-echo \[CMD] !\_EV\_DISP!
-
->>"!LOG\_FILE!" echo \[%DATE% %TIME%] CMD: !\_EV\_DISP!
-!\_EV\_CMD!
-set "\_EXEC\_RC=!ERRORLEVEL!"
->>"!LOG\_FILE!" echo \[%DATE% %TIME%] RC=!\_EXEC\_RC!
-call :PUSH\_CMD \_EV\_DISP !\_EXEC\_RC!
 goto :eof
 
-:ANNOUNCE\_CMD
-set "\_AC\_TXT=!%\~1!"
-if "!READ\_ONLY!"=="1" (
-echo \[READ-ONLY] !\_AC\_TXT!
+:COPY_SLOT
+set "_SL_N=%~1"
+if not defined CH_%_SL_N% (
+    set "CLIP_MSG=[INFO] Slot %_SL_N% is empty."
+    goto :eof
+)
+call :COPY_SINGLE_VAR CH_%_SL_N% "Slot %_SL_N%"
+goto :eof
+
+:WRITE_PIPELINE_TEMP
+:: Writes standalone executable installation plan to %1 [includes Admin check + full unattend.xml]
+set "_WP_OUT=%~1"
+call :BUILD_INSTALL_CMDS
+set "_PT=!TARGET_DRV!"
+if not defined _PT set "_PT=<Target>"
+set "_ARCH=amd64"
+if /i "!OOBE_ARCH!"=="arm64" set "_ARCH=arm64"
+if /i "!OOBE_ARCH!"=="AUTO" if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" set "_ARCH=arm64"
+
+>"!_WP_OUT!" echo @echo off
+>>"!_WP_OUT!" echo :: DISM Windows Installer v!APP_VER! [!APP_URL!]
+>>"!_WP_OUT!" echo :: Auto-generated deployment script - review paths before running
+>>"!_WP_OUT!" echo reg query "HKLM\SYSTEM\CurrentControlSet\Control\MiniNT" ^>nul 2^>^&1 ^|^| fltmc ^>nul 2^>^&1 ^|^| ^(echo [ERROR] Run as Administrator! ^& pause ^& exit /b 1^)
+>>"!_WP_OUT!" echo.
+>>"!_WP_OUT!" echo :: [Step 1] Apply Windows Image
+>>"!_WP_OUT!" echo !PREV_APPLY!
+if defined PREV_DRV (
+    >>"!_WP_OUT!" echo.
+    >>"!_WP_OUT!" echo :: [Step 2] Inject Offline Drivers
+    >>"!_WP_OUT!" echo !PREV_DRV!
+)
+if "!SKIP_OOBE!"=="Y" (
+    >>"!_WP_OUT!" echo.
+    >>"!_WP_OUT!" echo :: [Step 3] OOBE Bypass [Full unattend.xml for Win11 24H2-26H2+ & BypassNRO]
+    >>"!_WP_OUT!" echo if not exist "!_PT!\Windows\Panther\" mkdir "!_PT!\Windows\Panther"
+    >>"!_WP_OUT!" echo ^>"!_PT!\Windows\Panther\unattend.xml" echo ^^^<?xml version="1.0" encoding="utf-8"?^^^>
+    >>"!_WP_OUT!" echo ^>^>"!_PT!\Windows\Panther\unattend.xml" echo ^^^<unattend xmlns="urn:schemas-microsoft-com:unattend"^^^>
+    if defined OOBE_COMPNAME (
+        >>"!_WP_OUT!" echo ^>^>"!_PT!\Windows\Panther\unattend.xml" echo   ^^^<settings pass="specialize"^^^>
+        >>"!_WP_OUT!" echo ^>^>"!_PT!\Windows\Panther\unattend.xml" echo     ^^^<component name="Microsoft-Windows-Shell-Setup" processorArchitecture="!_ARCH!" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIC/2002/State" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"^^^>
+        >>"!_WP_OUT!" echo ^>^>"!_PT!\Windows\Panther\unattend.xml" echo       ^^^<ComputerName^^^>!OOBE_COMPNAME!^^^</ComputerName^^^>
+        >>"!_WP_OUT!" echo ^>^>"!_PT!\Windows\Panther\unattend.xml" echo     ^^^</component^^^>
+        >>"!_WP_OUT!" echo ^>^>"!_PT!\Windows\Panther\unattend.xml" echo   ^^^</settings^^^>
+    )
+    >>"!_WP_OUT!" echo ^>^>"!_PT!\Windows\Panther\unattend.xml" echo   ^^^<settings pass="oobeSystem"^^^>
+    >>"!_WP_OUT!" echo ^>^>"!_PT!\Windows\Panther\unattend.xml" echo     ^^^<component name="Microsoft-Windows-Shell-Setup" processorArchitecture="!_ARCH!" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIC/2002/State" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"^^^>
+    >>"!_WP_OUT!" echo ^>^>"!_PT!\Windows\Panther\unattend.xml" echo       ^^^<OOBE^^^>
+    >>"!_WP_OUT!" echo ^>^>"!_PT!\Windows\Panther\unattend.xml" echo         ^^^<HideEULAPage^^^>true^^^</HideEULAPage^^^>
+    >>"!_WP_OUT!" echo ^>^>"!_PT!\Windows\Panther\unattend.xml" echo         ^^^<HideLocalAccountScreen^^^>false^^^</HideLocalAccountScreen^^^>
+    >>"!_WP_OUT!" echo ^>^>"!_PT!\Windows\Panther\unattend.xml" echo         ^^^<HideOnlineAccountScreens^^^>true^^^</HideOnlineAccountScreens^^^>
+    >>"!_WP_OUT!" echo ^>^>"!_PT!\Windows\Panther\unattend.xml" echo         ^^^<HideWirelessSetupInOOBE^^^>true^^^</HideWirelessSetupInOOBE^^^>
+    >>"!_WP_OUT!" echo ^>^>"!_PT!\Windows\Panther\unattend.xml" echo         ^^^<ProtectYourPC^^^>3^^^</ProtectYourPC^^^>
+    >>"!_WP_OUT!" echo ^>^>"!_PT!\Windows\Panther\unattend.xml" echo       ^^^</OOBE^^^>
+    if /i "!OOBE_MODE!"=="USER" (
+        >>"!_WP_OUT!" echo ^>^>"!_PT!\Windows\Panther\unattend.xml" echo       ^^^<UserAccounts^^^>
+        >>"!_WP_OUT!" echo ^>^>"!_PT!\Windows\Panther\unattend.xml" echo         ^^^<LocalAccounts^^^>
+        >>"!_WP_OUT!" echo ^>^>"!_PT!\Windows\Panther\unattend.xml" echo           ^^^<LocalAccount wcm:action="add"^^^>
+        >>"!_WP_OUT!" echo ^>^>"!_PT!\Windows\Panther\unattend.xml" echo             ^^^<Name^^^>!OOBE_USER!^^^</Name^^^>
+        >>"!_WP_OUT!" echo ^>^>"!_PT!\Windows\Panther\unattend.xml" echo             ^^^<DisplayName^^^>!OOBE_USER!^^^</DisplayName^^^>
+        >>"!_WP_OUT!" echo ^>^>"!_PT!\Windows\Panther\unattend.xml" echo             ^^^<Group^^^>Administrators^^^</Group^^^>
+        >>"!_WP_OUT!" echo ^>^>"!_PT!\Windows\Panther\unattend.xml" echo             ^^^<Password^^^>
+        if defined OOBE_PASS (
+            >>"!_WP_OUT!" echo ^>^>"!_PT!\Windows\Panther\unattend.xml" echo               ^^^<Value^^^>!OOBE_PASS!^^^</Value^^^>
+        ) else (
+            >>"!_WP_OUT!" echo ^>^>"!_PT!\Windows\Panther\unattend.xml" echo               ^^^<Value^^^>^^^</Value^^^>
+        )
+        >>"!_WP_OUT!" echo ^>^>"!_PT!\Windows\Panther\unattend.xml" echo               ^^^<PlainText^^^>true^^^</PlainText^^^>
+        >>"!_WP_OUT!" echo ^>^>"!_PT!\Windows\Panther\unattend.xml" echo             ^^^</Password^^^>
+        >>"!_WP_OUT!" echo ^>^>"!_PT!\Windows\Panther\unattend.xml" echo           ^^^</LocalAccount^^^>
+        >>"!_WP_OUT!" echo ^>^>"!_PT!\Windows\Panther\unattend.xml" echo         ^^^</LocalAccounts^^^>
+        >>"!_WP_OUT!" echo ^>^>"!_PT!\Windows\Panther\unattend.xml" echo       ^^^</UserAccounts^^^>
+    )
+    >>"!_WP_OUT!" echo ^>^>"!_PT!\Windows\Panther\unattend.xml" echo     ^^^</component^^^>
+    >>"!_WP_OUT!" echo ^>^>"!_PT!\Windows\Panther\unattend.xml" echo   ^^^</settings^^^>
+    >>"!_WP_OUT!" echo ^>^>"!_PT!\Windows\Panther\unattend.xml" echo ^^^</unattend^^^>
+    >>"!_WP_OUT!" echo reg load HKLM\OFFLINE_SW "!_PT!\Windows\System32\config\SOFTWARE"
+    >>"!_WP_OUT!" echo reg add "HKLM\OFFLINE_SW\Microsoft\Windows\CurrentVersion\OOBE" /v BypassNRO /t REG_DWORD /d 1 /f
+    >>"!_WP_OUT!" echo reg unload HKLM\OFFLINE_SW
+)
+if "!NO_BITLOCKER!"=="Y" (
+    >>"!_WP_OUT!" echo.
+    >>"!_WP_OUT!" echo :: [Step 4] Disable Auto BitLocker Device Encryption
+    >>"!_WP_OUT!" echo reg load HKLM\OFFLINE_SYS "!_PT!\Windows\System32\config\SYSTEM"
+    >>"!_WP_OUT!" echo reg add "HKLM\OFFLINE_SYS\ControlSet001\Control\BitLocker" /v PreventDeviceEncryption /t REG_DWORD /d 1 /f
+    >>"!_WP_OUT!" echo reg unload HKLM\OFFLINE_SYS
+)
+if "!NO_ADS!"=="Y" (
+    >>"!_WP_OUT!" echo.
+    >>"!_WP_OUT!" echo :: [Step 5] Disable Ads and Telemetry [Core policies; run main tool for full 28-key set]
+    >>"!_WP_OUT!" echo reg load HKLM\OFFLINE_SW "!_PT!\Windows\System32\config\SOFTWARE"
+    >>"!_WP_OUT!" echo reg add "HKLM\OFFLINE_SW\Policies\Microsoft\Windows\DataCollection" /v AllowTelemetry /t REG_DWORD /d 0 /f
+    >>"!_WP_OUT!" echo reg add "HKLM\OFFLINE_SW\Policies\Microsoft\Windows\CloudContent" /v DisableWindowsConsumerFeatures /t REG_DWORD /d 1 /f
+    >>"!_WP_OUT!" echo reg unload HKLM\OFFLINE_SW
+)
+if "!DEBLOAT_APPX!"=="Y" (
+    >>"!_WP_OUT!" echo.
+    >>"!_WP_OUT!" echo :: [Step 6] List Provisioned Appx [Automatic preset batch removal requires main tool]
+    >>"!_WP_OUT!" echo dism /English /Image:!_PT!\ /Get-ProvisionedAppxPackages
+)
+if "!WTG_MODE!"=="Y" (
+    >>"!_WP_OUT!" echo.
+    >>"!_WP_OUT!" echo :: [Step 7] Windows To Go [WTG] PortableOS and SAN Policy
+    >>"!_WP_OUT!" echo reg load HKLM\OFFLINE_SYS "!_PT!\Windows\System32\config\SYSTEM"
+    >>"!_WP_OUT!" echo reg add "HKLM\OFFLINE_SYS\ControlSet001\Control" /v PortableOperatingSystem /t REG_DWORD /d 1 /f
+    >>"!_WP_OUT!" echo reg add "HKLM\OFFLINE_SYS\ControlSet001\Control\Session Manager\Power" /v HiberbootEnabled /t REG_DWORD /d 0 /f
+    if "!WTG_SAN_SHIELD!"=="Y" (
+        >>"!_WP_OUT!" echo reg add "HKLM\OFFLINE_SYS\ControlSet001\Services\partmgr\Parameters" /v SanPolicy /t REG_DWORD /d 4 /f
+    )
+    >>"!_WP_OUT!" echo reg unload HKLM\OFFLINE_SYS
+)
+if defined PREV_BCD (
+    >>"!_WP_OUT!" echo.
+    >>"!_WP_OUT!" echo :: [Step 8] Create Bootloader
+    >>"!_WP_OUT!" echo !PREV_BCD!
+)
+<nul set /p "=:: [End of generated commands - review before running]" >>"!_WP_OUT!"
+goto :eof
+
+:COPY_PIPELINE_CMDS
+call :WRITE_PIPELINE_TEMP "!CLIP_TMP!"
+if "%HAS_CLIP%"=="1" (
+    clip < "!CLIP_TMP!"
+    del /f /q "!CLIP_TMP!" >nul 2>&1
+    set "CLIP_MSG=[COPIED] Full Step 9 command list copied to clipboard."
 ) else (
-echo \[CMD] !\_AC\_TXT!
->>"!LOG\_FILE!" echo \[%DATE% %TIME%] CMD: !\_AC\_TXT!
+    copy /y "!CLIP_TMP!" "!EXPORT_FILE!" >nul 2>&1
+    del /f /q "!CLIP_TMP!" >nul 2>&1
+    set "CLIP_MSG=[SAVED] !EXPORT_FILE! [clip.exe unavailable in WinPE]"
 )
 goto :eof
 
-:FINISH\_CMD
-set "\_FC\_TXT=!%\~1!"
-set "\_FC\_RC=%\~2"
-if "!READ\_ONLY!"=="1" (
-call :PUSH\_CMD \_FC\_TXT RO
-goto :eof
-)
-
->>"!LOG\_FILE!" echo \[%DATE% %TIME%] RC=!\_FC\_RC!
-call :PUSH\_CMD \_FC\_TXT !\_FC\_RC!
+:EXPORT_PIPELINE_FILE
+call :WRITE_PIPELINE_TEMP "!EXPORT_FILE!"
+set "CLIP_MSG=[EXPORTED] Saved standalone script: !EXPORT_FILE!"
 goto :eof
 
-:PUSH\_CMD
-:: Formats 7-char status tag so "   1.\[NoAdmin] " aligns identically with "   1.\[OK     ] "
-set "\_PC\_TXT=!%\~1!"
-set "\_PC\_RC=%\~2"
-if /i "!\_PC\_RC!"=="RO" (
-if "!IS\_ADMIN!"=="0" (
-set "\_PC\_TAG=NoAdmin"
+:COPY_FILE
+:: Copies a multi-line script file %1 to clipboard [or exports to EXPORT_FILE in WinPE]
+set "_CF_SRC=%~1"
+set "_CF_LBL=%~2"
+if "%HAS_CLIP%"=="1" (
+    clip < "!_CF_SRC!"
+    set "CLIP_MSG=[COPIED] !_CF_LBL! copied to clipboard."
 ) else (
-set "\_PC\_TAG=DryRun "
+    copy /y "!_CF_SRC!" "!EXPORT_FILE!" >nul 2>&1
+    set "CLIP_MSG=[SAVED] !EXPORT_FILE! [clip.exe unavailable in WinPE]"
 )
-) else if "!\_PC\_RC!"=="0" (
-set "\_PC\_TAG=OK     "
+goto :eof
+
+:EXEC_VAR
+:: Executes command stored in variable %1; skips execution if READ_ONLY=1
+set "_EV_CMD=!%~1!"
+if not "%~2"=="" (
+    set "_EV_DISP=!%~2!"
 ) else (
-set "\_PC\_TAG=RC=!\_PC\_RC!       "
-set "\_PC\_TAG=!\_PC\_TAG:\~0,7!"
+    set "_EV_DISP=!_EV_CMD!"
 )
-set "CH\_1=!CH\_2!"
-set "CR\_1=!CR\_2!"
-set "CH\_2=!CH\_3!"
-set "CR\_2=!CR\_3!"
-set "CH\_3=!CH\_4!"
-set "CR\_3=!CR\_4!"
-set "CH\_4=!\_PC\_TXT!"
-set "CR\_4=!\_PC\_TAG!"
+if "!READ_ONLY!"=="1" (
+    echo [READ-ONLY] !_EV_DISP!
+    call :PUSH_CMD _EV_DISP RO
+    set "_EXEC_RC=0"
+    goto :eof
+)
+echo [CMD] !_EV_DISP!
+>>"!LOG_FILE!" echo [%DATE% %TIME%] CMD: !_EV_DISP!
+!_EV_CMD!
+set "_EXEC_RC=!ERRORLEVEL!"
+>>"!LOG_FILE!" echo [%DATE% %TIME%] RC=!_EXEC_RC!
+call :PUSH_CMD _EV_DISP !_EXEC_RC!
+goto :eof
+
+:ANNOUNCE_CMD
+set "_AC_TXT=!%~1!"
+if "!READ_ONLY!"=="1" (
+    echo [READ-ONLY] !_AC_TXT!
+) else (
+    echo [CMD] !_AC_TXT!
+    >>"!LOG_FILE!" echo [%DATE% %TIME%] CMD: !_AC_TXT!
+)
+goto :eof
+
+:FINISH_CMD
+set "_FC_TXT=!%~1!"
+set "_FC_RC=%~2"
+if "!READ_ONLY!"=="1" (
+    call :PUSH_CMD _FC_TXT RO
+    goto :eof
+)
+>>"!LOG_FILE!" echo [%DATE% %TIME%] RC=!_FC_RC!
+call :PUSH_CMD _FC_TXT !_FC_RC!
+goto :eof
+
+:PUSH_CMD
+:: Formats 7-char status tag so "   1.[NoAdmin] " aligns identically with "   1.[OK     ] "
+set "_PC_TXT=!%~1!"
+set "_PC_RC=%~2"
+if /i "!_PC_RC!"=="RO" (
+    if "!IS_ADMIN!"=="0" (
+        set "_PC_TAG=NoAdmin"
+    ) else (
+        set "_PC_TAG=DryRun "
+    )
+) else if "!_PC_RC!"=="0" (
+    set "_PC_TAG=OK     "
+) else (
+    set "_PC_TAG=RC=!_PC_RC!       "
+    set "_PC_TAG=!_PC_TAG:~0,7!"
+)
+set "CH_1=!CH_2!"
+set "CR_1=!CR_2!"
+set "CH_2=!CH_3!"
+set "CR_2=!CR_3!"
+set "CH_3=!CH_4!"
+set "CR_3=!CR_4!"
+set "CH_4=!_PC_TXT!"
+set "CR_4=!_PC_TAG!"
 goto :eof
 
 :: ============================================================================
-:: GENERAL SUBROUTINES \[Pure ASCII]
+:: GENERAL SUBROUTINES & RUNTIME HEX-TO-UTF8 LANGUAGE DECODER [100% Pure ASCII]
 :: ============================================================================
-:LOG\_MSG
-if "!READ\_ONLY!"=="1" goto :eof
-set "\_LM=%\~1"
-
->>"!LOG\_FILE!" echo \[%DATE% %TIME%] !\_LM!
+:LOG_MSG
+if "!READ_ONLY!"=="1" goto :eof
+set "_LM=%~1"
+>>"!LOG_FILE!" echo [%DATE% %TIME%] !_LM!
 goto :eof
 
-:LOG\_VAR
-if "!READ\_ONLY!"=="1" goto :eof
-
->>"!LOG\_FILE!" echo \[%DATE% %TIME%] %\~1: !%\~1!
+:LOG_VAR
+if "!READ_ONLY!"=="1" goto :eof
+>>"!LOG_FILE!" echo [%DATE% %TIME%] %~1: !%~1!
 goto :eof
 
-:RESTORE\_CP
-if "!CP\_CHANGED!"=="1" (
-call :IS\_NUM ORIG\_CP \_CP\_OK
-if "!\_CP\_OK!"=="1" if not "!ORIG\_CP!"=="0" chcp !ORIG\_CP! >nul 2>\&1
-set "CP\_CHANGED=0"
+:RESTORE_CP
+if "!CP_CHANGED!"=="1" (
+    call :IS_NUM ORIG_CP _CP_OK
+    if "!_CP_OK!"=="1" if not "!ORIG_CP!"=="0" chcp !ORIG_CP! >nul 2>&1
+    set "CP_CHANGED=0"
 )
 goto :eof
 
-:LOAD\_LANG
-call :LOAD\_EN\_DEFAULTS
-if /i "!CUR\_LANG!"=="EN" (
-call :RESTORE\_CP
-goto :eof
+:LOAD_LANG
+call :LOAD_EN_DEFAULTS
+if /i "!CUR_LANG!"=="EN" (
+    call :RESTORE_CP
+    goto :eof
 )
-chcp 65001 >nul 2>\&1
-set "CP\_CHANGED=1"
-set "\_LPFX=@@!CUR\_LANG!\~"
-for /f "usebackq tokens=1,\* delims==" %%A in (`findstr /b /l "!\_LPFX!" "%\~f0"`) do (
-set "\_LK=%%A"
-set "\_LV=%%B"
-set "\_LK=!\_LK:\~5!"
-if defined \_LV set "\_LV=!*LV:@@=!"
-set "L*!\_LK!=!\_LV!"
+if not exist "%SystemRoot%\System32\certutil.exe" (
+    set "CLIP_MSG=[INFO] certutil.exe not found; using English."
+    set "CUR_LANG=EN"
+    goto :eof
 )
+set "_L_HEX=!TEMP!\dism_lang_hex.txt"
+set "_L_UTF=!TEMP!\dism_lang_utf8.txt"
+del /f /q "!_L_HEX!" "!_L_UTF!" >nul 2>&1
+set "_LPFX=@@!CUR_LANG!~"
+(for /f "usebackq delims=" %%H in (`findstr /r /c:"^ *!_LPFX!" "%~f0"`) do (
+    set "_HX=%%H"
+    set "_HX=!_HX:*@@=!"
+    set "_HX=!_HX:~3!"
+    echo !_HX!
+)) > "!_L_HEX!"
+certutil -f -decodehex "!_L_HEX!" "!_L_UTF!" >nul 2>&1
+if errorlevel 1 (
+    set "_CU_RC=!ERRORLEVEL!"
+    del /f /q "!_L_HEX!" "!_L_UTF!" >nul 2>&1
+    set "CLIP_MSG=[INFO] Language decode failed [Code: !_CU_RC!]; using English."
+    set "CUR_LANG=EN"
+    goto :eof
+)
+chcp 65001 >nul 2>&1
+set "CP_CHANGED=1"
+for /f "usebackq tokens=1,* delims==" %%A in ("!_L_UTF!") do (
+    set "L_%%A=%%B"
+)
+del /f /q "!_L_HEX!" "!_L_UTF!" >nul 2>&1
 goto :eof
 
-:LOAD\_EN\_DEFAULTS
-set "L\_APP\_TITLE=DISM Windows Installer v0.1"
-set "L\_MODE\_PE=Windows PE Setup"
-set "L\_MODE\_WIN=Installed Windows"
-set "L\_CUR\_CFG=Current Settings:"
-set "L\_S\_IMG=Image"
-set "L\_S\_IDX=Edition"
-set "L\_S\_TGT=Target"
-set "L\_S\_BCD=Bootloader"
-set "L\_S\_OPT=Core"
-set "L\_S\_TWK=Tweaks"
-set "L\_S\_DRV=Drivers"
-set "L\_NOT\_SET=Not set - press 1 to scan or I for ISO"
-set "L\_FOUND\_MULTI=Multiple images found, press 1 to switch:"
-set "L\_M1=Scan / Select Image File \[.wim / .esd / .swm]"
-set "L\_M2=List Editions and Select Index \[DISM /Get-WimInfo]"
-set "L\_M3=DiskPart Disk Tools \[View / Auto UEFI or MBR / Format / Mount EFI]"
-set "L\_M4=Set Target Drive, Bootloader and Install Options \[Compact / Verify / RO]"
-set "L\_M5=Driver Tools \[Export from Live/Offline OS/ISO/WIM/ESD and Inject]"
-set "L\_M6=BCD Boot Menu Manager \[Add Windows / Default / Rename / Delete]"
-set "L\_M7=BitLocker Control \[Default: Off / Offline Reg / manage-bde]"
-set "L\_M8=OOBE Unattend XML \[Default: Skip MSA/Wi-Fi, Manual Local User]"
-set "L\_MO=Optimize and Debloat \[Disable Ads/Telemetry, Remove Bloatware Appx]"
-set "L\_MW=Windows To Go \[WTG] Mode and USB Disk Prep"
-set "L\_MI=\[Optional Fallback] Extract Install Image from ISO \[Native / 7-Zip]"
-set "L\_ML=Switch Language \[EN / TC / SC]"
-set "L\_MC=Copy Full Step 9 Commands"
-set "L\_M9=Start Windows Installation \[DISM /Apply-Image]"
-set "L\_M0=Exit"
-set "L\_BACK=Back to Main Menu"
-set "L\_DOCK\_HDR=Command Dock - Last 4"
-set "L\_DOCK\_EMPTY=(no commands executed yet)"
-set "L\_DOCK\_NEXT=Next 9"
-set "L\_PREV\_HDR=Command Preview"
-set "L\_COPY\_PREV=Copy Preview Cmd"
-set "L\_RO\_ALLOW\_PATH=Not found locally; allowed in Read-Only mode for command generation."
-set "L\_RO\_MANUAL\_IDX=DISM query skipped without Admin; enter Edition Index manually \[e.g. 1 or 6]."
-set "L\_RO\_NOADMIN\_LOCK=Admin rights required to disable Read-Only mode."
-set "L\_RO\_BLOCKED=Interactive write tools are disabled in Read-Only mode."
-set "L\_RO\_NO\_EXEC=Direct execution is disabled in Read-Only mode."
-set "L\_P\_OPT=Enter option:"
-set "L\_P\_PATH=Enter or drag path:"
-set "L\_P\_INDEX=Enter Index number \[e.g. 1 or 6]:"
-set "L\_P\_DISKNUM=Enter Disk number \[e.g. 0]:"
-set "L\_P\_VOLNUM=Enter Volume number:"
-set "L\_P\_PARTNUM=Enter EFI Partition number \[usually 1]:"
-set "L\_P\_EFILTR=EFI drive letter \[A-Z]"
-set "L\_P\_WINLTR=Windows drive letter \[A-Z]"
-set "L\_P\_DRV=Enter drive letter \[e.g. W]:"
-set "L\_P\_WIN\_DRV=Windows drive letter"
-set "L\_P\_OUT\_DIR=Output folder"
-set "L\_SCAN\_MSG=Scanning drives for \\sources\\install.\* and \\ExtractedWIM\\install.\* ..."
-set "L\_NO\_IMG\_FOUND=No image found. Use Menu I for raw .iso."
-set "L\_P\_IMG\_HINT=Enter number above or drag full path \[empty cancels]:"
-set "L\_ERR\_ADMIN=\[ERROR] Right-click this file and Run as administrator."
-set "L\_ERR\_NOTFOUND=\[ERROR] Not found:"
-set "L\_ERR\_NOIMG=\[ERROR] Please select a source image first."
-set "L\_ERR\_NOIDX=\[ERROR] Please select an Edition Index first."
-set "L\_ERR\_NOTGT=\[ERROR] Please set Target Drive first."
-set "L\_ERR\_NUM=\[ERROR] Input must be numeric."
-set "L\_ERR\_LTR=\[ERROR] Invalid drive letter \[must be A-Z]."
-set "L\_ERR\_GUID=\[ERROR] Invalid GUID format \[must be enclosed in braces, e.g. {current} or {xxxxxxxx-...}]."
-set "L\_ERR\_XDRV=\[ERROR] WinPE RAM drive X: cannot be used."
-set "L\_ERR\_SYSDRV=\[BLOCKED] Cannot target current running Windows drive."
-set "L\_ERR\_SAME\_LTR=\[ERROR] Boot and Windows drive letters must differ."
-set "L\_ERR\_SAME\_UEFI=\[BLOCKED] Boot and Target drives cannot be identical for UEFI/ALL/WTG \[use separate FAT32 EFI or BIOS mode]."
-set "L\_ERR\_USED=\[ERROR] Drive letter already in use:"
-set "L\_ERR\_NOWIN=\[ERROR] Valid Windows installation not found on that drive."
-set "L\_ERR\_DISM\_READ=\[ERROR] DISM failed to read this image."
-set "L\_ERR\_WTG\_BOOT=\[BLOCKED] WTG Mode requires an explicit USB Boot Drive \[not AUTO]."
-set "L\_ERR\_RESERVE\_USR=\[ERROR] Reserved Windows built-in account name cannot be used."
-set "L\_WARN\_WIPE=\[WARNING] DiskPart clean WILL ERASE ALL DATA on the selected disk."
-set "L\_WARN\_NOT\_OSDISK=\[CHECK] Verify the partitions above do NOT belong to your running Windows disk."
-set "L\_DP1=List Partitions of a Disk \[list partition]"
-set "L\_DP2=Auto Partition Disk: UEFI / GPT \[WIPES DISK - EFI+MSR+Win]"
-set "L\_DP3=Auto Partition Disk: Legacy BIOS / MBR \[WIPES DISK - Active]"
-set "L\_DP4=Quick Format Single Volume as NTFS \[Keeps other partitions]"
-set "L\_DP5=Mount Existing Hidden EFI Partition \[Assign Letter]"
-set "L\_DP6=Remove Drive Letter from Volume \[Hide EFI]"
-set "L\_DP7=Open Interactive DiskPart Window"
-set "L\_TB1=Set Target Drive"
-set "L\_TB2=Configure BCDBoot \[Boot Drive / Firmware / Keep Default]"
-set "L\_TB3=Toggle Compact OS \[/Compact]"
-set "L\_TB4=Toggle Verify Image \[/Verify]"
-set "L\_TB5=Toggle Disable Auto BitLocker on Install"
-set "L\_TB6=Toggle Skip OOBE MSA/Wi-Fi on Install"
-set "L\_TB7=Toggle Main Menu Bottom Command Dock"
-set "L\_TB8=Toggle Read-Only / Dry-Run Mode \[Command Generator]"
-set "L\_NOTE\_26H2\_DRV=Note \[Win11 26H2+]: Prefer WHCP-signed drivers for kernel trust."
-set "L\_DR1=Export Drivers from Current Running Windows \[/Online]"
-set "L\_DR2=Export Drivers from Offline Windows Drive \[e.g. Old C:]"
-set "L\_DR3=Export Drivers from ISO / WIM / ESD / SWM Image \[incl. Driver ISO]"
-set "L\_DR4=Inject Drivers into Offline Windows Now \[/Add-Driver]"
-set "L\_DR5=List Installed Third-Party Drivers \[/Get-Drivers]"
-set "L\_DR6=Set / Clear Auto-Inject Folder for Installation"
-set "L\_DR7=Toggle /ForceUnsigned"
-set "L\_BC1=Add Installed Windows to Boot Menu \[BCDBoot]"
-set "L\_BC2=View Current Boot Menu Entries"
-set "L\_BC3=Set Default OS and Menu Timeout"
-set "L\_BC4=Rename Boot Menu Entry \[description]"
-set "L\_BC5=Delete Boot Menu Entry \[/delete]"
-set "L\_BC6=Switch Target BCD Drive \[/store]"
-set "L\_BL1=Toggle Disable Auto BitLocker on Install"
-set "L\_BL2=Apply/Remove PreventDeviceEncryption Policy \[Offline/Live]"
-set "L\_BL3=View BitLocker Status \[manage-bde -status]"
-set "L\_BL4=Unlock BitLocker Drive \[Recovery Key / Password]"
-set "L\_BL5=Turn Off / Decrypt BitLocker \[manage-bde -off]"
-set "L\_BL6=Suspend / Resume BitLocker Protection"
-set "L\_BL7=Manually Turn On BitLocker \[manage-bde -on]"
-set "L\_OB1=Toggle Auto-Skip OOBE MSA/Wi-Fi on Install"
-set "L\_OB2=Switch Account Mode \[PROMPT Manual / USER Auto]"
-set "L\_OB3=Configure Auto Account Username and Password \[USER mode]"
-set "L\_OB4=Set / Clear Optional Computer Name"
-set "L\_OB5=Set / Clear Optional First-Logon Script"
-set "L\_OB6=Select XML Architecture \[AUTO / amd64 / arm64]"
-set "L\_OB7=Apply unattend.xml + BypassNRO to Offline Windows Now"
-set "L\_OB8=Remove unattend.xml from Offline Windows"
-set "L\_OPT\_DESC=Dism++ style privacy tweaks and pure DISM Appx debloating \[No PowerShell]."
-set "L\_OP1=Toggle Disable Ads and Telemetry during Installation"
-set "L\_OP2=Toggle Remove Preset Bloatware Appx during Installation"
-set "L\_OP3=Apply Disable Ads and Telemetry Now \[Offline or Live Windows]"
-set "L\_OP4=List Provisioned Appx Packages on a Windows Drive"
-set "L\_OP5=Remove Safe Preset Bloatware Appx Now \[Keeps Store/Calc/Photos]"
-set "L\_OP6=Remove Provisioned Appx by Keyword \[e.g. Xbox, Bing, Teams]"
-set "L\_WT1=Toggle Windows To Go \[WTG] Mode for Installation"
-set "L\_WT2=Toggle Shield Host Internal Disks \[SanPolicy=4]"
-set "L\_WT3=Prep USB Disk: MBR Dual-Boot \[300MB FAT32 Active + NTFS, UEFI+BIOS]"
-set "L\_WT4=Prep USB Disk: GPT Pure UEFI \[260MB EFI + MSR + NTFS, 2TB+ SSD]"
-set "L\_WT5=Apply WTG Registry Tweaks to an Existing Offline Windows Now"
-set "L\_DONE\_INSTALL=All installation steps completed. Reboot and remove install media."
+:LOAD_EN_DEFAULTS
+set "L_APP_TITLE=DISM Windows Installer v0.1"
+set "L_MODE_PE=Windows PE Setup"
+set "L_MODE_WIN=Installed Windows"
+set "L_CUR_CFG=Current Settings:"
+set "L_S_IMG=Image"
+set "L_S_IDX=Edition"
+set "L_S_TGT=Target"
+set "L_S_BCD=Bootloader"
+set "L_S_OPT=Core"
+set "L_S_TWK=Tweaks"
+set "L_S_DRV=Drivers"
+set "L_NOT_SET=Not set - press 1 to scan or I for ISO"
+set "L_FOUND_MULTI=Multiple images found, press 1 to switch:"
+set "L_M1=Scan / Select Image File [.wim / .esd / .swm]"
+set "L_M2=List Editions and Select Index [DISM /Get-WimInfo]"
+set "L_M3=DiskPart Disk Tools [View / Auto UEFI or MBR / Format / Mount EFI]"
+set "L_M4=Set Target Drive, Bootloader and Install Options [Compact / Verify / RO]"
+set "L_M5=Driver Tools [Export from Live/Offline OS/ISO/WIM/ESD and Inject]"
+set "L_M6=BCD Boot Menu Manager [Add Windows / Default / Rename / Delete]"
+set "L_M7=BitLocker Control [Default: Off / Offline Reg / manage-bde]"
+set "L_M8=OOBE Unattend XML [Default: Skip MSA/Wi-Fi, Manual Local User]"
+set "L_MO=Optimize and Debloat [Disable Ads/Telemetry, Remove Bloatware Appx]"
+set "L_MW=Windows To Go [WTG] Mode and USB Disk Prep"
+set "L_MI=[Optional Fallback] Extract Install Image from ISO [Native / 7-Zip]"
+set "L_ML=Switch Language [EN / TC / SC]"
+set "L_MC=Copy Full Step 9 Commands"
+set "L_M9=Start Windows Installation [DISM /Apply-Image]"
+set "L_M0=Exit"
+set "L_BACK=Back to Main Menu"
+set "L_DOCK_HDR=Command Dock - Last 4"
+set "L_DOCK_EMPTY=(no commands executed yet)"
+set "L_DOCK_NEXT=Next 9"
+set "L_PREV_HDR=Command Preview"
+set "L_COPY_PREV=Copy Preview Cmd"
+set "L_RO_ALLOW_PATH=Not found locally; allowed in Read-Only mode for command generation."
+set "L_RO_MANUAL_IDX=DISM query skipped without Admin; enter Edition Index manually [e.g. 1 or 6]."
+set "L_RO_NOADMIN_LOCK=Admin rights required to disable Read-Only mode."
+set "L_RO_BLOCKED=Interactive write tools are disabled in Read-Only mode."
+set "L_RO_NO_EXEC=Direct execution is disabled in Read-Only mode."
+set "L_P_OPT=Enter option:"
+set "L_P_PATH=Enter or drag path:"
+set "L_P_INDEX=Enter Index number [e.g. 1 or 6]:"
+set "L_P_DISKNUM=Enter Disk number [e.g. 0]:"
+set "L_P_VOLNUM=Enter Volume number:"
+set "L_P_PARTNUM=Enter EFI Partition number [usually 1]:"
+set "L_P_EFILTR=EFI drive letter [A-Z]"
+set "L_P_WINLTR=Windows drive letter [A-Z]"
+set "L_P_DRV=Enter drive letter [e.g. W]:"
+set "L_P_WIN_DRV=Windows drive letter"
+set "L_P_OUT_DIR=Output folder"
+set "L_SCAN_MSG=Scanning drives for \sources\install.* and \ExtractedWIM\install.* ..."
+set "L_NO_IMG_FOUND=No image found. Use Menu I for raw .iso."
+set "L_P_IMG_HINT=Enter number above or drag full path [empty cancels]:"
+set "L_ERR_ADMIN=[ERROR] Right-click this file and Run as administrator."
+set "L_ERR_NOTFOUND=[ERROR] Not found:"
+set "L_ERR_NOIMG=[ERROR] Please select a source image first."
+set "L_ERR_NOIDX=[ERROR] Please select an Edition Index first."
+set "L_ERR_NOTGT=[ERROR] Please set Target Drive first."
+set "L_ERR_NUM=[ERROR] Input must be numeric."
+set "L_ERR_LTR=[ERROR] Invalid drive letter [must be A-Z]."
+set "L_ERR_GUID=[ERROR] Invalid GUID format [must be enclosed in braces, e.g. {current} or {xxxxxxxx-...}]."
+set "L_ERR_XDRV=[ERROR] WinPE RAM drive X: cannot be used."
+set "L_ERR_SYSDRV=[BLOCKED] Cannot target current running Windows drive."
+set "L_ERR_SAME_LTR=[ERROR] Boot and Windows drive letters must differ."
+set "L_ERR_SAME_UEFI=[BLOCKED] Boot and Target drives cannot be identical for UEFI/ALL/WTG [use separate FAT32 EFI or BIOS mode]."
+set "L_ERR_USED=[ERROR] Drive letter already in use:"
+set "L_ERR_NOWIN=[ERROR] Valid Windows installation not found on that drive."
+set "L_ERR_DISM_READ=[ERROR] DISM failed to read this image."
+set "L_ERR_WTG_BOOT=[BLOCKED] WTG Mode requires an explicit USB Boot Drive [not AUTO]."
+set "L_ERR_RESERVE_USR=[ERROR] Reserved Windows built-in account name cannot be used."
+set "L_WARN_WIPE=[WARNING] DiskPart clean WILL ERASE ALL DATA on the selected disk."
+set "L_WARN_NOT_OSDISK=[CHECK] Verify the partitions above do NOT belong to your running Windows disk."
+set "L_DP1=List Partitions of a Disk [list partition]"
+set "L_DP2=Auto Partition Disk: UEFI / GPT [WIPES DISK - EFI+MSR+Win]"
+set "L_DP3=Auto Partition Disk: Legacy BIOS / MBR [WIPES DISK - Active]"
+set "L_DP4=Quick Format Single Volume as NTFS [Keeps other partitions]"
+set "L_DP5=Mount Existing Hidden EFI Partition [Assign Letter]"
+set "L_DP6=Remove Drive Letter from Volume [Hide EFI]"
+set "L_DP7=Open Interactive DiskPart Window"
+set "L_TB1=Set Target Drive"
+set "L_TB2=Configure BCDBoot [Boot Drive / Firmware / Keep Default]"
+set "L_TB3=Toggle Compact OS [/Compact]"
+set "L_TB4=Toggle Verify Image [/Verify]"
+set "L_TB5=Toggle Disable Auto BitLocker on Install"
+set "L_TB6=Toggle Skip OOBE MSA/Wi-Fi on Install"
+set "L_TB7=Toggle Main Menu Bottom Command Dock"
+set "L_TB8=Toggle Read-Only / Dry-Run Mode [Command Generator]"
+set "L_NOTE_26H2_DRV=Note [Win11 26H2+]: Prefer WHCP-signed drivers for kernel trust."
+set "L_DR1=Export Drivers from Current Running Windows [/Online]"
+set "L_DR2=Export Drivers from Offline Windows Drive [e.g. Old C:\]"
+set "L_DR3=Export Drivers from ISO / WIM / ESD / SWM Image [incl. Driver ISO]"
+set "L_DR4=Inject Drivers into Offline Windows Now [/Add-Driver]"
+set "L_DR5=List Installed Third-Party Drivers [/Get-Drivers]"
+set "L_DR6=Set / Clear Auto-Inject Folder for Installation"
+set "L_DR7=Toggle /ForceUnsigned"
+set "L_BC1=Add Installed Windows to Boot Menu [BCDBoot]"
+set "L_BC2=View Current Boot Menu Entries"
+set "L_BC3=Set Default OS and Menu Timeout"
+set "L_BC4=Rename Boot Menu Entry [description]"
+set "L_BC5=Delete Boot Menu Entry [/delete]"
+set "L_BC6=Switch Target BCD Drive [/store]"
+set "L_BL1=Toggle Disable Auto BitLocker on Install"
+set "L_BL2=Apply/Remove PreventDeviceEncryption Policy [Offline/Live]"
+set "L_BL3=View BitLocker Status [manage-bde -status]"
+set "L_BL4=Unlock BitLocker Drive [Recovery Key / Password]"
+set "L_BL5=Turn Off / Decrypt BitLocker [manage-bde -off]"
+set "L_BL6=Suspend / Resume BitLocker Protection"
+set "L_BL7=Manually Turn On BitLocker [manage-bde -on]"
+set "L_OB1=Toggle Auto-Skip OOBE MSA/Wi-Fi on Install"
+set "L_OB2=Switch Account Mode [PROMPT Manual / USER Auto]"
+set "L_OB3=Configure Auto Account Username and Password [USER mode]"
+set "L_OB4=Set / Clear Optional Computer Name"
+set "L_OB5=Set / Clear Optional First-Logon Script"
+set "L_OB6=Select XML Architecture [AUTO / amd64 / arm64]"
+set "L_OB7=Apply unattend.xml + BypassNRO to Offline Windows Now"
+set "L_OB8=Remove unattend.xml from Offline Windows"
+set "L_OPT_DESC=Dism++ style privacy tweaks and pure DISM Appx debloating [No PowerShell]."
+set "L_OP1=Toggle Disable Ads and Telemetry during Installation"
+set "L_OP2=Toggle Remove Preset Bloatware Appx during Installation"
+set "L_OP3=Apply Disable Ads and Telemetry Now [Offline or Live Windows]"
+set "L_OP4=List Provisioned Appx Packages on a Windows Drive"
+set "L_OP5=Remove Safe Preset Bloatware Appx Now [Keeps Store/Calc/Photos]"
+set "L_OP6=Remove Provisioned Appx by Keyword [e.g. Xbox, Bing, Teams]"
+set "L_WT1=Toggle Windows To Go [WTG] Mode for Installation"
+set "L_WT2=Toggle Shield Host Internal Disks [SanPolicy=4]"
+set "L_WT3=Prep USB Disk: MBR Dual-Boot [300MB FAT32 Active + NTFS, UEFI+BIOS]"
+set "L_WT4=Prep USB Disk: GPT Pure UEFI [260MB EFI + MSR + NTFS, 2TB+ SSD]"
+set "L_WT5=Apply WTG Registry Tweaks to an Existing Offline Windows Now"
+set "L_DONE_INSTALL=All installation steps completed. Reboot and remove install media."
 goto :eof
 
-:CLEAN\_INPUT
-if not defined %\~1 goto :eof
-set "%\~1=!%\~1:"=!"
+:CLEAN_INPUT
+if not defined %~1 goto :eof
+set "%~1=!%~1:"=!"
 goto :eof
 
-:IS\_NUM
-set "\_N\_VAL=!%\~1!"
-set "%\~2=0"
-if not defined \_N\_VAL goto :eof
-set "\_N\_BAD="
-for /f "eol=0 delims=0123456789" %%A in ("0!\_N\_VAL!") do set "\_N\_BAD=1"
-if not defined \_N\_BAD set "%\~2=1"
+:IS_NUM
+set "_N_VAL=!%~1!"
+set "%~2=0"
+if not defined _N_VAL goto :eof
+set "_N_BAD="
+for /f "eol=0 delims=0123456789" %%A in ("0!_N_VAL!") do set "_N_BAD=1"
+if not defined _N_BAD set "%~2=1"
 goto :eof
 
-:IS\_SAFE\_GUID
-set "\_G\_VAL=!%\~1!"
-set "%\~2=0"
-if not defined \_G\_VAL goto :eof
-if not "!\_G\_VAL:\~0,1!"=="{" goto :eof
-if not "!\_G\_VAL:\~-1!"=="}" goto :eof
-set "*G\_BAD="
-for /f "eol=A delims=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-{}*" %%A in ("A!\_G\_VAL!") do set "\_G\_BAD=1"
-if not defined \_G\_BAD set "%\~2=1"
+:IS_SAFE_GUID
+set "_G_VAL=!%~1!"
+set "%~2=0"
+if not defined _G_VAL goto :eof
+if not "!_G_VAL:~0,1!"=="{" goto :eof
+if not "!_G_VAL:~-1!"=="}" goto :eof
+set "_G_BAD="
+for /f "eol=A delims=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-{}_" %%A in ("A!_G_VAL!") do set "_G_BAD=1"
+if not defined _G_BAD set "%~2=1"
 goto :eof
 
-:IS\_SAFE\_USER
-set "\_U\_VAL=!%\~1!"
-set "%\~2=0"
-if not defined \_U\_VAL goto :eof
-if not "!\_U\_VAL:\~20,1!"=="" goto :eof
-set "*U\_BAD="
-for /f "eol=A delims=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789*-" %%A in ("A!\_U\_VAL!") do set "\_U\_BAD=1"
-if not defined \_U\_BAD set "%\~2=1"
+:IS_SAFE_USER
+set "_U_VAL=!%~1!"
+set "%~2=0"
+if not defined _U_VAL goto :eof
+if not "!_U_VAL:~20,1!"=="" goto :eof
+set "_U_BAD="
+for /f "eol=A delims=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-" %%A in ("A!_U_VAL!") do set "_U_BAD=1"
+if not defined _U_BAD set "%~2=1"
 goto :eof
 
-:IS\_SAFE\_COMP
-set "\_C\_VAL=!%\~1!"
-set "%\~2=0"
-if not defined \_C\_VAL goto :eof
-if not "!\_C\_VAL:\~15,1!"=="" goto :eof
-if "!\_C\_VAL:\~0,1!"=="-" goto :eof
-if "!\_C\_VAL:\~-1!"=="-" goto :eof
-set "\_C\_BAD="
-for /f "eol=A delims=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-" %%A in ("A!\_C\_VAL!") do set "\_C\_BAD=1"
-if defined \_C\_BAD goto :eof
-set "\_C\_HASLTR="
-for /f "eol=0 delims=0123456789-" %%A in ("0!\_C\_VAL!") do set "\_C\_HASLTR=1"
-if defined \_C\_HASLTR set "%\~2=1"
+:IS_SAFE_COMP
+set "_C_VAL=!%~1!"
+set "%~2=0"
+if not defined _C_VAL goto :eof
+if not "!_C_VAL:~15,1!"=="" goto :eof
+if "!_C_VAL:~0,1!"=="-" goto :eof
+if "!_C_VAL:~-1!"=="-" goto :eof
+set "_C_BAD="
+for /f "eol=A delims=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-" %%A in ("A!_C_VAL!") do set "_C_BAD=1"
+if defined _C_BAD goto :eof
+set "_C_HASLTR="
+for /f "eol=0 delims=0123456789-" %%A in ("0!_C_VAL!") do set "_C_HASLTR=1"
+if defined _C_HASLTR set "%~2=1"
 goto :eof
 
-:IS\_SAFE\_PASS
-set "\_P\_VAL=!%\~1!"
-set "%\~2=0"
-if not defined \_P\_VAL goto :eof
-set "*P\_BAD="
-for /f "eol=A delims=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789*-.@#+" %%A in ("A!\_P\_VAL!") do set "\_P\_BAD=1"
-if not defined \_P\_BAD set "%\~2=1"
+:IS_SAFE_PASS
+set "_P_VAL=!%~1!"
+set "%~2=0"
+if not defined _P_VAL goto :eof
+set "_P_BAD="
+for /f "eol=A delims=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-.@#+" %%A in ("A!_P_VAL!") do set "_P_BAD=1"
+if not defined _P_BAD set "%~2=1"
 goto :eof
 
-:IS\_SAFE\_LABEL
-set "\_B\_VAL=!%\~1!"
-set "%\~2=0"
-if not defined \_B\_VAL goto :eof
-if not "!\_B\_VAL:\~32,1!"=="" goto :eof
-set "*B\_BAD="
-for /f "eol=A delims=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789*- " %%A in ("A!\_B\_VAL!") do set "\_B\_BAD=1"
-if not defined \_B\_BAD set "%\~2=1"
+:IS_SAFE_LABEL
+set "_B_VAL=!%~1!"
+set "%~2=0"
+if not defined _B_VAL goto :eof
+if not "!_B_VAL:~32,1!"=="" goto :eof
+set "_B_BAD="
+for /f "eol=A delims=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_- " %%A in ("A!_B_VAL!") do set "_B_BAD=1"
+if not defined _B_BAD set "%~2=1"
 goto :eof
 
-:NORM\_LETTER
-set "\_L=!%\~1!"
-if not defined \_L goto :eof
-set "\_L=!\_L: =!"
-set "\_L=!\_L:=!"
-set "\_L=!\_L::=!"
-set "\_L=!\_L:\~0,1!"
-set "\_VALID="
+:NORM_LETTER
+set "_L=!%~1!"
+if not defined _L goto :eof
+set "_L=!_L: =!"
+set "_L=!_L:\=!"
+set "_L=!_L::=!"
+set "_L=!_L:~0,1!"
+set "_VALID="
 for %%A in (A B C D E F G H I J K L M N O P Q R S T U V W X Y Z) do (
-if /i "!\_L!"=="%%A" set "\_VALID=%%A"
+    if /i "!_L!"=="%%A" set "_VALID=%%A"
 )
-set "%\~1=!\_VALID!"
+set "%~1=!_VALID!"
 goto :eof
 
-:NORM\_DRIVE
-call :NORM\_LETTER %\~1
-if defined %\~1 set "%\~1=!%\~1!:"
+:NORM_DRIVE
+call :NORM_LETTER %~1
+if defined %~1 set "%~1=!%~1!:"
 goto :eof
 
-:IS\_LETTER\_USED
-set "\_CHK\_L=%\~1"
-set "%\~2=0"
-if exist "!\_CHK\_L!:" set "%\~2=1"
-if "!%\~2!"=="1" goto :eof
-mountvol 2>nul | findstr /i /l /c:"!\_CHK\_L!:" >nul 2>\&1
-if not errorlevel 1 set "%\~2=1"
+:IS_LETTER_USED
+set "_CHK_L=%~1"
+set "%~2=0"
+if exist "!_CHK_L!:\" set "%~2=1"
+if "!%~2!"=="1" goto :eof
+mountvol 2>nul | findstr /i /l /c:"!_CHK_L!:\" >nul 2>&1
+if not errorlevel 1 set "%~2=1"
 goto :eof
 
-:WARN\_IF\_SWM\_SUBFILE
-for %%F in ("%\~1") do (
-if /i "%%\~xF"==".swm" (
-set "\_SW\_N=%%\~nF"
-set "\_SW\_LAST=!\_SW\_N:\~-1!"
-call :IS\_NUM \_SW\_LAST \_SW\_IS\_NUM
-if "!\_SW\_IS\_NUM!"=="1" echo \[WARNING] Select the FIRST .swm file \[e.g. install.swm], not %%\~nxF.
+:WARN_IF_SWM_SUBFILE
+for %%F in ("%~1") do (
+    if /i "%%~xF"==".swm" (
+        set "_SW_N=%%~nF"
+        set "_SW_LAST=!_SW_N:~-1!"
+        call :IS_NUM _SW_LAST _SW_IS_NUM
+        if "!_SW_IS_NUM!"=="1" echo [WARNING] Select the FIRST .swm file [e.g. install.swm], not %%~nxF.
+    )
 )
-)
 goto :eof
 
-:PROMPT\_USE\_DRV\_DIR
-set "\_NEW\_D=%\~1"
-set "USE\_NOW="
-set /p "USE\_NOW=Set as Auto-Inject Drivers Folder for install? \[Y/N]: "
-call :CLEAN\_INPUT USE\_NOW
-if /i "!USE\_NOW!"=="Y" set "DRV\_DIR=!\_NEW\_D!"
+:PROMPT_USE_DRV_DIR
+set "_NEW_D=%~1"
+set "USE_NOW="
+set /p "USE_NOW=Set as Auto-Inject Drivers Folder for install? [Y/N]: "
+call :CLEAN_INPUT USE_NOW
+if /i "!USE_NOW!"=="Y" set "DRV_DIR=!_NEW_D!"
 pause
 goto :eof
 
-:PICK\_IMG\_IN\_FOLDER
-set "\_FDIR=%\~1"
-set "%\~2="
-set "\_P\_CNT=0"
+:PICK_IMG_IN_FOLDER
+set "_FDIR=%~1"
+set "%~2="
+set "_P_CNT=0"
 for %%I in (install.wim install.esd install.swm boot.wim) do (
-if exist "!\_FDIR!%%I" (
-set /a \_P\_CNT+=1
-set "*P\_ITEM*!\_P\_CNT!=!\_FDIR!%%I"
-)
-)
-if "!\_P\_CNT!"=="0" goto :eof
-if "!\_P\_CNT!"=="1" (set "%\~2=!\_P\_ITEM\_1!" \& goto :eof)
-for /L %%K in (1,1,!\_P\_CNT!) do echo   \[%%K] !*P\_ITEM*%%K!
-set "\_P\_SEL="
-set /p "\_P\_SEL=Select \[default 1]: "
-call :CLEAN\_INPUT \_P\_SEL
-if not defined \_P\_SEL set "\_P\_SEL=1"
-for /L %%K in (1,1,!\_P\_CNT!) do if "!\_P\_SEL!"=="%%K" set "%\~2=!*P\_ITEM*%%K!"
-goto :eof
-
-:MOUNT\_ISO\_WIN
-set "\_M\_ISO=%\~1"
-set "%\~2="
-set "\_B\_DRVS= "
-for %%D in (A B C D E F G H I J K L M N O P Q R S T U V W X Y Z) do (
-if exist "%%D:" set "\_B\_DRVS=!\_B\_DRVS!%%D "
-)
-set "\_MI\_SUM=mount-iso "!\_M\_ISO!""
-call :ANNOUNCE\_CMD \_MI\_SUM
-start "" "!\_M\_ISO!"
-set "\_M\_OUT="
-for /L %%I in (1,1,8) do (
-if not defined \_M\_OUT (
-ping -n 2 127.0.0.1 >nul
-for %%D in (D E F G H I J K L M N O P Q R S T U V W X Y Z) do (
-if not defined \_M\_OUT (
-echo !\_B\_DRVS! | findstr /C:" %%D " >nul
-if errorlevel 1 if exist "%%D:" set "\_M\_OUT=%%D:"
-)
-)
-)
-)
-if defined \_M\_OUT (
-echo \[OK] Mounted virtual drive: !\_M\_OUT!
-set "%\~2=!\_M\_OUT!"
-call :FINISH\_CMD \_MI\_SUM 0
-goto :eof
-)
-echo \[INFO] Virtual drive not auto-detected \[or already mounted].
-echo        Right-click the .iso in Explorer and click Mount, then enter its drive letter:
-set "\_IN\_M="
-set /p "\_IN\_M=Virtual drive \[e.g. E:, empty cancels]: "
-call :CLEAN\_INPUT \_IN\_M
-if not defined \_IN\_M (call :FINISH\_CMD \_MI\_SUM 1 \& goto :eof)
-call :NORM\_DRIVE \_IN\_M
-if defined \_IN\_M if exist "!\_IN\_M!" (
-set "%\~2=!\_IN\_M!"
-call :FINISH\_CMD \_MI\_SUM 0
-goto :eof
-)
-call :FINISH\_CMD \_MI\_SUM 1
-goto :eof
-
-:UNLOAD\_HIVE\_SAFE
-set "\_UH=%\~1"
-reg unload !\_UH! >nul 2>\&1
-if errorlevel 1 (
-ping -n 2 127.0.0.1 >nul
-reg unload !\_UH! >nul 2>\&1
-if errorlevel 1 (
-echo \[WARNING] Hive !\_UH! still locked. Run manually: reg unload !\_UH!
-set "LOCKED\_HIVES=!LOCKED\_HIVES! !\_UH!"
-)
-)
-goto :eof
-
-:APPLY\_OOBE\_UNATTEND
-set "\_SUB\_RC=0"
-set "\_O\_DRV=%\~1"
-set "\_PANTHER=!\_O\_DRV!\\Windows\\Panther"
-set "\_XML=!\_PANTHER!\\unattend.xml"
-set "\_ARCH=amd64"
-if /i "!OOBE\_ARCH!"=="arm64" set "\_ARCH=arm64"
-if /i "!OOBE\_ARCH!"=="AUTO" if /i "%PROCESSOR\_ARCHITECTURE%"=="ARM64" set "\_ARCH=arm64"
-set "\_OB\_SUM=write "!\_XML!" \[!\_ARCH!/!OOBE\_MODE!] + reg BypassNRO=1"
-call :ANNOUNCE\_CMD \_OB\_SUM
-if "!READ\_ONLY!"=="1" (
-call :FINISH\_CMD \_OB\_SUM 0
-goto :eof
-)
-if not exist "!\_O\_DRV!\\Windows\\System32" (echo !L\_ERR\_NOWIN! \& set "\_SUB\_RC=1" \& call :FINISH\_CMD \_OB\_SUM 1 \& goto :eof)
-if not exist "!\_PANTHER!" mkdir "!\_PANTHER!" >nul 2>\&1
-
-set "\_HAS\_FL=0"
-if defined OOBE\_FIRSTLOGON if exist "!OOBE\_FIRSTLOGON!" (
-if not exist "!\_O\_DRV!\\Windows\\Setup\\Scripts" mkdir "!\_O\_DRV!\\Windows\\Setup\\Scripts" >nul 2>\&1
-copy /y "!OOBE\_FIRSTLOGON!" "!\_O\_DRV!\\Windows\\Setup\\Scripts\\FirstLogon.cmd" >nul 2>\&1
-if not errorlevel 1 (
-set "\_HAS\_FL=1"
-) else (
-echo \[WARNING] Failed to copy FirstLogon script.
-)
-)
-
->"!\_XML!" echo ^<?xml version="1.0" encoding="utf-8"?^>
->>"!\_XML!" echo ^<unattend xmlns="urn:schemas-microsoft-com:unattend"^>
-if defined OOBE\_COMPNAME (
-    >>"!\_XML!" echo   ^<settings pass="specialize"^>
-    >>"!\_XML!" echo     ^<component name="Microsoft-Windows-Shell-Setup" processorArchitecture="!\_ARCH!" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIC/2002/State" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"^>
-    >>"!\_XML!" echo       ^<ComputerName^>!OOBE\_COMPNAME!^</ComputerName^>
-    >>"!\_XML!" echo     ^</component^>
-    >>"!\_XML!" echo   ^</settings^>
-)
->>"!\_XML!" echo   ^<settings pass="oobeSystem"^>
->>"!\_XML!" echo     ^<component name="Microsoft-Windows-Shell-Setup" processorArchitecture="!\_ARCH!" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIC/2002/State" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"^>
->>"!\_XML!" echo       ^<OOBE^>
->>"!\_XML!" echo         ^<HideEULAPage^>true^</HideEULAPage^>
->>"!\_XML!" echo         ^<HideLocalAccountScreen^>false^</HideLocalAccountScreen^>
->>"!\_XML!" echo         ^<HideOnlineAccountScreens^>true^</HideOnlineAccountScreens^>
->>"!\_XML!" echo         ^<HideWirelessSetupInOOBE^>true^</HideWirelessSetupInOOBE^>
->>"!\_XML!" echo         ^<ProtectYourPC^>3^</ProtectYourPC^>
->>"!\_XML!" echo       ^</OOBE^>
-if /i "!OOBE\_MODE!"=="USER" (
-    >>"!\_XML!" echo       ^<UserAccounts^>
-    >>"!\_XML!" echo         ^<LocalAccounts^>
-    >>"!\_XML!" echo           ^<LocalAccount wcm:action="add"^>
-    >>"!\_XML!" echo             ^<Name^>!OOBE\_USER!^</Name^>
-    >>"!\_XML!" echo             ^<DisplayName^>!OOBE\_USER!^</DisplayName^>
-    >>"!\_XML!" echo             ^<Group^>Administrators^</Group^>
-    >>"!\_XML!" echo             ^<Password^>
-    if defined OOBE\_PASS (
-        >>"!\_XML!" echo               ^<Value^>!OOBE\_PASS!^</Value^>
-    ) else (
-        >>"!\_XML!" echo               ^<Value^>^</Value^>
+    if exist "!_FDIR!\%%I" (
+        set /a _P_CNT+=1
+        set "_P_ITEM_!_P_CNT!=!_FDIR!\%%I"
     )
-    >>"!\_XML!" echo               ^<PlainText^>true^</PlainText^>
-    >>"!\_XML!" echo             ^</Password^>
-    >>"!\_XML!" echo           ^</LocalAccount^>
-    >>"!\_XML!" echo         ^</LocalAccounts^>
-    >>"!\_XML!" echo       ^</UserAccounts^>
 )
-if "!\_HAS\_FL!"=="1" (
-    >>"!\_XML!" echo       ^<FirstLogonCommands^>
-    >>"!\_XML!" echo         ^<SynchronousCommand wcm:action="add"^>
-    >>"!\_XML!" echo           ^<Order^>1^</Order^>
-    >>"!\_XML!" echo           ^<Description^>Custom Post-Install Script^</Description^>
-    >>"!\_XML!" echo           ^<CommandLine^>cmd.exe /c "%%SystemRoot%%\\Setup\\Scripts\\FirstLogon.cmd"^</CommandLine^>
-    >>"!\_XML!" echo         ^</SynchronousCommand^>
-    >>"!\_XML!" echo       ^</FirstLogonCommands^>
+if "!_P_CNT!"=="0" goto :eof
+if "!_P_CNT!"=="1" (set "%~2=!_P_ITEM_1!" & goto :eof)
+for /L %%K in (1,1,!_P_CNT!) do echo   [%%K] !_P_ITEM_%%K!
+set "_P_SEL="
+set /p "_P_SEL=Select [default 1]: "
+call :CLEAN_INPUT _P_SEL
+if not defined _P_SEL set "_P_SEL=1"
+for /L %%K in (1,1,!_P_CNT!) do if "!_P_SEL!"=="%%K" set "%~2=!_P_ITEM_%%K!"
+goto :eof
+
+:MOUNT_ISO_WIN
+set "_M_ISO=%~1"
+set "%~2="
+set "_B_DRVS= "
+for %%D in (A B C D E F G H I J K L M N O P Q R S T U V W X Y Z) do (
+    if exist "%%D:\" set "_B_DRVS=!_B_DRVS!%%D "
 )
->>"!\_XML!" echo     ^</component^>
->>"!\_XML!" echo   ^</settings^>
->>"!\_XML!" echo ^</unattend^>
-if exist "!\_XML!" (
-    echo \[OK] !\_XML! \[!\_ARCH! / !OOBE\_MODE!]
+set "_MI_SUM=mount-iso "!_M_ISO!""
+call :ANNOUNCE_CMD _MI_SUM
+start "" "!_M_ISO!"
+set "_M_OUT="
+for /L %%I in (1,1,8) do (
+    if not defined _M_OUT (
+        ping -n 2 127.0.0.1 >nul
+        for %%D in (D E F G H I J K L M N O P Q R S T U V W X Y Z) do (
+            if not defined _M_OUT (
+                echo !_B_DRVS! | findstr /C:" %%D " >nul
+                if errorlevel 1 if exist "%%D:\" set "_M_OUT=%%D:"
+            )
+        )
+    )
+)
+if defined _M_OUT (
+    echo [OK] Mounted virtual drive: !_M_OUT!
+    set "%~2=!_M_OUT!"
+    call :FINISH_CMD _MI_SUM 0
+    goto :eof
+)
+echo [INFO] Virtual drive not auto-detected [or already mounted].
+echo        Right-click the .iso in Explorer and click Mount, then enter its drive letter:
+set "_IN_M="
+set /p "_IN_M=Virtual drive [e.g. E:, empty cancels]: "
+call :CLEAN_INPUT _IN_M
+if not defined _IN_M (call :FINISH_CMD _MI_SUM 1 & goto :eof)
+call :NORM_DRIVE _IN_M
+if defined _IN_M if exist "!_IN_M!\" (
+    set "%~2=!_IN_M!"
+    call :FINISH_CMD _MI_SUM 0
+    goto :eof
+)
+call :FINISH_CMD _MI_SUM 1
+goto :eof
+
+:UNLOAD_HIVE_SAFE
+set "_UH=%~1"
+reg unload !_UH! >nul 2>&1
+if errorlevel 1 (
+    ping -n 2 127.0.0.1 >nul
+    reg unload !_UH! >nul 2>&1
+    if errorlevel 1 (
+        echo [WARNING] Hive !_UH! still locked. Run manually: reg unload !_UH!
+        set "LOCKED_HIVES=!LOCKED_HIVES! !_UH!"
+    )
+)
+goto :eof
+
+:APPLY_OOBE_UNATTEND
+set "_SUB_RC=0"
+set "_O_DRV=%~1"
+set "_PANTHER=!_O_DRV!\Windows\Panther"
+set "_XML=!_PANTHER!\unattend.xml"
+set "_ARCH=amd64"
+if /i "!OOBE_ARCH!"=="arm64" set "_ARCH=arm64"
+if /i "!OOBE_ARCH!"=="AUTO" if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" set "_ARCH=arm64"
+set "_OB_SUM=write "!_XML!" [!_ARCH!/!OOBE_MODE!] + reg BypassNRO=1"
+call :ANNOUNCE_CMD _OB_SUM
+if "!READ_ONLY!"=="1" (
+    call :FINISH_CMD _OB_SUM 0
+    goto :eof
+)
+if not exist "!_O_DRV!\Windows\System32" (echo !L_ERR_NOWIN! & set "_SUB_RC=1" & call :FINISH_CMD _OB_SUM 1 & goto :eof)
+if not exist "!_PANTHER!\" mkdir "!_PANTHER!" >nul 2>&1
+
+set "_HAS_FL=0"
+if defined OOBE_FIRSTLOGON if exist "!OOBE_FIRSTLOGON!" (
+    if not exist "!_O_DRV!\Windows\Setup\Scripts\" mkdir "!_O_DRV!\Windows\Setup\Scripts" >nul 2>&1
+    copy /y "!OOBE_FIRSTLOGON!" "!_O_DRV!\Windows\Setup\Scripts\FirstLogon.cmd" >nul 2>&1
+    if not errorlevel 1 (
+        set "_HAS_FL=1"
+    ) else (
+        echo [WARNING] Failed to copy FirstLogon script.
+    )
+)
+
+>"!_XML!" echo ^<?xml version="1.0" encoding="utf-8"?^>
+>>"!_XML!" echo ^<unattend xmlns="urn:schemas-microsoft-com:unattend"^>
+if defined OOBE_COMPNAME (
+    >>"!_XML!" echo   ^<settings pass="specialize"^>
+    >>"!_XML!" echo     ^<component name="Microsoft-Windows-Shell-Setup" processorArchitecture="!_ARCH!" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIC/2002/State" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"^>
+    >>"!_XML!" echo       ^<ComputerName^>!OOBE_COMPNAME!^</ComputerName^>
+    >>"!_XML!" echo     ^</component^>
+    >>"!_XML!" echo   ^</settings^>
+)
+>>"!_XML!" echo   ^<settings pass="oobeSystem"^>
+>>"!_XML!" echo     ^<component name="Microsoft-Windows-Shell-Setup" processorArchitecture="!_ARCH!" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIC/2002/State" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"^>
+>>"!_XML!" echo       ^<OOBE^>
+>>"!_XML!" echo         ^<HideEULAPage^>true^</HideEULAPage^>
+>>"!_XML!" echo         ^<HideLocalAccountScreen^>false^</HideLocalAccountScreen^>
+>>"!_XML!" echo         ^<HideOnlineAccountScreens^>true^</HideOnlineAccountScreens^>
+>>"!_XML!" echo         ^<HideWirelessSetupInOOBE^>true^</HideWirelessSetupInOOBE^>
+>>"!_XML!" echo         ^<ProtectYourPC^>3^</ProtectYourPC^>
+>>"!_XML!" echo       ^</OOBE^>
+if /i "!OOBE_MODE!"=="USER" (
+    >>"!_XML!" echo       ^<UserAccounts^>
+    >>"!_XML!" echo         ^<LocalAccounts^>
+    >>"!_XML!" echo           ^<LocalAccount wcm:action="add"^>
+    >>"!_XML!" echo             ^<Name^>!OOBE_USER!^</Name^>
+    >>"!_XML!" echo             ^<DisplayName^>!OOBE_USER!^</DisplayName^>
+    >>"!_XML!" echo             ^<Group^>Administrators^</Group^>
+    >>"!_XML!" echo             ^<Password^>
+    if defined OOBE_PASS (
+        >>"!_XML!" echo               ^<Value^>!OOBE_PASS!^</Value^>
+    ) else (
+        >>"!_XML!" echo               ^<Value^>^</Value^>
+    )
+    >>"!_XML!" echo               ^<PlainText^>true^</PlainText^>
+    >>"!_XML!" echo             ^</Password^>
+    >>"!_XML!" echo           ^</LocalAccount^>
+    >>"!_XML!" echo         ^</LocalAccounts^>
+    >>"!_XML!" echo       ^</UserAccounts^>
+)
+if "!_HAS_FL!"=="1" (
+    >>"!_XML!" echo       ^<FirstLogonCommands^>
+    >>"!_XML!" echo         ^<SynchronousCommand wcm:action="add"^>
+    >>"!_XML!" echo           ^<Order^>1^</Order^>
+    >>"!_XML!" echo           ^<Description^>Custom Post-Install Script^</Description^>
+    >>"!_XML!" echo           ^<CommandLine^>cmd.exe /c "%%SystemRoot%%\Setup\Scripts\FirstLogon.cmd"^</CommandLine^>
+    >>"!_XML!" echo         ^</SynchronousCommand^>
+    >>"!_XML!" echo       ^</FirstLogonCommands^>
+)
+>>"!_XML!" echo     ^</component^>
+>>"!_XML!" echo   ^</settings^>
+>>"!_XML!" echo ^</unattend^>
+if exist "!_XML!" (
+    echo [OK] !_XML! [!_ARCH! / !OOBE_MODE!]
 ) else (
-    echo \[ERROR] Failed to write !\_XML!
-    set "\_SUB\_RC=1"
+    echo [ERROR] Failed to write !_XML!
+    set "_SUB_RC=1"
 )
 
-set "\_SW\_HIVE=!\_O\_DRV!\\Windows\\System32\\config\\SOFTWARE"
-if exist "!\_SW\_HIVE!" (
-reg unload HKLM\\OFFLINE\_SW >nul 2>\&1
-reg load HKLM\\OFFLINE\_SW "!\_SW\_HIVE!" >nul 2>\&1
-if not errorlevel 1 (
-reg add "HKLM\\OFFLINE\_SW\\Microsoft\\Windows\\CurrentVersion\\OOBE" /v BypassNRO /t REG\_DWORD /d 1 /f >nul 2>\&1
-call :UNLOAD\_HIVE\_SAFE HKLM\\OFFLINE\_SW
-echo \[OK] BypassNRO=1 \[!\_O\_DRV!]
+set "_SW_HIVE=!_O_DRV!\Windows\System32\config\SOFTWARE"
+if exist "!_SW_HIVE!" (
+    reg unload HKLM\OFFLINE_SW >nul 2>&1
+    reg load HKLM\OFFLINE_SW "!_SW_HIVE!" >nul 2>&1
+    if not errorlevel 1 (
+        reg add "HKLM\OFFLINE_SW\Microsoft\Windows\CurrentVersion\OOBE" /v BypassNRO /t REG_DWORD /d 1 /f >nul 2>&1
+        call :UNLOAD_HIVE_SAFE HKLM\OFFLINE_SW
+        echo [OK] BypassNRO=1 [!_O_DRV!]
+    )
 )
-)
-call :FINISH\_CMD \_OB\_SUM !\_SUB\_RC!
+call :FINISH_CMD _OB_SUM !_SUB_RC!
 goto :eof
 
-:APPLY\_BITLOCKER\_POLICY
-set "\_SUB\_RC=0"
-set "\_BL\_DRV=%\~1"
-set "\_BL\_VAL=%\~2"
-set "\_BL\_SUM=reg add \[BitLocker PreventDeviceEncryption=!\_BL\_VAL! on !\_BL\_DRV!]"
-call :ANNOUNCE\_CMD \_BL\_SUM
-if "!READ\_ONLY!"=="1" (
-call :FINISH\_CMD \_BL\_SUM 0
-goto :eof
+:APPLY_BITLOCKER_POLICY
+set "_SUB_RC=0"
+set "_BL_DRV=%~1"
+set "_BL_VAL=%~2"
+set "_BL_SUM=reg add [BitLocker PreventDeviceEncryption=!_BL_VAL! on !_BL_DRV!]"
+call :ANNOUNCE_CMD _BL_SUM
+if "!READ_ONLY!"=="1" (
+    call :FINISH_CMD _BL_SUM 0
+    goto :eof
 )
 
-if "%IS\_WINPE%"=="0" if /i "!\_BL\_DRV!"=="%SystemDrive%" (
-reg add "HKLM\\SYSTEM\\CurrentControlSet\\Control\\BitLocker" /v PreventDeviceEncryption /t REG\_DWORD /d !\_BL\_VAL! /f >nul
-set "\_SUB\_RC=!ERRORLEVEL!"
-if "!\_SUB\_RC!"=="0" echo \[OK] PreventDeviceEncryption=!\_BL\_VAL! \[Live OS]
-call :FINISH\_CMD \_BL\_SUM !\_SUB\_RC!
-goto :eof
+if "%IS_WINPE%"=="0" if /i "!_BL_DRV!"=="%SystemDrive%" (
+    reg add "HKLM\SYSTEM\CurrentControlSet\Control\BitLocker" /v PreventDeviceEncryption /t REG_DWORD /d !_BL_VAL! /f >nul
+    set "_SUB_RC=!ERRORLEVEL!"
+    if "!_SUB_RC!"=="0" echo [OK] PreventDeviceEncryption=!_BL_VAL! [Live OS]
+    call :FINISH_CMD _BL_SUM !_SUB_RC!
+    goto :eof
 )
-set "\_SYS\_HIVE=!\_BL\_DRV!\\Windows\\System32\\config\\SYSTEM"
-if not exist "!\_SYS\_HIVE!" (echo !L\_ERR\_NOTFOUND! "!\_SYS\_HIVE!" \& set "\_SUB\_RC=1" \& call :FINISH\_CMD \_BL\_SUM 1 \& goto :eof)
-reg unload HKLM\\OFFLINE\_SYS >nul 2>\&1
-reg load HKLM\\OFFLINE\_SYS "!\_SYS\_HIVE!" >nul || (echo \[ERROR] reg load SYSTEM failed \& set "\_SUB\_RC=1" \& call :FINISH\_CMD \_BL\_SUM 1 \& goto :eof)
-set "\_CS\_NAME=ControlSet001"
-for /f "tokens=3" %%R in ('reg query "HKLM\\OFFLINE\_SYS\\Select" /v Current 2^>nul ^| findstr /i "Current"') do (
-if /i "%%R"=="0x2" set "\_CS\_NAME=ControlSet002"
-if /i "%%R"=="0x3" set "\_CS\_NAME=ControlSet003"
+set "_SYS_HIVE=!_BL_DRV!\Windows\System32\config\SYSTEM"
+if not exist "!_SYS_HIVE!" (echo !L_ERR_NOTFOUND! "!_SYS_HIVE!" & set "_SUB_RC=1" & call :FINISH_CMD _BL_SUM 1 & goto :eof)
+reg unload HKLM\OFFLINE_SYS >nul 2>&1
+reg load HKLM\OFFLINE_SYS "!_SYS_HIVE!" >nul || (echo [ERROR] reg load SYSTEM failed & set "_SUB_RC=1" & call :FINISH_CMD _BL_SUM 1 & goto :eof)
+set "_CS_NAME=ControlSet001"
+for /f "tokens=3" %%R in ('reg query "HKLM\OFFLINE_SYS\Select" /v Current 2^>nul ^| findstr /i "Current"') do (
+    if /i "%%R"=="0x2" set "_CS_NAME=ControlSet002"
+    if /i "%%R"=="0x3" set "_CS_NAME=ControlSet003"
 )
-reg add "HKLM\\OFFLINE\_SYS!\_CS\_NAME!\\Control\\BitLocker" /v PreventDeviceEncryption /t REG\_DWORD /d !\_BL\_VAL! /f >nul
-set "\_SUB\_RC=!ERRORLEVEL!"
-call :UNLOAD\_HIVE\_SAFE HKLM\\OFFLINE\_SYS
-if "!\_SUB\_RC!"=="0" (
-echo \[OK] PreventDeviceEncryption=!\_BL\_VAL! \[!\_BL\_DRV! / !\_CS\_NAME!]
+reg add "HKLM\OFFLINE_SYS\!_CS_NAME!\Control\BitLocker" /v PreventDeviceEncryption /t REG_DWORD /d !_BL_VAL! /f >nul
+set "_SUB_RC=!ERRORLEVEL!"
+call :UNLOAD_HIVE_SAFE HKLM\OFFLINE_SYS
+if "!_SUB_RC!"=="0" (
+    echo [OK] PreventDeviceEncryption=!_BL_VAL! [!_BL_DRV! / !_CS_NAME!]
 ) else (
-echo \[ERROR] Failed to write BitLocker policy \[Code: !\_SUB\_RC!].
+    echo [ERROR] Failed to write BitLocker policy [Code: !_SUB_RC!].
 )
-call :FINISH\_CMD \_BL\_SUM !\_SUB\_RC!
+call :FINISH_CMD _BL_SUM !_SUB_RC!
 goto :eof
 
-:APPLY\_ADS\_TELEMETRY
-set "\_SUB\_RC=0"
-set "\_AD\_DRV=%\~1"
-set "\_AD\_SUM=reg add \[Ads/Telemetry: 28 keys + DiagTrack=4 on !\_AD\_DRV!]"
-call :ANNOUNCE\_CMD \_AD\_SUM
-if "!READ\_ONLY!"=="1" (
-call :FINISH\_CMD \_AD\_SUM 0
-goto :eof
+:APPLY_ADS_TELEMETRY
+set "_SUB_RC=0"
+set "_AD_DRV=%~1"
+set "_AD_SUM=reg add [Ads/Telemetry: 28 keys + DiagTrack=4 on !_AD_DRV!]"
+call :ANNOUNCE_CMD _AD_SUM
+if "!READ_ONLY!"=="1" (
+    call :FINISH_CMD _AD_SUM 0
+    goto :eof
 )
 
-set "\_IS\_LIVE=0"
-if "%IS\_WINPE%"=="0" if /i "!\_AD\_DRV!"=="%SystemDrive%" set "\_IS\_LIVE=1"
+set "_IS_LIVE=0"
+if "%IS_WINPE%"=="0" if /i "!_AD_DRV!"=="%SystemDrive%" set "_IS_LIVE=1"
 
-if "!\_IS\_LIVE!"=="1" (
-call :WRITE\_ADS\_SW "HKLM\\SOFTWARE"
-call :WRITE\_ADS\_USER "HKCU"
-reg add "HKLM\\SYSTEM\\CurrentControlSet\\Services\\DiagTrack" /v Start /t REG\_DWORD /d 4 /f >nul 2>\&1
-reg add "HKLM\\SYSTEM\\CurrentControlSet\\Services\\dmwappushservice" /v Start /t REG\_DWORD /d 4 /f >nul 2>\&1
-echo \[OK] Disabled Ads, Consumer Features and Telemetry on Live OS.
-call :FINISH\_CMD \_AD\_SUM 0
-goto :eof
+if "!_IS_LIVE!"=="1" (
+    call :WRITE_ADS_SW "HKLM\SOFTWARE"
+    call :WRITE_ADS_USER "HKCU"
+    reg add "HKLM\SYSTEM\CurrentControlSet\Services\DiagTrack" /v Start /t REG_DWORD /d 4 /f >nul 2>&1
+    reg add "HKLM\SYSTEM\CurrentControlSet\Services\dmwappushservice" /v Start /t REG_DWORD /d 4 /f >nul 2>&1
+    echo [OK] Disabled Ads, Consumer Features and Telemetry on Live OS.
+    call :FINISH_CMD _AD_SUM 0
+    goto :eof
 )
 
-if not exist "!\_AD\_DRV!\\Windows\\System32\\config\\SOFTWARE" (echo !L\_ERR\_NOWIN! \& set "\_SUB\_RC=1" \& call :FINISH\_CMD \_AD\_SUM 1 \& goto :eof)
+if not exist "!_AD_DRV!\Windows\System32\config\SOFTWARE" (echo !L_ERR_NOWIN! & set "_SUB_RC=1" & call :FINISH_CMD _AD_SUM 1 & goto :eof)
 
-reg unload HKLM\\OFFLINE\_SW >nul 2>\&1
-reg load HKLM\\OFFLINE\_SW "!\_AD\_DRV!\\Windows\\System32\\config\\SOFTWARE" >nul 2>\&1
+reg unload HKLM\OFFLINE_SW >nul 2>&1
+reg load HKLM\OFFLINE_SW "!_AD_DRV!\Windows\System32\config\SOFTWARE" >nul 2>&1
 if not errorlevel 1 (
-call :WRITE\_ADS\_SW "HKLM\\OFFLINE\_SW"
-call :UNLOAD\_HIVE\_SAFE HKLM\\OFFLINE\_SW
-echo \[OK] Applied SOFTWARE Ads/Telemetry policies \[!\_AD\_DRV!].
+    call :WRITE_ADS_SW "HKLM\OFFLINE_SW"
+    call :UNLOAD_HIVE_SAFE HKLM\OFFLINE_SW
+    echo [OK] Applied SOFTWARE Ads/Telemetry policies [!_AD_DRV!].
 ) else (
-echo \[WARNING] Could not load SOFTWARE hive on !\_AD\_DRV!.
-set "\_SUB\_RC=1"
+    echo [WARNING] Could not load SOFTWARE hive on !_AD_DRV!.
+    set "_SUB_RC=1"
 )
 
-if exist "!\_AD\_DRV!\\Users\\Default\\NTUSER.DAT" (
-reg unload HKLM\\OFFLINE\_DEF >nul 2>\&1
-reg load HKLM\\OFFLINE\_DEF "!\_AD\_DRV!\\Users\\Default\\NTUSER.DAT" >nul 2>\&1
-if not errorlevel 1 (
-call :WRITE\_ADS\_USER "HKLM\\OFFLINE\_DEF"
-call :UNLOAD\_HIVE\_SAFE HKLM\\OFFLINE\_DEF
-echo \[OK] Applied Default User ContentDelivery/Ads policies \[!\_AD\_DRV!].
-)
+if exist "!_AD_DRV!\Users\Default\NTUSER.DAT" (
+    reg unload HKLM\OFFLINE_DEF >nul 2>&1
+    reg load HKLM\OFFLINE_DEF "!_AD_DRV!\Users\Default\NTUSER.DAT" >nul 2>&1
+    if not errorlevel 1 (
+        call :WRITE_ADS_USER "HKLM\OFFLINE_DEF"
+        call :UNLOAD_HIVE_SAFE HKLM\OFFLINE_DEF
+        echo [OK] Applied Default User ContentDelivery/Ads policies [!_AD_DRV!].
+    )
 )
 
-if exist "!\_AD\_DRV!\\Windows\\System32\\config\\SYSTEM" (
-reg unload HKLM\\OFFLINE\_SYS >nul 2>\&1
-reg load HKLM\\OFFLINE\_SYS "!\_AD\_DRV!\\Windows\\System32\\config\\SYSTEM" >nul 2>\&1
-if not errorlevel 1 (
-set "\_CS\_NAME=ControlSet001"
-for /f "tokens=3" %%R in ('reg query "HKLM\\OFFLINE\_SYS\\Select" /v Current 2^>nul ^| findstr /i "Current"') do (
-if /i "%%R"=="0x2" set "\_CS\_NAME=ControlSet002"
-if /i "%%R"=="0x3" set "\_CS\_NAME=ControlSet003"
+if exist "!_AD_DRV!\Windows\System32\config\SYSTEM" (
+    reg unload HKLM\OFFLINE_SYS >nul 2>&1
+    reg load HKLM\OFFLINE_SYS "!_AD_DRV!\Windows\System32\config\SYSTEM" >nul 2>&1
+    if not errorlevel 1 (
+        set "_CS_NAME=ControlSet001"
+        for /f "tokens=3" %%R in ('reg query "HKLM\OFFLINE_SYS\Select" /v Current 2^>nul ^| findstr /i "Current"') do (
+            if /i "%%R"=="0x2" set "_CS_NAME=ControlSet002"
+            if /i "%%R"=="0x3" set "_CS_NAME=ControlSet003"
+        )
+        reg add "HKLM\OFFLINE_SYS\!_CS_NAME!\Services\DiagTrack" /v Start /t REG_DWORD /d 4 /f >nul 2>&1
+        reg add "HKLM\OFFLINE_SYS\!_CS_NAME!\Services\dmwappushservice" /v Start /t REG_DWORD /d 4 /f >nul 2>&1
+        call :UNLOAD_HIVE_SAFE HKLM\OFFLINE_SYS
+        echo [OK] Disabled DiagTrack/Telemetry services [!_AD_DRV!].
+    )
 )
-reg add "HKLM\\OFFLINE\_SYS!\_CS\_NAME!\\Services\\DiagTrack" /v Start /t REG\_DWORD /d 4 /f >nul 2>\&1
-reg add "HKLM\\OFFLINE\_SYS!\_CS\_NAME!\\Services\\dmwappushservice" /v Start /t REG\_DWORD /d 4 /f >nul 2>\&1
-call :UNLOAD\_HIVE\_SAFE HKLM\\OFFLINE\_SYS
-echo \[OK] Disabled DiagTrack/Telemetry services \[!\_AD\_DRV!].
-)
-)
-call :FINISH\_CMD \_AD\_SUM !\_SUB\_RC!
+call :FINISH_CMD _AD_SUM !_SUB_RC!
 goto :eof
 
-:WRITE\_ADS\_SW
-set "\_SWB=%\~1"
-reg add "!\_SWB!\\Policies\\Microsoft\\Windows\\DataCollection" /v AllowTelemetry /t REG\_DWORD /d 0 /f >nul 2>\&1
-reg add "!\_SWB!\\Policies\\Microsoft\\Windows\\DataCollection" /v DoNotShowFeedbackNotifications /t REG\_DWORD /d 1 /f >nul 2>\&1
-reg add "!\_SWB!\\Microsoft\\Windows\\CurrentVersion\\Policies\\DataCollection" /v AllowTelemetry /t REG\_DWORD /d 0 /f >nul 2>\&1
-reg add "!\_SWB!\\Policies\\Microsoft\\Windows\\CloudContent" /v DisableWindowsConsumerFeatures /t REG\_DWORD /d 1 /f >nul 2>\&1
-reg add "!\_SWB!\\Policies\\Microsoft\\Windows\\CloudContent" /v DisableSoftLanding /t REG\_DWORD /d 1 /f >nul 2>\&1
-reg add "!\_SWB!\\Policies\\Microsoft\\Windows\\CloudContent" /v DisableCloudOptimizedContent /t REG\_DWORD /d 1 /f >nul 2>\&1
-reg add "!\_SWB!\\Policies\\Microsoft\\Windows\\AdvertisingInfo" /v DisabledByGroupPolicy /t REG\_DWORD /d 1 /f >nul 2>\&1
-reg add "!\_SWB!\\Policies\\Microsoft\\Windows\\Windows Search" /v AllowCortana /t REG\_DWORD /d 0 /f >nul 2>\&1
-reg add "!\_SWB!\\Policies\\Microsoft\\Windows\\System" /v EnableActivityFeed /t REG\_DWORD /d 0 /f >nul 2>\&1
-reg add "!\_SWB!\\Policies\\Microsoft\\Windows\\System" /v PublishUserActivities /t REG\_DWORD /d 0 /f >nul 2>\&1
+:WRITE_ADS_SW
+set "_SWB=%~1"
+reg add "!_SWB!\Policies\Microsoft\Windows\DataCollection" /v AllowTelemetry /t REG_DWORD /d 0 /f >nul 2>&1
+reg add "!_SWB!\Policies\Microsoft\Windows\DataCollection" /v DoNotShowFeedbackNotifications /t REG_DWORD /d 1 /f >nul 2>&1
+reg add "!_SWB!\Microsoft\Windows\CurrentVersion\Policies\DataCollection" /v AllowTelemetry /t REG_DWORD /d 0 /f >nul 2>&1
+reg add "!_SWB!\Policies\Microsoft\Windows\CloudContent" /v DisableWindowsConsumerFeatures /t REG_DWORD /d 1 /f >nul 2>&1
+reg add "!_SWB!\Policies\Microsoft\Windows\CloudContent" /v DisableSoftLanding /t REG_DWORD /d 1 /f >nul 2>&1
+reg add "!_SWB!\Policies\Microsoft\Windows\CloudContent" /v DisableCloudOptimizedContent /t REG_DWORD /d 1 /f >nul 2>&1
+reg add "!_SWB!\Policies\Microsoft\Windows\AdvertisingInfo" /v DisabledByGroupPolicy /t REG_DWORD /d 1 /f >nul 2>&1
+reg add "!_SWB!\Policies\Microsoft\Windows\Windows Search" /v AllowCortana /t REG_DWORD /d 0 /f >nul 2>&1
+reg add "!_SWB!\Policies\Microsoft\Windows\System" /v EnableActivityFeed /t REG_DWORD /d 0 /f >nul 2>&1
+reg add "!_SWB!\Policies\Microsoft\Windows\System" /v PublishUserActivities /t REG_DWORD /d 0 /f >nul 2>&1
 goto :eof
 
-:WRITE\_ADS\_USER
-set "\_UB=%\~1"
-set "\_CDM=!\_UB!\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager"
+:WRITE_ADS_USER
+set "_UB=%~1"
+set "_CDM=!_UB!\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"
 for %%V in (
-ContentDeliveryAllowed OemPreInstalledAppsEnabled PreInstalledAppsEnabled
-PreInstalledAppsEverEnabled SilentInstalledAppsEnabled SystemPaneSuggestionsEnabled
-SoftLandingEnabled SubscribedContent-338388Enabled SubscribedContent-338389Enabled
-SubscribedContent-338393Enabled SubscribedContent-353694Enabled SubscribedContent-353696Enabled
+    ContentDeliveryAllowed OemPreInstalledAppsEnabled PreInstalledAppsEnabled
+    PreInstalledAppsEverEnabled SilentInstalledAppsEnabled SystemPaneSuggestionsEnabled
+    SoftLandingEnabled SubscribedContent-338388Enabled SubscribedContent-338389Enabled
+    SubscribedContent-338393Enabled SubscribedContent-353694Enabled SubscribedContent-353696Enabled
 ) do (
-reg add "!\_CDM!" /v %%V /t REG\_DWORD /d 0 /f >nul 2>\&1
+    reg add "!_CDM!" /v %%V /t REG_DWORD /d 0 /f >nul 2>&1
 )
-reg add "!\_UB!\\Software\\Microsoft\\Windows\\CurrentVersion\\AdvertisingInfo" /v Enabled /t REG\_DWORD /d 0 /f >nul 2>\&1
-reg add "!\_UB!\\Software\\Microsoft\\Windows\\CurrentVersion\\Privacy" /v TailoredExperiencesWithDiagnosticDataEnabled /t REG\_DWORD /d 0 /f >nul 2>\&1
-reg add "!\_UB!\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced" /v Start\_IrisRecommendations /t REG\_DWORD /d 0 /f >nul 2>\&1
-reg add "!\_UB!\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced" /v ShowSyncProviderNotifications /t REG\_DWORD /d 0 /f >nul 2>\&1
-reg add "!\_UB!\\Software\\Policies\\Microsoft\\Windows\\Explorer" /v DisableSearchBoxSuggestions /t REG\_DWORD /d 1 /f >nul 2>\&1
-reg add "!\_UB!\\Software\\Microsoft\\Siuf\\Rules" /v NumberOfSIUFInPeriod /t REG\_DWORD /d 0 /f >nul 2>\&1
+reg add "!_UB!\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo" /v Enabled /t REG_DWORD /d 0 /f >nul 2>&1
+reg add "!_UB!\Software\Microsoft\Windows\CurrentVersion\Privacy" /v TailoredExperiencesWithDiagnosticDataEnabled /t REG_DWORD /d 0 /f >nul 2>&1
+reg add "!_UB!\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" /v Start_IrisRecommendations /t REG_DWORD /d 0 /f >nul 2>&1
+reg add "!_UB!\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" /v ShowSyncProviderNotifications /t REG_DWORD /d 0 /f >nul 2>&1
+reg add "!_UB!\Software\Policies\Microsoft\Windows\Explorer" /v DisableSearchBoxSuggestions /t REG_DWORD /d 1 /f >nul 2>&1
+reg add "!_UB!\Software\Microsoft\Siuf\Rules" /v NumberOfSIUFInPeriod /t REG_DWORD /d 0 /f >nul 2>&1
 goto :eof
 
-:APPLY\_DEBLOAT\_PRESET
-set "\_SUB\_RC=0"
-set "\_DB\_DRV=%\~1"
-set "\_D\_TGT=/Image:!\_DB\_DRV!"
-if "%IS\_WINPE%"=="0" if /i "!\_DB\_DRV!"=="%SystemDrive%" set "\_D\_TGT=/Online"
-set "\_RM\_CNT=0"
-set "\_RM\_FAIL=0"
-set "\_DB\_SUM=dism !\_D\_TGT! /Remove-ProvisionedAppxPackage \[Safe Preset]"
-call :ANNOUNCE\_CMD \_DB\_SUM
-if "!READ\_ONLY!"=="1" (
-call :FINISH\_CMD \_DB\_SUM 0
-goto :eof
+:APPLY_DEBLOAT_PRESET
+set "_SUB_RC=0"
+set "_DB_DRV=%~1"
+set "_D_TGT=/Image:!_DB_DRV!\"
+if "%IS_WINPE%"=="0" if /i "!_DB_DRV!"=="%SystemDrive%" set "_D_TGT=/Online"
+set "_RM_CNT=0"
+set "_RM_FAIL=0"
+set "_DB_SUM=dism !_D_TGT! /Remove-ProvisionedAppxPackage [Safe Preset]"
+call :ANNOUNCE_CMD _DB_SUM
+if "!READ_ONLY!"=="1" (
+    call :FINISH_CMD _DB_SUM 0
+    goto :eof
 )
-echo Scanning provisioned Appx packages on !\_DB\_DRV! ...
-dism /English !\_D\_TGT! /Get-ProvisionedAppxPackages > "!APPX\_TMP!" 2>\&1
-set "\_SUB\_RC=!ERRORLEVEL!"
-if not "!\_SUB\_RC!"=="0" (
-echo \[ERROR] DISM /Get-ProvisionedAppxPackages failed \[Code: !\_SUB\_RC!].
-echo         Older WinPE may not support servicing newer Windows 11 images.
-del /f /q "!APPX\_TMP!" >nul 2>\&1
-call :FINISH\_CMD \_DB\_SUM !\_SUB\_RC!
-goto :eof
+echo Scanning provisioned Appx packages on !_DB_DRV! ...
+dism /English !_D_TGT! /Get-ProvisionedAppxPackages > "!APPX_TMP!" 2>&1
+set "_SUB_RC=!ERRORLEVEL!"
+if not "!_SUB_RC!"=="0" (
+    echo [ERROR] DISM /Get-ProvisionedAppxPackages failed [Code: !_SUB_RC!].
+    echo         Older WinPE may not support servicing newer Windows 11 images.
+    del /f /q "!APPX_TMP!" >nul 2>&1
+    call :FINISH_CMD _DB_SUM !_SUB_RC!
+    goto :eof
 )
-for /f "tokens=2 delims=:" %%P in ('findstr /i /b "PackageName" "!APPX\_TMP!"') do (
-set "\_PKG=%%P"
-set "\_PKG=!*PKG: =!"
-for /f "tokens=1 delims=*" %%N in ("!\_PKG!") do set "\_PNAME=%%N"
-set "\_HIT=0"
-for %%B in (!BLOAT\_LIST!) do (
-if /i "!\_PNAME!"=="%%B" set "\_HIT=1"
+for /f "tokens=2 delims=:" %%P in ('findstr /i /b "PackageName" "!APPX_TMP!"') do (
+    set "_PKG=%%P"
+    set "_PKG=!_PKG: =!"
+    for /f "tokens=1 delims=_" %%N in ("!_PKG!") do set "_PNAME=%%N"
+    set "_HIT=0"
+    for %%B in (!BLOAT_LIST!) do (
+        if /i "!_PNAME!"=="%%B" set "_HIT=1"
+    )
+    if "!_HIT!"=="1" (
+        echo   Removing !_PKG! ...
+        >>"!LOG_FILE!" echo [%DATE% %TIME%] CMD: dism /English !_D_TGT! /Remove-ProvisionedAppxPackage /PackageName:!_PKG!
+        dism /English !_D_TGT! /Remove-ProvisionedAppxPackage /PackageName:!_PKG! >nul 2>&1
+        if not errorlevel 1 (set /a _RM_CNT+=1) else (set /a _RM_FAIL+=1)
+    )
 )
-if "!\_HIT!"=="1" (
-echo   Removing !\_PKG! ...
->>"!LOG\_FILE!" echo \[%DATE% %TIME%] CMD: dism /English !\_D\_TGT! /Remove-ProvisionedAppxPackage /PackageName:!\_PKG!
-dism /English !\_D\_TGT! /Remove-ProvisionedAppxPackage /PackageName:!\_PKG! >nul 2>\&1
-if not errorlevel 1 (set /a \_RM\_CNT+=1) else (set /a \_RM\_FAIL+=1)
-)
-)
-del /f /q "!APPX\_TMP!" >nul 2>\&1
-echo \[OK] Removed !\_RM\_CNT! preset bloatware package\[s] on !\_DB\_DRV! \[Failed/Skipped: !\_RM\_FAIL!].
-set "\_DB\_SUM=dism !\_D\_TGT! /Remove-Appx \[Preset OK:!\_RM\_CNT! Fail:!\_RM\_FAIL!]"
-call :FINISH\_CMD \_DB\_SUM 0
-goto :eof
-
-:APPLY\_WTG\_POLICY
-set "\_SUB\_RC=0"
-set "\_WT\_DRV=%\~1"
-set "\_WT\_SUM=reg add \[WTG PortableOS=1 / Hiberboot=0 / SAN:!WTG\_SAN\_SHIELD! on !\_WT\_DRV!]"
-call :ANNOUNCE\_CMD \_WT\_SUM
-if "!READ\_ONLY!"=="1" (
-call :FINISH\_CMD \_WT\_SUM 0
-goto :eof
-)
-set "\_SYS\_HIVE=!\_WT\_DRV!\\Windows\\System32\\config\\SYSTEM"
-if not exist "!\_SYS\_HIVE!" (echo !L\_ERR\_NOWIN! \& set "\_SUB\_RC=1" \& call :FINISH\_CMD \_WT\_SUM 1 \& goto :eof)
-reg unload HKLM\\OFFLINE\_SYS >nul 2>\&1
-reg load HKLM\\OFFLINE\_SYS "!\_SYS\_HIVE!" >nul || (echo \[ERROR] reg load SYSTEM failed \& set "\_SUB\_RC=1" \& call :FINISH\_CMD \_WT\_SUM 1 \& goto :eof)
-set "\_CS\_NAME=ControlSet001"
-for /f "tokens=3" %%R in ('reg query "HKLM\\OFFLINE\_SYS\\Select" /v Current 2^>nul ^| findstr /i "Current"') do (
-if /i "%%R"=="0x2" set "\_CS\_NAME=ControlSet002"
-if /i "%%R"=="0x3" set "\_CS\_NAME=ControlSet003"
-)
-reg add "HKLM\\OFFLINE\_SYS!\_CS\_NAME!\\Control" /v PortableOperatingSystem /t REG\_DWORD /d 1 /f >nul 2>\&1
-reg add "HKLM\\OFFLINE\_SYS!\_CS\_NAME!\\Control\\Session Manager\\Power" /v HiberbootEnabled /t REG\_DWORD /d 0 /f >nul 2>\&1
-reg add "HKLM\\OFFLINE\_SYS!\_CS\_NAME!\\Control\\Power" /v HibernateEnabled /t REG\_DWORD /d 0 /f >nul 2>\&1
-reg add "HKLM\\OFFLINE\_SYS!\_CS\_NAME!\\Policies\\Microsoft\\PortableOperatingSystem" /v Sleep /t REG\_DWORD /d 0 /f >nul 2>\&1
-if "!WTG\_SAN\_SHIELD!"=="Y" (
-reg add "HKLM\\OFFLINE\_SYS!\_CS\_NAME!\\Services\\partmgr\\Parameters" /v SanPolicy /t REG\_DWORD /d 4 /f >nul 2>\&1
-)
-call :UNLOAD\_HIVE\_SAFE HKLM\\OFFLINE\_SYS
-echo \[OK] Applied WTG PortableOperatingSystem=1 and Power/SAN tweaks \[!\_WT\_DRV!].
-call :FINISH\_CMD \_WT\_SUM !\_SUB\_RC!
+del /f /q "!APPX_TMP!" >nul 2>&1
+echo [OK] Removed !_RM_CNT! preset bloatware package[s] on !_DB_DRV! [Failed/Skipped: !_RM_FAIL!].
+set "_DB_SUM=dism !_D_TGT! /Remove-Appx [Preset OK:!_RM_CNT! Fail:!_RM_FAIL!]"
+call :FINISH_CMD _DB_SUM 0
 goto :eof
 
-:AUTO\_DETECT\_IMG
-set "AUTO\_CNT=0"
-set "AUTO\_DRVS="
-set "IMG\_SRC\_NOTE="
+:APPLY_WTG_POLICY
+set "_SUB_RC=0"
+set "_WT_DRV=%~1"
+set "_WT_SUM=reg add [WTG PortableOS=1 / Hiberboot=0 / SAN:!WTG_SAN_SHIELD! on !_WT_DRV!]"
+call :ANNOUNCE_CMD _WT_SUM
+if "!READ_ONLY!"=="1" (
+    call :FINISH_CMD _WT_SUM 0
+    goto :eof
+)
+set "_SYS_HIVE=!_WT_DRV!\Windows\System32\config\SYSTEM"
+if not exist "!_SYS_HIVE!" (echo !L_ERR_NOWIN! & set "_SUB_RC=1" & call :FINISH_CMD _WT_SUM 1 & goto :eof)
+reg unload HKLM\OFFLINE_SYS >nul 2>&1
+reg load HKLM\OFFLINE_SYS "!_SYS_HIVE!" >nul || (echo [ERROR] reg load SYSTEM failed & set "_SUB_RC=1" & call :FINISH_CMD _WT_SUM 1 & goto :eof)
+set "_CS_NAME=ControlSet001"
+for /f "tokens=3" %%R in ('reg query "HKLM\OFFLINE_SYS\Select" /v Current 2^>nul ^| findstr /i "Current"') do (
+    if /i "%%R"=="0x2" set "_CS_NAME=ControlSet002"
+    if /i "%%R"=="0x3" set "_CS_NAME=ControlSet003"
+)
+reg add "HKLM\OFFLINE_SYS\!_CS_NAME!\Control" /v PortableOperatingSystem /t REG_DWORD /d 1 /f >nul 2>&1
+reg add "HKLM\OFFLINE_SYS\!_CS_NAME!\Control\Session Manager\Power" /v HiberbootEnabled /t REG_DWORD /d 0 /f >nul 2>&1
+reg add "HKLM\OFFLINE_SYS\!_CS_NAME!\Control\Power" /v HibernateEnabled /t REG_DWORD /d 0 /f >nul 2>&1
+reg add "HKLM\OFFLINE_SYS\!_CS_NAME!\Policies\Microsoft\PortableOperatingSystem" /v Sleep /t REG_DWORD /d 0 /f >nul 2>&1
+if "!WTG_SAN_SHIELD!"=="Y" (
+    reg add "HKLM\OFFLINE_SYS\!_CS_NAME!\Services\partmgr\Parameters" /v SanPolicy /t REG_DWORD /d 4 /f >nul 2>&1
+)
+call :UNLOAD_HIVE_SAFE HKLM\OFFLINE_SYS
+echo [OK] Applied WTG PortableOperatingSystem=1 and Power/SAN tweaks [!_WT_DRV!].
+call :FINISH_CMD _WT_SUM !_SUB_RC!
+goto :eof
+
+:AUTO_DETECT_IMG
+set "AUTO_CNT=0"
+set "AUTO_DRVS="
+set "IMG_SRC_NOTE="
 for %%D in (C D E F G H I J K L M N O P Q R S T U V W Y Z X) do (
-if exist "%%D:" (
-for %%P in (
-"%%D:\\sources\\install.wim"
-"%%D:\\sources\\install.esd"
-"%%D:\\sources\\install.swm"
-"%%D:\\ExtractedWIM\\install.wim"
-"%%D:\\ExtractedWIM\\install.esd"
-"%%D:\\ExtractedWIM\\install.swm"
-) do (
-if exist "%%\~P" (
-set /a AUTO\_CNT+=1
-if not defined AUTO\_DRVS (
-set "AUTO\_DRVS=%%D:"
-) else (
-echo !AUTO\_DRVS! | findstr /i /c:"%%D:" >nul
-if errorlevel 1 set "AUTO\_DRVS=!AUTO\_DRVS!, %%D:"
-)
-if not defined IMG\_PATH (
-set "IMG\_PATH=%%\~P"
-set "IMG\_SRC\_NOTE=Auto"
-)
-)
-)
-)
+    if exist "%%D:\" (
+        for %%P in (
+            "%%D:\sources\install.wim"
+            "%%D:\sources\install.esd"
+            "%%D:\sources\install.swm"
+            "%%D:\ExtractedWIM\install.wim"
+            "%%D:\ExtractedWIM\install.esd"
+            "%%D:\ExtractedWIM\install.swm"
+        ) do (
+            if exist "%%~P" (
+                set /a AUTO_CNT+=1
+                if not defined AUTO_DRVS (
+                    set "AUTO_DRVS=%%D:"
+                ) else (
+                    echo !AUTO_DRVS! | findstr /i /c:"%%D:" >nul
+                    if errorlevel 1 set "AUTO_DRVS=!AUTO_DRVS!, %%D:"
+                )
+                if not defined IMG_PATH (
+                    set "IMG_PATH=%%~P"
+                    set "IMG_SRC_NOTE=Auto"
+                )
+            )
+        )
+    )
 )
 goto :eof
 
-:FIND\_7Z
+:FIND_7Z
 set "SEVENZ="
-if exist "%\~dp07z.exe" set "SEVENZ=%\~dp07z.exe"
-if not defined SEVENZ if exist "%\~dp0tools\\7z.exe" set "SEVENZ=%\~dp0tools\\7z.exe"
-if not defined SEVENZ if exist "%ProgramFiles%\\7-Zip\\7z.exe" set "SEVENZ=%ProgramFiles%\\7-Zip\\7z.exe"
-if not defined SEVENZ if exist "%ProgramFiles(x86)%\\7-Zip\\7z.exe" set "SEVENZ=%ProgramFiles(x86)%\\7-Zip\\7z.exe"
+if exist "%~dp07z.exe" set "SEVENZ=%~dp07z.exe"
+if not defined SEVENZ if exist "%~dp0tools\7z.exe" set "SEVENZ=%~dp0tools\7z.exe"
+if not defined SEVENZ if exist "%ProgramFiles%\7-Zip\7z.exe" set "SEVENZ=%ProgramFiles%\7-Zip\7z.exe"
+if not defined SEVENZ if exist "%ProgramFiles(x86)%\7-Zip\7z.exe" set "SEVENZ=%ProgramFiles(x86)%\7-Zip\7z.exe"
 if not defined SEVENZ (
-for /f "delims=" %%P in ('where 7z.exe 2^>nul') do if not defined SEVENZ set "SEVENZ=%%P"
+    for /f "delims=" %%P in ('where 7z.exe 2^>nul') do if not defined SEVENZ set "SEVENZ=%%P"
 )
 goto :eof
 
-:AUTO\_DETECT\_BCD\_STORE
-if defined BCD\_STORE if not exist "!BCD\_STORE!" set "BCD\_STORE="
-if not defined BCD\_STORE if "%IS\_WINPE%"=="1" if /i not "!BOOT\_DRV!"=="AUTO" (
-if exist "!BOOT\_DRV!\\EFI\\Microsoft\\Boot\\BCD" (
-set "BCD\_STORE=!BOOT\_DRV!\\EFI\\Microsoft\\Boot\\BCD"
-) else if exist "!BOOT\_DRV!\\Boot\\BCD" (
-set "BCD\_STORE=!BOOT\_DRV!\\Boot\\BCD"
-)
+:AUTO_DETECT_BCD_STORE
+if defined BCD_STORE if not exist "!BCD_STORE!" set "BCD_STORE="
+if not defined BCD_STORE if "%IS_WINPE%"=="1" if /i not "!BOOT_DRV!"=="AUTO" (
+    if exist "!BOOT_DRV!\EFI\Microsoft\Boot\BCD" (
+        set "BCD_STORE=!BOOT_DRV!\EFI\Microsoft\Boot\BCD"
+    ) else if exist "!BOOT_DRV!\Boot\BCD" (
+        set "BCD_STORE=!BOOT_DRV!\Boot\BCD"
+    )
 )
 goto :eof
 
-:BUILD\_BCD\_OPT
-set "BCD\_OPT="
-if defined BCD\_STORE set "BCD\_OPT=/store "!BCD\_STORE!""
+:BUILD_BCD_OPT
+set "BCD_OPT="
+if defined BCD_STORE set "BCD_OPT=/store "!BCD_STORE!""
 goto :eof
 
-:RUN\_DP
-:: When IS\_ADMIN=0, diskpart.exe cannot run; show non-elevated drive letters/labels instead
-if "!IS\_ADMIN!"=="0" (
-echo   \[NoAdmin] Active Drive Letters \[DiskPart requires Administrator]:
-for %%D in (C D E F G H I J K L M N O P Q R S T U V W X Y Z) do (
-if exist "%%D:" (
-set "\_VL="
-for /f "tokens=5\*" %%A in ('vol %%D: 2^>nul ^| findstr /i /c:"%%D"') do set "\_VL=%%B"
-set "\_VTAG="
-if /i "%%D:"=="%SystemDrive%" set "\_VTAG=\[Active OS]"
-if "%IS\_WINPE%"=="1" if /i "%%D:"=="X:" set "\_VTAG=\[WinPE RAM]"
-echo     - %%D:\\  !\_VL! !\_VTAG!
+:RUN_DP
+:: When IS_ADMIN=0, diskpart.exe cannot run; show non-elevated drive letters/labels instead
+if "!IS_ADMIN!"=="0" (
+    echo   [NoAdmin] Active Drive Letters [DiskPart requires Administrator]:
+    for %%D in (C D E F G H I J K L M N O P Q R S T U V W X Y Z) do (
+        if exist "%%D:\" (
+            set "_VL="
+            for /f "tokens=5*" %%A in ('vol %%D: 2^>nul ^| findstr /i /c:"%%D"') do set "_VL=%%B"
+            set "_VTAG="
+            if /i "%%D:"=="%SystemDrive%" set "_VTAG=[Active OS]"
+            if "%IS_WINPE%"=="1" if /i "%%D:"=="X:" set "_VTAG=[WinPE RAM]"
+            echo     - %%D:\  !_VL! !_VTAG!
+        )
+    )
+    goto :eof
 )
-)
-goto :eof
-)
-set "\_DP\_ACT=%\~1"
-set "\_DP\_ARG=%\~2"
-if /i "!\_DP\_ACT!"=="OVERVIEW" (
-(
-echo list disk
-echo list volume
-echo exit
-) > "!DP\_SCRIPT!"
-) else if /i "!\_DP\_ACT!"=="VOL" (
-(
-echo list volume
-echo exit
-) > "!DP\_SCRIPT!"
-) else if /i "!\_DP\_ACT!"=="DISK" (
-(
-echo list disk
-echo exit
-) > "!DP\_SCRIPT!"
-) else if /i "!\_DP\_ACT!"=="PARTS" (
-(
-echo select disk !\_DP\_ARG!
-echo detail disk
-echo list partition
-echo exit
-) > "!DP\_SCRIPT!"
-) else if /i "!\_DP\_ACT!"=="PARTS\_ONLY" (
-(
-echo select disk !\_DP\_ARG!
-echo list partition
-echo exit
-) > "!DP\_SCRIPT!"
-) else if /i "!\_DP\_ACT!"=="VDETAIL" (
-(
-echo select volume !\_DP\_ARG!
-echo detail volume
-echo exit
-) > "!DP\_SCRIPT!"
+set "_DP_ACT=%~1"
+set "_DP_ARG=%~2"
+if /i "!_DP_ACT!"=="OVERVIEW" (
+    (
+        echo list disk
+        echo list volume
+        echo exit
+    ) > "!DP_SCRIPT!"
+) else if /i "!_DP_ACT!"=="VOL" (
+    (
+        echo list volume
+        echo exit
+    ) > "!DP_SCRIPT!"
+) else if /i "!_DP_ACT!"=="DISK" (
+    (
+        echo list disk
+        echo exit
+    ) > "!DP_SCRIPT!"
+) else if /i "!_DP_ACT!"=="PARTS" (
+    (
+        echo select disk !_DP_ARG!
+        echo detail disk
+        echo list partition
+        echo exit
+    ) > "!DP_SCRIPT!"
+) else if /i "!_DP_ACT!"=="PARTS_ONLY" (
+    (
+        echo select disk !_DP_ARG!
+        echo list partition
+        echo exit
+    ) > "!DP_SCRIPT!"
+) else if /i "!_DP_ACT!"=="VDETAIL" (
+    (
+        echo select volume !_DP_ARG!
+        echo detail volume
+        echo exit
+    ) > "!DP_SCRIPT!"
 ) else (
-goto :eof
+    goto :eof
 )
-diskpart /s "!DP\_SCRIPT!" | findstr /V /C:"Microsoft DiskPart" /C:"(C)" /C:"DISKPART>"
-del /f /q "!DP\_SCRIPT!" >nul 2>\&1
+diskpart /s "!DP_SCRIPT!" | findstr /V /C:"Microsoft DiskPart" /C:"(C)" /C:"DISKPART>"
+del /f /q "!DP_SCRIPT!" >nul 2>&1
 goto :eof
 
 exit /b 0
-@@TC\~APP\_TITLE=DISM Windows 安裝小幫手 v0.1@@
-@@TC\~MODE\_PE=Windows PE 安裝程式@@
-@@TC\~MODE\_WIN=已安裝的 Windows@@
-@@TC\~CUR\_CFG=目前設定摘要：@@
-@@TC\~S\_IMG=來源映像@@
-@@TC\~S\_IDX=系統版本@@
-@@TC\~S\_TGT=安裝目標@@
-@@TC\~S\_BCD=開機載入器@@
-@@TC\~S\_OPT=核心選項@@
-@@TC\~S\_TWK=最佳化與 WTG@@
-@@TC\~S\_DRV=插入驅動程式@@
-@@TC\~NOT\_SET=尚未設定，請按 1 掃描或按 I 從 ISO 擷取@@
-@@TC\~FOUND\_MULTI=共偵測到多個映像檔，按 1 切換：@@
-@@TC\~M1=掃描 / 指定映像檔 (.wim / .esd / .swm)@@
-@@TC\~M2=讀取映像版本清單並選擇索引 (DISM /Get-WimInfo)@@
-@@TC\~M3=DiskPart 磁碟管理工具 (檢視 / 一鍵 UEFI 或 MBR / 格式化 / 掛接 EFI)@@
-@@TC\~M4=設定安裝目標、開機引導與核心選項 (Compact / Verify / 唯讀模式)@@
-@@TC\~M5=驅動程式工具 (從線上 / 離線系統 / ISO / WIM / ESD 匯出並插入)@@
-@@TC\~M6=BCD 開機功能表管理工具 (加入新系統 / 設預設 / 改名 / 刪除)@@
-@@TC\~M7=BitLocker 控制與管理 (預設停用自動加密 / 離線原則 / manage-bde)@@
-@@TC\~M8=OOBE 自動安裝 XML (預設略過 Microsoft 帳戶與 Wi-Fi，手動輸入本機帳戶)@@
-@@TC\~MO=系統最佳化與精簡 (關閉廣告與診斷資料 / 純 DISM 移除佈建應用程式)@@
-@@TC\~MW=Windows To Go (WTG) 可攜式系統模式與 USB 磁碟機分割@@
-@@TC\~MI=\[可選備援] 從 ISO 擷取映像檔 (Windows 原生掛接 / 7-Zip)@@
-@@TC\~ML=切換介面語言 (英 / 繁 / 簡)@@
-@@TC\~MC=複製完整步驟 9 指令@@
-@@TC\~M9=開始執行 DISM 安裝 Windows@@
-@@TC\~M0=結束@@
-@@TC\~BACK=返回主功能表@@
-@@TC\~DOCK\_HDR=底部指令區 - 最近 4 筆@@
-@@TC\~DOCK\_EMPTY=(尚未執行任何指令)@@
-@@TC\~DOCK\_NEXT=預覽 9@@
-@@TC\~PREV\_HDR=指令預覽@@
-@@TC\~COPY\_PREV=複製預覽指令@@
-@@TC\~RO\_ALLOW\_PATH=本機找不到此路徑；唯讀模式下已放行供產生指令。@@
-@@TC\~RO\_MANUAL\_IDX=無系統管理員權限已略過 DISM 查詢；請手動輸入版本索引 (例如 1 或 6)。@@
-@@TC\~RO\_NOADMIN\_LOCK=需要系統管理員權限才能關閉唯讀模式。@@
-@@TC\~RO\_BLOCKED=唯讀模式下已停用互動式寫入工具。@@
-@@TC\~RO\_NO\_EXEC=唯讀模式下已停用直接執行功能。@@
-@@TC\~P\_OPT=請輸入選項：@@
-@@TC\~P\_PATH=請輸入或拖曳路徑：@@
-@@TC\~P\_INDEX=請輸入版本索引編號 (例如 1 或 6)：@@
-@@TC\~P\_DISKNUM=請輸入磁碟編號 (例如 0)：@@
-@@TC\~P\_VOLNUM=請輸入磁碟區編號 (Volume)：@@
-@@TC\~P\_PARTNUM=請輸入 EFI 磁碟分割編號 (通常為 1)：@@
-@@TC\~P\_EFILTR=EFI 磁碟機代號 (A-Z)@@
-@@TC\~P\_WINLTR=Windows 磁碟機代號 (A-Z)@@
-@@TC\~P\_DRV=請輸入磁碟機代號 (例如 W)：@@
-@@TC\~P\_WIN\_DRV=Windows 磁碟機代號@@
-@@TC\~P\_OUT\_DIR=輸出資料夾@@
-@@TC\~SCAN\_MSG=正在掃描各磁碟機的 \\sources\\install.\* 與 \\ExtractedWIM\\install.\* ...@@
-@@TC\~NO\_IMG\_FOUND=未掃描到現成映像檔，若只有 .iso 請按 I。@@
-@@TC\~P\_IMG\_HINT=請輸入上方編號，或拖曳完整檔案路徑 (留空取消)：@@
-@@TC\~ERR\_ADMIN=\[錯誤] 請對本檔案按右鍵「以系統管理員身分執行」！@@
-@@TC\~ERR\_NOTFOUND=\[錯誤] 找不到路徑：@@
-@@TC\~ERR\_NOIMG=\[錯誤] 請先設定來源映像檔。@@
-@@TC\~ERR\_NOIDX=\[錯誤] 請先選擇系統版本索引。@@
-@@TC\~ERR\_NOTGT=\[錯誤] 請先設定安裝目標磁碟機。@@
-@@TC\~ERR\_NUM=\[錯誤] 必須輸入純數字。@@
-@@TC\~ERR\_LTR=\[錯誤] 無效的磁碟機代號 (必須為 A-Z)。@@
-@@TC\~ERR\_GUID=\[錯誤] 無效的 GUID 格式 (必須以大括號包住，例如 {current} 或 {xxxxxxxx-...})。@@
-@@TC\~ERR\_XDRV=\[錯誤] 不可使用 WinPE 記憶體磁碟機 X:。@@
-@@TC\~ERR\_SYSDRV=\[安全攔截] 不可操作目前正在執行中的系統磁碟機。@@
-@@TC\~ERR\_SAME\_LTR=\[錯誤] 開機磁碟機與系統磁碟機代號不可相同。@@
-@@TC\~ERR\_SAME\_UEFI=\[安全攔截] UEFI / ALL / WTG 模式下開機與系統磁碟機代號不可相同 (請指定獨立 FAT32 EFI 或改為 BIOS 模式)。@@
-@@TC\~ERR\_USED=\[錯誤] 該磁碟機代號已被佔用：@@
-@@TC\~ERR\_NOWIN=\[錯誤] 該磁碟機找不到有效的 Windows 安裝目錄。@@
-@@TC\~ERR\_DISM\_READ=\[錯誤] DISM 無法讀取此映像檔。@@
-@@TC\~ERR\_WTG\_BOOT=\[安全攔截] WTG 模式必須明確指定 USB 開機磁碟機代號，不可使用 AUTO。@@
-@@TC\~ERR\_RESERVE\_USR=\[錯誤] 不可使用 Windows 內建保留帳戶名稱。@@
-@@TC\~WARN\_WIPE=\[警告] DiskPart clean 將徹底清除所選磁碟的所有資料！@@
-@@TC\~WARN\_NOT\_OSDISK=\[確認] 請核對上方磁碟分割不是您目前執行中的系統磁碟。@@
-@@TC\~DP1=檢視指定磁碟的磁碟分割 (list partition)@@
-@@TC\~DP2=一鍵分割整顆磁碟：UEFI / GPT 標準配置 (清除整碟！EFI+MSR+Win)@@
-@@TC\~DP3=一鍵分割整顆磁碟：Legacy BIOS / MBR 配置 (清除整碟！使用中主分割)@@
-@@TC\~DP4=快速格式化單一磁碟區為 NTFS (保留同磁碟其他磁碟分割)@@
-@@TC\~DP5=掛接既有隱藏 EFI 磁碟分割並指派磁碟機代號@@
-@@TC\~DP6=移除指定磁碟區的磁碟機代號 (隱藏 EFI 用)@@
-@@TC\~DP7=開啟原生 DiskPart 互動視窗@@
-@@TC\~TB1=設定安裝目標磁碟機@@
-@@TC\~TB2=設定 BCDBoot (開機磁碟機 / 韌體模式 / 保留原預設)@@
-@@TC\~TB3=切換 Compact OS 壓縮安裝 (/Compact)@@
-@@TC\~TB4=切換驗證映像完整性 (/Verify)@@
-@@TC\~TB5=切換安裝時禁止 BitLocker 自動裝置加密@@
-@@TC\~TB6=切換安裝時自動略過 OOBE 的 Microsoft 帳戶與 Wi-Fi@@
-@@TC\~TB7=切換主功能表底部指令區顯示@@
-@@TC\~TB8=切換唯讀 / 模擬模式 (僅產生與複製指令，不寫入磁碟)@@
-@@TC\~NOTE\_26H2\_DRV=提示 (Win11 26H2+)：核心強化簽章檢查，建議優先使用 WHCP 簽署的驅動程式。@@
-@@TC\~DR1=從目前執行中的 Windows 匯出驅動程式 (/Online)@@
-@@TC\~DR2=從離線 Windows 磁碟機匯出驅動程式 (例如重灌前備份舊 C:)@@
-@@TC\~DR3=從 ISO / WIM / ESD / SWM 映像擷取驅動程式 (含純驅動 ISO)@@
-@@TC\~DR4=立即插入驅動程式到離線 Windows (/Add-Driver)@@
-@@TC\~DR5=列出 Windows 磁碟機已安裝的協力廠商驅動程式 (/Get-Drivers)@@
-@@TC\~DR6=設定 / 清除安裝時自動插入的驅動程式資料夾@@
-@@TC\~DR7=切換允許未簽署驅動程式 (/ForceUnsigned)@@
-@@TC\~BC1=直接將新安裝的 Windows 加入開機功能表 (BCDBoot)@@
-@@TC\~BC2=檢視目前開機功能表項目@@
-@@TC\~BC3=設定預設開機系統與功能表逾時秒數@@
-@@TC\~BC4=修改開機功能表顯示名稱 (description)@@
-@@TC\~BC5=刪除開機功能表項目 (/delete)@@
-@@TC\~BC6=切換目標 BCD 磁碟區 (/store)@@
-@@TC\~BL1=切換安裝時禁止 BitLocker 自動裝置加密@@
-@@TC\~BL2=立即寫入或解除 PreventDeviceEncryption 原則 (離線/線上)@@
-@@TC\~BL3=檢視所有磁碟區 BitLocker 狀態 (manage-bde -status)@@
-@@TC\~BL4=解除鎖定 BitLocker 加密磁碟機 (48 位復原金鑰或密碼)@@
-@@TC\~BL5=關閉並解密 BitLocker (manage-bde -off)@@
-@@TC\~BL6=暫停 / 繼續 BitLocker 保護@@
-@@TC\~BL7=手動開啟 BitLocker 加密 (manage-bde -on)@@
-@@TC\~OB1=切換安裝時自動套用 OOBE 略過設定@@
-@@TC\~OB2=切換本機帳戶模式 (PROMPT 手動輸入名稱 / USER 自動建立)@@
-@@TC\~OB3=設定自動建立帳戶的使用者名稱與密碼 (USER 模式用)@@
-@@TC\~OB4=設定 / 清除自訂電腦名稱 (選填)@@
-@@TC\~OB5=設定 / 清除首次登入自動執行指令碼 (FirstLogonCommands)@@
-@@TC\~OB6=選擇 XML 處理器架構 (AUTO / amd64 / arm64)@@
-@@TC\~OB7=立即對離線 Windows 寫入 unattend.xml 與 BypassNRO@@
-@@TC\~OB8=從離線 Windows 移除 unattend.xml@@
-@@TC\~OPT\_DESC=仿 Dism++ 隱私最佳化與純 DISM 移除佈建應用程式 (免 PowerShell，保留 Microsoft Store 與基礎工具)。@@
-@@TC\~OP1=切換安裝時自動關閉廣告推廣與診斷資料 (遙測)@@
-@@TC\~OP2=切換安裝時自動移除預設清單的冗餘佈建應用程式@@
-@@TC\~OP3=立即對指定 Windows 套用「關閉廣告與診斷資料」(離線/線上)@@
-@@TC\~OP4=列出指定 Windows 的佈建應用程式清單 (Provisioned Appx)@@
-@@TC\~OP5=立即執行安全預設清單移除冗餘應用程式 (保留 Store/小算盤/相片)@@
-@@TC\~OP6=依關鍵字移除指定佈建應用程式 (例如 Xbox、Bing、Clipchamp、Teams)@@
-@@TC\~WT1=切換安裝為 Windows To Go (WTG) 可攜式系統模式@@
-@@TC\~WT2=切換屏蔽主機內建磁碟 (SanPolicy=4，防止誤動主機資料)@@
-@@TC\~WT3=一鍵準備 WTG 外接磁碟：MBR 雙開機 (300MB FAT32 + NTFS，相容 UEFI+BIOS)@@
-@@TC\~WT4=一鍵準備 WTG 外接磁碟：GPT 純 UEFI (260MB EFI + MSR + NTFS，支援 2TB+ SSD)@@
-@@TC\~WT5=立即對既有離線 Windows 套用 WTG 登錄參數@@
-@@TC\~DONE\_INSTALL=全部安裝作業已完成！請重新啟動電腦並移除安裝媒體。@@
-@@SC\~APP\_TITLE=DISM Windows 安装助手 v0.1@@
-@@SC\~MODE\_PE=Windows PE 安装程序@@
-@@SC\~MODE\_WIN=已安装的 Windows@@
-@@SC\~CUR\_CFG=当前设置摘要：@@
-@@SC\~S\_IMG=源映像@@
-@@SC\~S\_IDX=系统版本@@
-@@SC\~S\_TGT=安装目标@@
-@@SC\~S\_BCD=启动加载程序@@
-@@SC\~S\_OPT=核心选项@@
-@@SC\~S\_TWK=优化与 WTG@@
-@@SC\~S\_DRV=注入驱动@@
-@@SC\~NOT\_SET=尚未设置，请按 1 扫描或按 I 从 ISO 提取@@
-@@SC\~FOUND\_MULTI=共检测到多个映像文件，按 1 切换：@@
-@@SC\~M1=扫描 / 指定映像文件 (.wim / .esd / .swm)@@
-@@SC\~M2=读取映像版本列表并选择索引 (DISM /Get-WimInfo)@@
-@@SC\~M3=DiskPart 磁盘管理工具 (查看 / 一键 UEFI 或 MBR / 格式化 / 装载 EFI)@@
-@@SC\~M4=设置安装目标、启动引导与核心选项 (Compact / Verify / 只读模式)@@
-@@SC\~M5=驱动程序工具 (从联机 / 脱机系统 / ISO / WIM / ESD 导出并添加)@@
-@@SC\~M6=BCD 启动菜单管理工具 (添加新系统 / 设默认 / 重命名 / 删除)@@
-@@SC\~M7=BitLocker 控制与管理 (默认禁用自动加密 / 脱机策略 / manage-bde)@@
-@@SC\~M8=OOBE 无人参与 XML (默认跳过 Microsoft 帐户与 Wi-Fi，手动输入本地帐户)@@
-@@SC\~MO=系统优化与精简 (关闭广告与诊断数据 / 纯 DISM 删除预配应用)@@
-@@SC\~MW=Windows To Go (WTG) 便携式系统模式与 USB 磁盘分区@@
-@@SC\~MI=\[可选备选] 从 ISO 提取映像文件 (Windows 原生装载 / 7-Zip)@@
-@@SC\~ML=切换界面语言 (英 / 繁 / 简)@@
-@@SC\~MC=复制完整步骤 9 命令@@
-@@SC\~M9=开始执行 DISM 安装 Windows@@
-@@SC\~M0=退出@@
-@@SC\~BACK=返回主菜单@@
-@@SC\~DOCK\_HDR=底部命令区 - 最近 4 条@@
-@@SC\~DOCK\_EMPTY=(尚未执行任何命令)@@
-@@SC\~DOCK\_NEXT=预览 9@@
-@@SC\~PREV\_HDR=命令预览@@
-@@SC\~COPY\_PREV=复制预览命令@@
-@@SC\~RO\_ALLOW\_PATH=本地找不到此路径；只读模式下已放行供生成命令。@@
-@@SC\~RO\_MANUAL\_IDX=无管理员权限已跳过 DISM 查询；请手动输入版本索引 (例如 1 或 6)。@@
-@@SC\~RO\_NOADMIN\_LOCK=需要管理员权限才能关闭只读模式。@@
-@@SC\~RO\_BLOCKED=只读模式下已禁用交互式写入工具。@@
-@@SC\~RO\_NO\_EXEC=只读模式下已禁用直接执行功能。@@
-@@SC\~P\_OPT=请输入选项：@@
-@@SC\~P\_PATH=请输入或拖放路径：@@
-@@SC\~P\_INDEX=请输入版本索引号 (例如 1 或 6)：@@
-@@SC\~P\_DISKNUM=请输入磁盘编号 (例如 0)：@@
-@@SC\~P\_VOLNUM=请输入卷编号 (Volume)：@@
-@@SC\~P\_PARTNUM=请输入 EFI 分区编号 (通常为 1)：@@
-@@SC\~P\_EFILTR=EFI 驱动器号 (A-Z)@@
-@@SC\~P\_WINLTR=Windows 驱动器号 (A-Z)@@
-@@SC\~P\_DRV=请输入驱动器号 (例如 W)：@@
-@@SC\~P\_WIN\_DRV=Windows 驱动器号@@
-@@SC\~P\_OUT\_DIR=输出文件夹@@
-@@SC\~SCAN\_MSG=正在扫描各驱动器的 \\sources\\install.\* 与 \\ExtractedWIM\\install.\* ...@@
-@@SC\~NO\_IMG\_FOUND=未扫描到现成映像文件，若只有 .iso 请按 I。@@
-@@SC\~P\_IMG\_HINT=请输入上方编号，或拖放完整文件路径 (留空取消)：@@
-@@SC\~ERR\_ADMIN=\[错误] 请对此文件右键“以管理员身份运行”！@@
-@@SC\~ERR\_NOTFOUND=\[错误] 找不到路径：@@
-@@SC\~ERR\_NOIMG=\[错误] 请先设置源映像文件。@@
-@@SC\~ERR\_NOIDX=\[错误] 请先选择系统版本索引。@@
-@@SC\~ERR\_NOTGT=\[错误] 请先设置安装目标驱动器。@@
-@@SC\~ERR\_NUM=\[错误] 必须输入纯数字。@@
-@@SC\~ERR\_LTR=\[错误] 无效的驱动器号 (必须为 A-Z)。@@
-@@SC\~ERR\_GUID=\[错误] 无效的 GUID 格式 (必须用花括号括起，例如 {current} 或 {xxxxxxxx-...})。@@
-@@SC\~ERR\_XDRV=\[错误] 不可使用 WinPE 内存驱动器 X:。@@
-@@SC\~ERR\_SYSDRV=\[安全拦截] 不可操作当前正在运行的系统驱动器。@@
-@@SC\~ERR\_SAME\_LTR=\[错误] 启动驱动器号与系统驱动器号不可相同。@@
-@@SC\~ERR\_SAME\_UEFI=\[安全拦截] UEFI / ALL / WTG 模式下启动与系统驱动器号不可相同 (请指定独立 FAT32 EFI 或改为 BIOS 模式)。@@
-@@SC\~ERR\_USED=\[错误] 该驱动器号已被占用：@@
-@@SC\~ERR\_NOWIN=\[错误] 该驱动器找不到有效的 Windows 安装目录。@@
-@@SC\~ERR\_DISM\_READ=\[错误] DISM 无法读取此映像文件。@@
-@@SC\~ERR\_WTG\_BOOT=\[安全拦截] WTG 模式必须明确指定 USB 启动驱动器号，不可使用 AUTO。@@
-@@SC\~ERR\_RESERVE\_USR=\[错误] 不可使用 Windows 内置保留帐户名称。@@
-@@SC\~WARN\_WIPE=\[警告] DiskPart clean 将彻底清除所选磁盘的所有数据！@@
-@@SC\~WARN\_NOT\_OSDISK=\[确认] 请核对上方分区不是您当前运行的系统磁盘。@@
-@@SC\~DP1=查看指定磁盘的分区 (list partition)@@
-@@SC\~DP2=一键分区整块磁盘：UEFI / GPT 标准配置 (清除整盘！EFI+MSR+Win)@@
-@@SC\~DP3=一键分区整块磁盘：Legacy BIOS / MBR 配置 (清除整盘！活动主分区)@@
-@@SC\~DP4=快速格式化单个卷为 NTFS (保留同磁盘其他分区)@@
-@@SC\~DP5=装载现有隐藏 EFI 分区并分配驱动器号@@
-@@SC\~DP6=删除指定卷的驱动器号 (隐藏 EFI 用)@@
-@@SC\~DP7=打开原生 DiskPart 交互窗口@@
-@@SC\~TB1=设置安装目标驱动器@@
-@@SC\~TB2=设置 BCDBoot (启动驱动器 / 固件模式 / 保留原默认)@@
-@@SC\~TB3=切换 Compact OS 压缩安装 (/Compact)@@
-@@SC\~TB4=切换验证映像完整性 (/Verify)@@
-@@SC\~TB5=切换安装时禁用 BitLocker 自动设备加密@@
-@@SC\~TB6=切换安装时自动跳过 OOBE 的 Microsoft 帐户与 Wi-Fi@@
-@@SC\~TB7=切换主菜单底部命令区显示@@
-@@SC\~TB8=切换只读 / 模拟模式 (仅生成与复制命令，不写入磁盘)@@
-@@SC\~NOTE\_26H2\_DRV=提示 (Win11 26H2+)：内核强化签名校验，建议优先使用 WHCP 签名的驱动程序。@@
-@@SC\~DR1=从当前运行的 Windows 导出驱动程序 (/Online)@@
-@@SC\~DR2=从脱机 Windows 驱动器导出驱动程序 (例如重装前备份旧 C:)@@
-@@SC\~DR3=从 ISO / WIM / ESD / SWM 映像提取驱动程序 (含纯驱动 ISO)@@
-@@SC\~DR4=立即向脱机 Windows 添加驱动程序 (/Add-Driver)@@
-@@SC\~DR5=列出 Windows 驱动器已安装的第三方驱动程序 (/Get-Drivers)@@
-@@SC\~DR6=设置 / 清除安装时自动添加的驱动程序文件夹@@
-@@SC\~DR7=切换允许未签名驱动程序 (/ForceUnsigned)@@
-@@SC\~BC1=直接将新安装的 Windows 添加到启动菜单 (BCDBoot)@@
-@@SC\~BC2=查看当前启动菜单项@@
-@@SC\~BC3=设置默认启动系统与菜单超时秒数@@
-@@SC\~BC4=修改启动菜单显示名称 (description)@@
-@@SC\~BC5=删除启动菜单项 (/delete)@@
-@@SC\~BC6=切换目标 BCD 驱动器 (/store)@@
-@@SC\~BL1=切换安装时禁用 BitLocker 自动设备加密@@
-@@SC\~BL2=立即写入或解除 PreventDeviceEncryption 策略 (脱机/联机)@@
-@@SC\~BL3=查看所有卷的 BitLocker 状态 (manage-bde -status)@@
-@@SC\~BL4=解锁 BitLocker 加密驱动器 (48 位恢复密钥或密码)@@
-@@SC\~BL5=关闭并解密 BitLocker (manage-bde -off)@@
-@@SC\~BL6=挂起 / 恢复 BitLocker 保护@@
-@@SC\~BL7=手动开启 BitLocker 加密 (manage-bde -on)@@
-@@SC\~OB1=切换安装时自动应用 OOBE 跳过设置@@
-@@SC\~OB2=切换本地帐户模式 (PROMPT 手动输入名称 / USER 自动创建)@@
-@@SC\~OB3=设置自动创建帐户的用户名与密码 (USER 模式用)@@
-@@SC\~OB4=设置 / 清除自定义计算机名 (选填)@@
-@@SC\~OB5=设置 / 清除首次登录自动执行脚本 (FirstLogonCommands)@@
-@@SC\~OB6=选择 XML 处理器体系结构 (AUTO / amd64 / arm64)@@
-@@SC\~OB7=立即向脱机 Windows 写入 unattend.xml 与 BypassNRO@@
-@@SC\~OB8=从脱机 Windows 删除 unattend.xml@@
-@@SC\~OPT\_DESC=仿 Dism++ 隐私优化与纯 DISM 删除预配应用 (免 PowerShell，保留 Microsoft Store 与基础工具)。@@
-@@SC\~OP1=切换安装时自动关闭广告推广与诊断数据 (遥测)@@
-@@SC\~OP2=切换安装时自动删除默认列表的冗余预配应用@@
-@@SC\~OP3=立即对指定 Windows 应用“关闭广告与诊断数据”(脱机/联机)@@
-@@SC\~OP4=列出指定 Windows 的预配应用列表 (Provisioned Appx)@@
-@@SC\~OP5=立即执行安全默认列表删除冗余应用 (保留 Store/计算器/照片)@@
-@@SC\~OP6=按关键词删除指定预配应用 (例如 Xbox、Bing、Clipchamp、Teams)@@
-@@SC\~WT1=切换安装为 Windows To Go (WTG) 便携式系统模式@@
-@@SC\~WT2=切换屏蔽主机内置磁盘 (SanPolicy=4，防止误动主机数据)@@
-@@SC\~WT3=一键准备 WTG 外接磁盘：MBR 双启动 (300MB FAT32 + NTFS，兼容 UEFI+BIOS)@@
-@@SC\~WT4=一键准备 WTG 外接磁盘：GPT 纯 UEFI (260MB EFI + MSR + NTFS，支持 2TB+ SSD)@@
-@@SC\~WT5=立即对现有脱机 Windows 应用 WTG 注册表参数@@
-@@SC\~DONE\_INSTALL=全部安装作业已完成！请重启计算机并移除安装介质。@@
-
+@@TC~4150505F5449544C453D4449534D2057696E646F777320E5AE89E8A39DE5B08FE5B9ABE6898B2076302E310D0A
+@@TC~4D4F44455F50453D57696E646F777320504520E5AE89E8A39DE7A88BE5BC8F0D0A
+@@TC~4D4F44455F57494E3DE5B7B2E5AE89E8A39DE79A842057696E646F77730D0A
+@@TC~4355525F4346473DE79BAEE5898DE8A8ADE5AE9AE69198E8A681EFBC9A0D0A
+@@TC~535F494D473DE4BE86E6BA90E698A0E5838F0D0A
+@@TC~535F4944583DE7B3BBE7B5B1E78988E69CAC0D0A
+@@TC~535F5447543DE5AE89E8A39DE79BAEE6A8990D0A
+@@TC~535F4243443DE9968BE6A99FE8BC89E585A5E599A80D0A
+@@TC~535F4F50543DE6A0B8E5BF83E981B8E9A0850D0A
+@@TC~535F54574B3DE69C80E4BDB3E58C96E88887205754470D0A
+@@TC~535F4452563DE68F92E585A5E9A985E58B95E7A88BE5BC8F0D0A
+@@TC~4E4F545F5345543DE5B09AE69CAAE8A8ADE5AE9AEFBC8CE8AB8BE68C89203120E68E83E68F8FE68896E68C89204920E5BE9E2049534F20E693B7E58F960D0A
+@@TC~464F554E445F4D554C54493DE585B1E581B5E6B8ACE588B0E5A49AE5808BE698A0E5838FE6AA94EFBC8CE68C89203120E58887E68F9BEFBC9A0D0A
+@@TC~4D313DE68E83E68F8F202F20E68C87E5AE9AE698A0E5838FE6AA9420282E77696D202F202E657364202F202E73776D290D0A
+@@TC~4D323DE8AE80E58F96E698A0E5838FE78988E69CACE6B885E596AEE4B8A6E981B8E69387E7B4A2E5BC9520284449534D202F4765742D57696D496E666F290D0A
+@@TC~4D333D4469736B5061727420E7A381E7A29FE7AEA1E79086E5B7A5E585B72028E6AAA2E8A696202F20E4B880E98DB5205545464920E68896204D4252202F20E6A0BCE5BC8FE58C96202F20E68E9BE68EA520454649290D0A
+@@TC~4D343DE8A8ADE5AE9AE5AE89E8A39DE79BAEE6A899E38081E9968BE6A99FE5BC95E5B08EE88887E6A0B8E5BF83E981B8E9A0852028436F6D70616374202F20566572696679202F20E594AFE8AE80E6A8A1E5BC8F290D0A
+@@TC~4D353DE9A985E58B95E7A88BE5BC8FE5B7A5E585B72028E5BE9EE7B79AE4B88A202F20E99BA2E7B79AE7B3BBE7B5B1202F2049534F202F2057494D202F2045534420E58CAFE587BAE4B8A6E68F92E585A5290D0A
+@@TC~4D363D42434420E9968BE6A99FE58A9FE883BDE8A1A8E7AEA1E79086E5B7A5E585B72028E58AA0E585A5E696B0E7B3BBE7B5B1202F20E8A8ADE9A090E8A8AD202F20E694B9E5908D202F20E588AAE999A4290D0A
+@@TC~4D373D4269744C6F636B657220E68EA7E588B6E88887E7AEA1E790862028E9A090E8A8ADE5819CE794A8E887AAE58B95E58AA0E5AF86202F20E99BA2E7B79AE58E9FE58987202F206D616E6167652D626465290D0A
+@@TC~4D383D4F4F424520E887AAE58B95E5AE89E8A39D20584D4C2028E9A090E8A8ADE795A5E9818E204D6963726F736F667420E5B8B3E688B6E888872057692D4669EFBC8CE6898BE58B95E8BCB8E585A5E69CACE6A99FE5B8B3E688B6290D0A
+@@TC~4D4F3DE7B3BBE7B5B1E69C80E4BDB3E58C96E88887E7B2BEE7B0A12028E9979CE99689E5BBA3E5918AE88887E8A8BAE696B7E8B387E69699202F20E7B494204449534D20E7A7BBE999A4E4BD88E5BBBAE68789E794A8E7A88BE5BC8F290D0A
+@@TC~4D573D57696E646F777320546F20476F20285754472920E58FAFE6949CE5BC8FE7B3BBE7B5B1E6A8A1E5BC8FE888872055534220E7A381E7A29FE6A99FE58886E589B20D0A
+@@TC~4D493D5BE58FAFE981B8E58299E68FB45D20E5BE9E2049534F20E693B7E58F96E698A0E5838FE6AA94202857696E646F777320E58E9FE7949FE68E9BE68EA5202F20372D5A6970290D0A
+@@TC~4D4C3DE58887E68F9BE4BB8BE99DA2E8AA9EE8A8802028E88BB1202F20E7B981202F20E7B0A1290D0A
+@@TC~4D433DE8A487E8A3BDE5AE8CE695B4E6ADA5E9A99F203920E68C87E4BBA40D0A
+@@TC~4D393DE9968BE5A78BE59FB7E8A18C204449534D20E5AE89E8A39D2057696E646F77730D0A
+@@TC~4D303DE7B590E69D9F0D0A
+@@TC~4241434B3DE8BF94E59B9EE4B8BBE58A9FE883BDE8A1A80D0A
+@@TC~444F434B5F4844523DE5BA95E983A8E68C87E4BBA4E58D80202D20E69C80E8BF91203420E7AD860D0A
+@@TC~444F434B5F454D5054593D28E5B09AE69CAAE59FB7E8A18CE4BBBBE4BD95E68C87E4BBA4290D0A
+@@TC~444F434B5F4E4558543DE9A090E8A6BD20390D0A
+@@TC~505245565F4844523DE68C87E4BBA4E9A090E8A6BD0D0A
+@@TC~434F50595F505245563DE8A487E8A3BDE9A090E8A6BDE68C87E4BBA40D0A
+@@TC~524F5F414C4C4F575F504154483DE69CACE6A99FE689BEE4B88DE588B0E6ADA4E8B7AFE5BE91EFBC9BE594AFE8AE80E6A8A1E5BC8FE4B88BE5B7B2E694BEE8A18CE4BE9BE794A2E7949FE68C87E4BBA4E380820D0A
+@@TC~524F5F4D414E55414C5F4944583DE784A1E7B3BBE7B5B1E7AEA1E79086E593A1E6AC8AE99990E5B7B2E795A5E9818E204449534D20E69FA5E8A9A2EFBC9BE8AB8BE6898BE58B95E8BCB8E585A5E78988E69CACE7B4A2E5BC952028E4BE8BE5A682203120E68896203629E380820D0A
+@@TC~524F5F4E4F41444D494E5F4C4F434B3DE99C80E8A681E7B3BBE7B5B1E7AEA1E79086E593A1E6AC8AE99990E6898DE883BDE9979CE99689E594AFE8AE80E6A8A1E5BC8FE380820D0A
+@@TC~524F5F424C4F434B45443DE594AFE8AE80E6A8A1E5BC8FE4B88BE5B7B2E5819CE794A8E4BA92E58B95E5BC8FE5AFABE585A5E5B7A5E585B7E380820D0A
+@@TC~524F5F4E4F5F455845433DE594AFE8AE80E6A8A1E5BC8FE4B88BE5B7B2E5819CE794A8E79BB4E68EA5E59FB7E8A18CE58A9FE883BDE380820D0A
+@@TC~505F4F50543DE8AB8BE8BCB8E585A5E981B8E9A085EFBC9A0D0A
+@@TC~505F504154483DE8AB8BE8BCB8E585A5E68896E68B96E69BB3E8B7AFE5BE91EFBC9A0D0A
+@@TC~505F494E4445583DE8AB8BE8BCB8E585A5E78988E69CACE7B4A2E5BC95E7B7A8E8999F2028E4BE8BE5A682203120E68896203629EFBC9A0D0A
+@@TC~505F4449534B4E554D3DE8AB8BE8BCB8E585A5E7A381E7A29FE7B7A8E8999F2028E4BE8BE5A682203029EFBC9A0D0A
+@@TC~505F564F4C4E554D3DE8AB8BE8BCB8E585A5E7A381E7A29FE58D80E7B7A8E8999F2028566F6C756D6529EFBC9A0D0A
+@@TC~505F504152544E554D3DE8AB8BE8BCB8E585A52045464920E7A381E7A29FE58886E589B2E7B7A8E8999F2028E9809AE5B8B8E782BA203129EFBC9A0D0A
+@@TC~505F4546494C54523D45464920E7A381E7A29FE6A99FE4BBA3E8999F2028412D5A290D0A
+@@TC~505F57494E4C54523D57696E646F777320E7A381E7A29FE6A99FE4BBA3E8999F2028412D5A290D0A
+@@TC~505F4452563DE8AB8BE8BCB8E585A5E7A381E7A29FE6A99FE4BBA3E8999F2028E4BE8BE5A682205729EFBC9A0D0A
+@@TC~505F57494E5F4452563D57696E646F777320E7A381E7A29FE6A99FE4BBA3E8999F0D0A
+@@TC~505F4F55545F4449523DE8BCB8E587BAE8B387E69699E5A4BE0D0A
+@@TC~5343414E5F4D53473DE6ADA3E59CA8E68E83E68F8FE59084E7A381E7A29FE6A99FE79A84205C736F75726365735C696E7374616C6C2E2A20E88887205C45787472616374656457494D5C696E7374616C6C2E2A202E2E2E0D0A
+@@TC~4E4F5F494D475F464F554E443DE69CAAE68E83E68F8FE588B0E78EB0E68890E698A0E5838FE6AA94EFBC8CE88BA5E58FAAE69C89202E69736F20E8AB8BE68C892049E380820D0A
+@@TC~505F494D475F48494E543DE8AB8BE8BCB8E585A5E4B88AE696B9E7B7A8E8999FEFBC8CE68896E68B96E69BB3E5AE8CE695B4E6AA94E6A188E8B7AFE5BE912028E79599E7A9BAE58F96E6B68829EFBC9A0D0A
+@@TC~4552525F41444D494E3D5BE98CAFE8AA45D20E8AB8BE5B08DE69CACE6AA94E6A188E68C89E58FB3E98DB5E3808CE4BBA5E7B3BBE7B5B1E7AEA1E79086E593A1E8BAABE4BBBDE59FB7E8A18CE3808DEFBC810D0A
+@@TC~4552525F4E4F54464F554E443D5BE98CAFE8AA45D20E689BEE4B88DE588B0E8B7AFE5BE91EFBC9A0D0A
+@@TC~4552525F4E4F494D473D5BE98CAFE8AA45D20E8AB8BE58588E8A8ADE5AE9AE4BE86E6BA90E698A0E5838FE6AA94E380820D0A
+@@TC~4552525F4E4F4944583D5BE98CAFE8AA45D20E8AB8BE58588E981B8E69387E7B3BBE7B5B1E78988E69CACE7B4A2E5BC95E380820D0A
+@@TC~4552525F4E4F5447543D5BE98CAFE8AA45D20E8AB8BE58588E8A8ADE5AE9AE5AE89E8A39DE79BAEE6A899E7A381E7A29FE6A99FE380820D0A
+@@TC~4552525F4E554D3D5BE98CAFE8AA45D20E5BF85E9A088E8BCB8E585A5E7B494E695B8E5AD97E380820D0A
+@@TC~4552525F4C54523D5BE98CAFE8AA45D20E784A1E69588E79A84E7A381E7A29FE6A99FE4BBA3E8999F2028E5BF85E9A088E782BA20412D5A29E380820D0A
+@@TC~4552525F475549443D5BE98CAFE8AA45D20E784A1E69588E79A84204755494420E6A0BCE5BC8F2028E5BF85E9A088E4BBA5E5A4A7E68BACE8999FE58C85E4BD8FEFBC8CE4BE8BE5A682207B63757272656E747D20E68896207B78787878787878782D2E2E2E7D29E380820D0A
+@@TC~4552525F584452563D5BE98CAFE8AA45D20E4B88DE58FAFE4BDBFE794A82057696E504520E8A898E686B6E9AB94E7A381E7A29FE6A99F20583AE380820D0A
+@@TC~4552525F5359534452563D5BE5AE89E585A8E69494E688AA5D20E4B88DE58FAFE6938DE4BD9CE79BAEE5898DE6ADA3E59CA8E59FB7E8A18CE4B8ADE79A84E7B3BBE7B5B1E7A381E7A29FE6A99FE380820D0A
+@@TC~4552525F53414D455F4C54523D5BE98CAFE8AA45D20E9968BE6A99FE7A381E7A29FE6A99FE88887E7B3BBE7B5B1E7A381E7A29FE6A99FE4BBA3E8999FE4B88DE58FAFE79BB8E5908CE380820D0A
+@@TC~4552525F53414D455F554546493D5BE5AE89E585A8E69494E688AA5D2055454649202F20414C4C202F2057544720E6A8A1E5BC8FE4B88BE9968BE6A99FE88887E7B3BBE7B5B1E7A381E7A29FE6A99FE4BBA3E8999FE4B88DE58FAFE79BB8E5908C2028E8AB8BE68C87E5AE9AE78DA8E7AB8B2046415433322045464920E68896E694B9E782BA2042494F5320E6A8A1E5BC8F29E380820D0A
+@@TC~4552525F555345443D5BE98CAFE8AA45D20E8A9B2E7A381E7A29FE6A99FE4BBA3E8999FE5B7B2E8A2ABE4BD94E794A8EFBC9A0D0A
+@@TC~4552525F4E4F57494E3D5BE98CAFE8AA45D20E8A9B2E7A381E7A29FE6A99FE689BEE4B88DE588B0E69C89E69588E79A842057696E646F777320E5AE89E8A39DE79BAEE98C84E380820D0A
+@@TC~4552525F4449534D5F524541443D5BE98CAFE8AA45D204449534D20E784A1E6B395E8AE80E58F96E6ADA4E698A0E5838FE6AA94E380820D0A
+@@TC~4552525F5754475F424F4F543D5BE5AE89E585A8E69494E688AA5D2057544720E6A8A1E5BC8FE5BF85E9A088E6988EE7A2BAE68C87E5AE9A2055534220E9968BE6A99FE7A381E7A29FE6A99FE4BBA3E8999FEFBC8CE4B88DE58FAFE4BDBFE794A8204155544FE380820D0A
+@@TC~4552525F524553455256455F5553523D5BE98CAFE8AA45D20E4B88DE58FAFE4BDBFE794A82057696E646F777320E585A7E5BBBAE4BF9DE79599E5B8B3E688B6E5908DE7A8B1E380820D0A
+@@TC~5741524E5F574950453D5BE8ADA6E5918A5D204469736B5061727420636C65616E20E5B087E5BEB9E5BA95E6B885E999A4E68980E981B8E7A381E7A29FE79A84E68980E69C89E8B387E69699EFBC810D0A
+@@TC~5741524E5F4E4F545F4F534449534B3D5BE7A2BAE8AA8D5D20E8AB8BE6A0B8E5B08DE4B88AE696B9E7A381E7A29FE58886E589B2E4B88DE698AFE682A8E79BAEE5898DE59FB7E8A18CE4B8ADE79A84E7B3BBE7B5B1E7A381E7A29FE380820D0A
+@@TC~4450313DE6AAA2E8A696E68C87E5AE9AE7A381E7A29FE79A84E7A381E7A29FE58886E589B220286C69737420706172746974696F6E290D0A
+@@TC~4450323DE4B880E98DB5E58886E589B2E695B4E9A186E7A381E7A29FEFBC9A55454649202F2047505420E6A899E6BA96E9858DE7BDAE2028E6B885E999A4E695B4E7A29FEFBC814546492B4D53522B57696E290D0A
+@@TC~4450333DE4B880E98DB5E58886E589B2E695B4E9A186E7A381E7A29FEFBC9A4C65676163792042494F53202F204D425220E9858DE7BDAE2028E6B885E999A4E695B4E7A29FEFBC81E4BDBFE794A8E4B8ADE4B8BBE58886E589B2290D0A
+@@TC~4450343DE5BFABE9809FE6A0BCE5BC8FE58C96E596AEE4B880E7A381E7A29FE58D80E782BA204E5446532028E4BF9DE79599E5908CE7A381E7A29FE585B6E4BB96E7A381E7A29FE58886E589B2290D0A
+@@TC~4450353DE68E9BE68EA5E697A2E69C89E99AB1E8978F2045464920E7A381E7A29FE58886E589B2E4B8A6E68C87E6B4BEE7A381E7A29FE6A99FE4BBA3E8999F0D0A
+@@TC~4450363DE7A7BBE999A4E68C87E5AE9AE7A381E7A29FE58D80E79A84E7A381E7A29FE6A99FE4BBA3E8999F2028E99AB1E8978F2045464920E794A8290D0A
+@@TC~4450373DE9968BE5959FE58E9FE7949F204469736B5061727420E4BA92E58B95E8A696E7AA970D0A
+@@TC~5442313DE8A8ADE5AE9AE5AE89E8A39DE79BAEE6A899E7A381E7A29FE6A99F0D0A
+@@TC~5442323DE8A8ADE5AE9A20424344426F6F742028E9968BE6A99FE7A381E7A29FE6A99F202F20E99F8CE9AB94E6A8A1E5BC8F202F20E4BF9DE79599E58E9FE9A090E8A8AD290D0A
+@@TC~5442333DE58887E68F9B20436F6D70616374204F5320E5A393E7B8AEE5AE89E8A39D20282F436F6D70616374290D0A
+@@TC~5442343DE58887E68F9BE9A997E8AD89E698A0E5838FE5AE8CE695B4E680A720282F566572696679290D0A
+@@TC~5442353DE58887E68F9BE5AE89E8A39DE69982E7A681E6ADA2204269744C6F636B657220E887AAE58B95E8A39DE7BDAEE58AA0E5AF860D0A
+@@TC~5442363DE58887E68F9BE5AE89E8A39DE69982E887AAE58B95E795A5E9818E204F4F424520E79A84204D6963726F736F667420E5B8B3E688B6E888872057692D46690D0A
+@@TC~5442373DE58887E68F9BE4B8BBE58A9FE883BDE8A1A8E5BA95E983A8E68C87E4BBA4E58D80E9A1AFE7A4BA0D0A
+@@TC~5442383DE58887E68F9BE594AFE8AE80202F20E6A8A1E693ACE6A8A1E5BC8F2028E58385E794A2E7949FE88887E8A487E8A3BDE68C87E4BBA4EFBC8CE4B88DE5AFABE585A5E7A381E7A29F290D0A
+@@TC~4E4F54455F323648325F4452563DE68F90E7A4BA202857696E313120323648322B29EFBC9AE6A0B8E5BF83E5BCB7E58C96E7B0BDE7ABA0E6AAA2E69FA5EFBC8CE5BBBAE8ADB0E584AAE58588E4BDBFE794A8205748435020E7B0BDE7BDB2E79A84E9A985E58B95E7A88BE5BC8FE380820D0A
+@@TC~4452313DE5BE9EE79BAEE5898DE59FB7E8A18CE4B8ADE79A842057696E646F777320E58CAFE587BAE9A985E58B95E7A88BE5BC8F20282F4F6E6C696E65290D0A
+@@TC~4452323DE5BE9EE99BA2E7B79A2057696E646F777320E7A381E7A29FE6A99FE58CAFE587BAE9A985E58B95E7A88BE5BC8F2028E4BE8BE5A682E9878DE7818CE5898DE58299E4BBBDE8888A20433A5C290D0A
+@@TC~4452333DE5BE9E2049534F202F2057494D202F20455344202F2053574D20E698A0E5838FE693B7E58F96E9A985E58B95E7A88BE5BC8F2028E590ABE7B494E9A985E58B952049534F290D0A
+@@TC~4452343DE7AB8BE58DB3E68F92E585A5E9A985E58B95E7A88BE5BC8FE588B0E99BA2E7B79A2057696E646F777320282F4164642D447269766572290D0A
+@@TC~4452353DE58897E587BA2057696E646F777320E7A381E7A29FE6A99FE5B7B2E5AE89E8A39DE79A84E58D94E58A9BE5BBA0E59586E9A985E58B95E7A88BE5BC8F20282F4765742D44726976657273290D0A
+@@TC~4452363DE8A8ADE5AE9A202F20E6B885E999A4E5AE89E8A39DE69982E887AAE58B95E68F92E585A5E79A84E9A985E58B95E7A88BE5BC8FE8B387E69699E5A4BE0D0A
+@@TC~4452373DE58887E68F9BE58581E8A8B1E69CAAE7B0BDE7BDB2E9A985E58B95E7A88BE5BC8F20282F466F726365556E7369676E6564290D0A
+@@TC~4243313DE79BB4E68EA5E5B087E696B0E5AE89E8A39DE79A842057696E646F777320E58AA0E585A5E9968BE6A99FE58A9FE883BDE8A1A82028424344426F6F74290D0A
+@@TC~4243323DE6AAA2E8A696E79BAEE5898DE9968BE6A99FE58A9FE883BDE8A1A8E9A085E79BAE0D0A
+@@TC~4243333DE8A8ADE5AE9AE9A090E8A8ADE9968BE6A99FE7B3BBE7B5B1E88887E58A9FE883BDE8A1A8E980BEE69982E7A792E695B80D0A
+@@TC~4243343DE4BFAEE694B9E9968BE6A99FE58A9FE883BDE8A1A8E9A1AFE7A4BAE5908DE7A8B120286465736372697074696F6E290D0A
+@@TC~4243353DE588AAE999A4E9968BE6A99FE58A9FE883BDE8A1A8E9A085E79BAE20282F64656C657465290D0A
+@@TC~4243363DE58887E68F9BE79BAEE6A8992042434420E7A381E7A29FE58D8020282F73746F7265290D0A
+@@TC~424C313DE58887E68F9BE5AE89E8A39DE69982E7A681E6ADA2204269744C6F636B657220E887AAE58B95E8A39DE7BDAEE58AA0E5AF860D0A
+@@TC~424C323DE7AB8BE58DB3E5AFABE585A5E68896E8A7A3E999A42050726576656E74446576696365456E6372797074696F6E20E58E9FE589872028E99BA2E7B79A2FE7B79AE4B88A290D0A
+@@TC~424C333DE6AAA2E8A696E68980E69C89E7A381E7A29FE58D80204269744C6F636B657220E78B80E6858B20286D616E6167652D626465202D737461747573290D0A
+@@TC~424C343DE8A7A3E999A4E98E96E5AE9A204269744C6F636B657220E58AA0E5AF86E7A381E7A29FE6A99F2028343820E4BD8DE5BEA9E58E9FE98791E991B0E68896E5AF86E7A2BC290D0A
+@@TC~424C353DE9979CE99689E4B8A6E8A7A3E5AF86204269744C6F636B657220286D616E6167652D626465202D6F6666290D0A
+@@TC~424C363DE69AABE5819C202F20E7B9BCE7BA8C204269744C6F636B657220E4BF9DE8ADB70D0A
+@@TC~424C373DE6898BE58B95E9968BE5959F204269744C6F636B657220E58AA0E5AF8620286D616E6167652D626465202D6F6E290D0A
+@@TC~4F42313DE58887E68F9BE5AE89E8A39DE69982E887AAE58B95E5A597E794A8204F4F424520E795A5E9818EE8A8ADE5AE9A0D0A
+@@TC~4F42323DE58887E68F9BE69CACE6A99FE5B8B3E688B6E6A8A1E5BC8F202850524F4D505420E6898BE58B95E8BCB8E585A5E5908DE7A8B1202F205553455220E887AAE58B95E5BBBAE7AB8B290D0A
+@@TC~4F42333DE8A8ADE5AE9AE887AAE58B95E5BBBAE7AB8BE5B8B3E688B6E79A84E4BDBFE794A8E88085E5908DE7A8B1E88887E5AF86E7A2BC20285553455220E6A8A1E5BC8FE794A8290D0A
+@@TC~4F42343DE8A8ADE5AE9A202F20E6B885E999A4E887AAE8A882E99BBBE885A6E5908DE7A8B12028E981B8E5A1AB290D0A
+@@TC~4F42353DE8A8ADE5AE9A202F20E6B885E999A4E9A696E6ACA1E799BBE585A5E887AAE58B95E59FB7E8A18CE68C87E4BBA4E7A2BC202846697273744C6F676F6E436F6D6D616E6473290D0A
+@@TC~4F42363DE981B8E6938720584D4C20E89995E79086E599A8E69EB6E6A78B20284155544F202F20616D643634202F2061726D3634290D0A
+@@TC~4F42373DE7AB8BE58DB3E5B08DE99BA2E7B79A2057696E646F777320E5AFABE585A520756E617474656E642E786D6C20E88887204279706173734E524F0D0A
+@@TC~4F42383DE5BE9EE99BA2E7B79A2057696E646F777320E7A7BBE999A420756E617474656E642E786D6C0D0A
+@@TC~4F50545F444553433DE4BBBF204469736D2B2B20E99AB1E7A781E69C80E4BDB3E58C96E88887E7B494204449534D20E7A7BBE999A4E4BD88E5BBBAE68789E794A8E7A88BE5BC8F2028E5858D20506F7765725368656C6CEFBC8CE4BF9DE79599204D6963726F736F66742053746F726520E88887E59FBAE7A48EE5B7A5E585B729E380820D0A
+@@TC~4F50313DE58887E68F9BE5AE89E8A39DE69982E887AAE58B95E9979CE99689E5BBA3E5918AE68EA8E5BBA3E88887E8A8BAE696B7E8B387E696992028E98199E6B8AC290D0A
+@@TC~4F50323DE58887E68F9BE5AE89E8A39DE69982E887AAE58B95E7A7BBE999A4E9A090E8A8ADE6B885E596AEE79A84E58697E99898E4BD88E5BBBAE68789E794A8E7A88BE5BC8F0D0A
+@@TC~4F50333DE7AB8BE58DB3E5B08DE68C87E5AE9A2057696E646F777320E5A597E794A8E3808CE9979CE99689E5BBA3E5918AE88887E8A8BAE696B7E8B387E69699E3808D28E99BA2E7B79A2FE7B79AE4B88A290D0A
+@@TC~4F50343DE58897E587BAE68C87E5AE9A2057696E646F777320E79A84E4BD88E5BBBAE68789E794A8E7A88BE5BC8FE6B885E596AE202850726F766973696F6E65642041707078290D0A
+@@TC~4F50353DE7AB8BE58DB3E59FB7E8A18CE5AE89E585A8E9A090E8A8ADE6B885E596AEE7A7BBE999A4E58697E99898E68789E794A8E7A88BE5BC8F2028E4BF9DE795992053746F72652FE5B08FE7AE97E79BA42FE79BB8E78987290D0A
+@@TC~4F50363DE4BE9DE9979CE98DB5E8A99EE7A7BBE999A4E68C87E5AE9AE4BD88E5BBBAE68789E794A8E7A88BE5BC8F2028E4BE8BE5A6822058626F78E3808142696E67E38081436C69706368616D70E380815465616D73290D0A
+@@TC~5754313DE58887E68F9BE5AE89E8A39DE782BA2057696E646F777320546F20476F20285754472920E58FAFE6949CE5BC8FE7B3BBE7B5B1E6A8A1E5BC8F0D0A
+@@TC~5754323DE58887E68F9BE5B18FE894BDE4B8BBE6A99FE585A7E5BBBAE7A381E7A29F202853616E506F6C6963793D34EFBC8CE998B2E6ADA2E8AAA4E58B95E4B8BBE6A99FE8B387E69699290D0A
+@@TC~5754333DE4B880E98DB5E6BA96E582992057544720E5A496E68EA5E7A381E7A29FEFBC9A4D425220E99B99E9968BE6A99F20283330304D42204641543332202B204E544653EFBC8CE79BB8E5AEB920554546492B42494F53290D0A
+@@TC~5754343DE4B880E98DB5E6BA96E582992057544720E5A496E68EA5E7A381E7A29FEFBC9A47505420E7B494205545464920283236304D4220454649202B204D5352202B204E544653EFBC8CE694AFE68FB4203254422B20535344290D0A
+@@TC~5754353DE7AB8BE58DB3E5B08DE697A2E69C89E99BA2E7B79A2057696E646F777320E5A597E794A82057544720E799BBE98C84E58F83E695B80D0A
+@@TC~444F4E455F494E5354414C4C3DE585A8E983A8E5AE89E8A39DE4BD9CE6A5ADE5B7B2E5AE8CE68890EFBC81E8AB8BE9878DE696B0E5959FE58B95E99BBBE885A6E4B8A6E7A7BBE999A4E5AE89E8A39DE5AA92E9AB94E380820D0A
+@@SC~4150505F5449544C453D4449534D2057696E646F777320E5AE89E8A385E58AA9E6898B2076302E310D0A
+@@SC~4D4F44455F50453D57696E646F777320504520E5AE89E8A385E7A88BE5BA8F0D0A
+@@SC~4D4F44455F57494E3DE5B7B2E5AE89E8A385E79A842057696E646F77730D0A
+@@SC~4355525F4346473DE5BD93E5898DE8AEBEE7BDAEE69198E8A681EFBC9A0D0A
+@@SC~535F494D473DE6BA90E698A0E5838F0D0A
+@@SC~535F4944583DE7B3BBE7BB9FE78988E69CAC0D0A
+@@SC~535F5447543DE5AE89E8A385E79BAEE6A0870D0A
+@@SC~535F4243443DE590AFE58AA8E58AA0E8BDBD58B8BE5BA8F0D0A
+@@SC~535F4F50543DE6A0B8E5BF83E98089E9A1B90D0A
+@@SC~535F54574B3DE4BC98E58C96E4B88E205754470D0A
+@@SC~535F4452563DE6B3A8E585A5E9A9B1E58AA80D0A
+@@SC~4E4F545F5345543DE5B09AE69CAAE8AEBEE7BDAEEFBC8CE8AFB7E68C89203120E689ABE68F8FE68896E68C89204920E4BB8E2049534F20E68F90E58F960D0A
+@@SC~464F554E445F4D554C54493DE585B1E6A380E6B58BE588B0E5A49AE4B8AAE698A0E5838FE69687E4BBB6EFBC8CE68C89203120E58887E68DA2EFBC9A0D0A
+@@SC~4D313DE689ABE68F8F202F20E68C87E5AE9AE698A0E5838FE69687E4BBB620282E77696D202F202E657364202F202E73776D290D0A
+@@SC~4D323DE8AFBBE58F96E698A0E5838FE78988E69CACE58897E8A1A8E5B9B6E98089E68BA9E7B4A2E5BC9520284449534D202F4765742D57696D496E666F290D0A
+@@SC~4D333D4469736B5061727420E7A381E79B98E7AEA1E79086E5B7A5E585B72028E69FA5E79C8B202F20E4B880E994AE205545464920E68896204D4252202F20E6A0BCE5BC8FE58C96202F20E8A385E8BDBD20454649290D0A
+@@SC~4D343DE8AEBEE7BDAEE5AE89E8A385E79BAEE6A087E38081E590AFE58AA8E5BC95E5AFBCE4B88EE6A0B8E5BF83E98089E9A1B92028436F6D70616374202F20566572696679202F20E58FAAE8AFBBE6A8A1E5BC8F290D0A
+@@SC~4D353DE9A9B1E58AA8E7A88BE5BA8FE5B7A5E585B72028E4BB8EE88194E69CBA202F20E884B1E69CBAE7B3BBE7BB9F202F2049534F202F2057494D202F2045534420E5AFBCE587BAE5B9B6E6B7BBE58AA0290D0A
+@@SC~4D363D42434420E590AFE58AA8E88F9CE58D95E7AEA1E79086E5B7A5E585B72028E6B7BBE58AA0E696B0E7B3BBE7BB9F202F20E8AEBEE9BB98E8AEA4202F20E9878DE591BDE5908D202F20E588A0E999A4290D0A
+@@SC~4D373D4269744C6F636B657220E68EA7E588B6E4B88EE7AEA1E790862028E9BB98E8AEA4E7A681E794A8E887AAE58AA8E58AA0E5AF86202F20E884B1E69CBAE7AD96E795A5202F206D616E6167652D626465290D0A
+@@SC~4D383D4F4F424520E697A0E4BABAE58F82E4B88E20584D4C2028E9BB98E8AEA4E8B7B3E8BF87204D6963726F736F667420E5B890E688B7E4B88E2057692D4669EFBC8CE6898BE58AA8E8BE93E585A5E69CACE59CB0E5B890E688B7290D0A
+@@SC~4D4F3DE7B3BBE7BB9FE4BC98E58C96E4B88EE7B2BEE7AE802028E585B3E997ADE5B9BFE5918AE4B88EE8AF8AE696ADE695B0E68DAE202F20E7BAAF204449534D20E588A0E999A4E9A284E9858DE5BA94E794A8290D0A
+@@SC~4D573D57696E646F777320546F20476F20285754472920E4BEBFE690BAE5BC8FE7B3BBE7BB9FE6A8A1E5BC8FE4B88E2055534220E7A381E79B98E58886E58CBA0D0A
+@@SC~4D493D5BE58FAFE98089E5A487E980895D20E4BB8E2049534F20E68F90E58F96E698A0E5838FE69687E4BBB6202857696E646F777320E58E9FE7949FE8A385E8BDBD202F20372D5A6970290D0A
+@@SC~4D4C3DE58887E68DA2E7958CE99DA2E8AFADE8A8802028E88BB1202F20E7B981202F20E7AE80290D0A
+@@SC~4D433DE5A48DE588B6E5AE8CE695B4E6ADA5E9AA44203920E591BDE4BBA40D0A
+@@SC~4D393DE5BC80E5A78BE689A7E8A18C204449534D20E5AE89E8A3852057696E646F77730D0A
+@@SC~4D303DE98080E587BA0D0A
+@@SC~4241434B3DE8BF94E59B9EE4B8BBE88F9CE58D950D0A
+@@SC~444F434B5F4844523DE5BA95E983A8E591BDE4BBA4E58CBA202D20E69C80E8BF91203420E69DA10D0A
+@@SC~444F434B5F454D5054593D28E5B09AE69CAAE689A7E8A18CE4BBBBE4BD95E591BDE4BBA4290D0A
+@@SC~444F434B5F4E4558543DE9A284E8A78820390D0A
+@@SC~505245565F4844523DE591BDE4BBA4E9A284E8A7880D0A
+@@SC~434F50595F505245563DE5A48DE588B6E9A284E8A788E591BDE4BBA40D0A
+@@SC~524F5F414C4C4F575F504154483DE69CACE59CB0E689BEE4B88DE588B0E6ADA4E8B7AFE5BE84EFBC9BE58FAAE8AFBBE6A8A1E5BC8FE4B88BE5B7B2E694BEE8A18CE4BE9BE7949FE68890E591BDE4BBA4E380820D0A
+@@SC~524F5F4D414E55414C5F4944583DE697A0E7AEA1E79086E59198E69D83E99990E5B7B2E8B7B3E8BF87204449534D20E69FA5E8AFA2EFBC9BE8AFB7E6898BE58AA8E8BE93E585A5E78988E69CACE7B4A2E5BC952028E4BE8BE5A682203120E68896203629E380820D0A
+@@SC~524F5F4E4F41444D494E5F4C4F434B3DE99C80E8A681E7AEA1E79086E59198E69D83E99990E6898DE883BDE585B3E997ADE58FAAE8AFBBE6A8A1E5BC8FE380820D0A
+@@SC~524F5F424C4F434B45443DE58FAAE8AFBBE6A8A1E5BC8FE4B88BE5B7B2E7A681E794A8E4BAA4E4BA92E5BC8FE58699E585A5E5B7A5E585B7E380820D0A
+@@SC~524F5F4E4F5F455845433DE58FAAE8AFBBE6A8A1E5BC8FE4B88BE5B7B2E7A681E794A8E79BB4E68EA5E689A7E8A18CE58A9FE883BDE380820D0A
+@@SC~505F4F50543DE8AFB7E8BE93E585A5E98089E9A1B9EFBC9A0D0A
+@@SC~505F504154483DE8AFB7E8BE93E585A5E68896E68B96E694BEE8B7AFE5BE84EFBC9A0D0A
+@@SC~505F494E4445583DE8AFB7E8BE93E585A5E78988E69CACE7B4A2E5BC95E58FB72028E4BE8BE5A682203120E68896203629EFBC9A0D0A
+@@SC~505F4449534B4E554D3DE8AFB7E8BE93E585A5E7A381E79B98E7BC96E58FB72028E4BE8BE5A682203029EFBC9A0D0A
+@@SC~505F564F4C4E554D3DE8AFB7E8BE93E585A5E58DB7E7BC96E58FB72028566F6C756D6529EFBC9A0D0A
+@@SC~505F504152544E554D3DE8AFB7E8BE93E585A52045464920E58886E58CBAE7BC96E58FB72028E9809AE5B8B8E4B8BA203129EFBC9A0D0A
+@@SC~505F4546494C54523D45464920E9A9B1E58AA8E599A8E58FB72028412D5A290D0A
+@@SC~505F57494E4C54523D57696E646F777320E9A9B1E58AA8E599A8E58FB72028412D5A290D0A
+@@SC~505F4452563DE8AFB7E8BE93E585A5E9A9B1E58AA8E599A8E58FB72028E4BE8BE5A682205729EFBC9A0D0A
+@@SC~505F57494E5F4452563D57696E646F777320E9A9B1E58AA8E599A8E58FB70D0A
+@@SC~505F4F55545F4449523DE8BE93E587BAE69687E4BBB6E5A4B90D0A
+@@SC~5343414E5F4D53473DE6ADA3E59CA8E689ABE68F8FE59084E9A9B1E58AA8E599A8E79A84205C736F75726365735C696E7374616C6C2E2A20E4B88E205C45787472616374656457494D5C696E7374616C6C2E2A202E2E2E0D0A
+@@SC~4E4F5F494D475F464F554E443DE69CAAE689ABE68F8FE588B0E78EB0E68890E698A0E5838FE69687E4BBB6EFBC8CE88BA5E58FAAE69C89202E69736F20E8AFB7E68C892049E380820D0A
+@@SC~505F494D475F48494E543DE8AFB7E8BE93E585A5E4B88AE696B9E7BC96E58FB7EFBC8CE68896E68B96E694BEE5AE8CE695B4E69687E4BBB6E8B7AFE5BE842028E79599E7A9BAE58F96E6B68829EFBC9A0D0A
+@@SC~4552525F41444D494E3D5BE99499E8AFAF5D20E8AFB7E5AFB9E6ADA4E69687E4BBB6E58FB3E994AEE2809CE4BBA5E7AEA1E79086E59198E8BAABE4BBBDE8BF90E8A18CE2809DEFBC810D0A
+@@SC~4552525F4E4F54464F554E443D5BE99499E8AFAF5D20E689BEE4B88DE588B0E8B7AFE5BE84EFBC9A0D0A
+@@SC~4552525F4E4F494D473D5BE99499E8AFAF5D20E8AFB7E58588E8AEBEE7BDAEE6BA90E698A0E5838FE69687E4BBB6E380820D0A
+@@SC~4552525F4E4F4944583D5BE99499E8AFAF5D20E8AFB7E58588E98089E68BA9E7B3BBE7BB9FE78988E69CACE7B4A2E5BC95E380820D0A
+@@SC~4552525F4E4F5447543D5BE99499E8AFAF5D20E8AFB7E58588E8AEBEE7BDAEE5AE89E8A385E79BAEE6A087E9A9B1E58AA8E599A8E380820D0A
+@@SC~4552525F4E554D3D5BE99499E8AFAF5D20E5BF85E9A1BBE8BE93E585A5E7BAAFE695B0E5AD97E380820D0A
+@@SC~4552525F4C54523D5BE99499E8AFAF5D20E697A0E69588E79A84E9A9B1E58AA8E599A8E58FB72028E5BF85E9A1BBE4B8BA20412D5A29E380820D0A
+@@SC~4552525F475549443D5BE99499E8AFAF5D20E697A0E69588E79A84204755494420E6A0BCE5BC8F2028E5BF85E9A1BBE794A8E88AB1E68BACE58FB7E68BACE8B5B7EFBC8CE4BE8BE5A682207B63757272656E747D20E68896207B78787878787878782D2E2E2E7D29E380820D0A
+@@SC~4552525F584452563D5BE99499E8AFAF5D20E4B88DE58FAFE4BDBFE794A82057696E504520E58685E5AD98E9A9B1E58AA8E599A820583AE380820D0A
+@@SC~4552525F5359534452563D5BE5AE89E585A8E68BA6E688AA5D20E4B88DE58FAFE6938DE4BD9CE5BD93E5898DE6ADA3E59CA8E8BF90E8A18CE4B8ADE79A84E7B3BBE7BB9FE9A9B1E58AA8E599A8E380820D0A
+@@SC~4552525F53414D455F4C54523D5BE99499E8AFAF5D20E590AFE58AA8E9A9B1E58AA8E599A8E58FB7E4B88EE7B3BBE7BB9FE9A9B1E58AA8E599A8E58FB7E4B88DE58FAFE79BB8E5908CE380820D0A
+@@SC~4552525F53414D455F554546493D5BE5AE89E585A8E68BA6E688AA5D2055454649202F20414C4C202F2057544720E6A8A1E5BC8FE4B88BE590AFE58AA8E4B88EE7B3BBE7BB9FE9A9B1E58AA8E599A8E58FB7E4B88DE58FAFE79BB8E5908C2028E8AFB7E68C87E5AE9AE78BACE7AB8B2046415433322045464920E68896E694B9E4B8BA2042494F5320E6A8A1E5BC8F29E380820D0A
+@@SC~4552525F555345443D5BE99499E8AFAF5D20E8AFA5E9A9B1E58AA8E599A8E58FB7E5B7B2E8A2ABE58DA0E794A8EFBC9A0D0A
+@@SC~4552525F4E4F57494E3D5BE99499E8AFAF5D20E8AFA5E9A9B1E58AA8E599A8E689BEE4B88DE588B0E69C89E69588E79A842057696E646F777320E5AE89E8A385E79BAEE5BD95E380820D0A
+@@SC~4552525F4449534D5F524541443D5BE99499E8AFAF5D204449534D20E697A0E6B395E8AFBBE58F96E6ADA4E698A0E5838FE69687E4BBB6E380820D0A
+@@SC~4552525F5754475F424F4F543D5BE5AE89E585A8E68BA6E688AA5D2057544720E6A8A1E5BC8FE5BF85E9A1BBE6988EE7A1AE68C87E5AE9A2055534220E590AFE58AA8E9A9B1E58AA8E599A8E58FB7EFBC8CE4B88DE58FAFE4BDBFE794A8204155544FE380820D0A
+@@SC~4552525F524553455256455F5553523D5BE99499E8AFAF5D20E4B88DE58FAFE4BDBFE794A82057696E646F777320E58685E7BDAEE4BF9DE79599E5B890E688B7E5908DE7A7B0E380820D0A
+@@SC~5741524E5F574950453D5BE8ADA6E5918A5D204469736B5061727420636C65616E20E5B086E5BDBBE5BA95E6B885E999A4E68980E98089E7A381E79B98E79A84E68980E69C89E695B0E68DAEEEFBC810D0A
+@@SC~5741524E5F4E4F545F4F534449534B3D5BE7A1AEE8AEA45D20E8AFB7E6A0B8E5AFB9E4B88AE696B9E58886E58CBAE4B88DE698AFE682A8E5BD93E5898DE8BF90E8A18CE4B8ADE79A84E7B3BBE7BB9FE7A381E79B98E380820D0A
+@@SC~4450313DE69FA5E79C8BE68C87E5AE9AE7A381E79B98E79A84E58886E58CBA20286C69737420706172746974696F6E290D0A
+@@SC~4450323DE4B880E994AEE58886E58CBAE695B4E59D97E7A381E79B98EFBC9A55454649202F2047505420E6A087E58786E9858DE7BDAE2028E6B885E999A4E695B4E79B98EFBC814546492B4D53522B57696E290D0A
+@@SC~4450333DE4B880E994AEE58886E58CBAE695B4E59D97E7A381E79B98EFBC9A4C65676163792042494F53202F204D425220E9858DE7BDAE2028E6B885E999A4E695B4E79B98EFBC81E6B4BBE58AA8E4B8BBE58886E58CBA290D0A
+@@SC~4450343DE5BFABE9809FE6A0BCE5BC8FE58C96E58D95E4B88AE58DB7E4B8BA204E5446532028E4BF9DE79599E5908CE7A381E79B98E585B6E4BB96E58886E58CBA290D0A
+@@SC~4450353DE8A385E8BDBD2045464920E58886E58CBAE5B9B6E58886E9858DE9A9B1E58AA8E599A8E58FB70D0A
+@@SC~4450363DE588A0E999A4E68C87E5AE9AE58DB7E79A84E9A9B1E58AA8E599A8E58FB72028E99A90E8978F2045464920E794A8290D0A
+@@SC~4450373DE68993E5BC80E58E9FE7949F204469736B5061727420E4BAA4E4BA92E7AA97E58FA30D0A
+@@SC~5442313DE8AEBEE7BDAEE5AE89E8A385E79BAEE6A087E9A9B1E58AA8E599A80D0A
+@@SC~5442323DE8AEBEE7BDAE20424344426F6F742028E590AFE58AA8E9A9B1E58AA8E599A8202F20E59BBAE4BBB6E6A8A1E5BC8F202F20E4BF9DE79599E58E9FE9BB98E8AEA4290D0A
+@@SC~5442333DE58887E68DA220436F6D70616374204F5320E58E8BE7BCA9E5AE89E8A38520282F436F6D70616374290D0A
+@@SC~5442343DE58887E68DA2E9AA8CE8AF81E698A0E5838FE5AE8CE695B4E680A720282F566572696679290D0A
+@@SC~5442353DE58887E68DA2E5AE89E8A385E697B6E7A681E794A8204269744C6F636B657220E887AAE58AA8E8AEBEE5A487E58AA0E5AF860D0A
+@@SC~5442363DE58887E68DA2E5AE89E8A385E697B6E887AAE58AA8E8B7B3E8BF87204F4F424520E79A84204D6963726F736F667420E5B890E688B7E4B88E2057692D46690D0A
+@@SC~5442373DE58887E68DA2E4B8BBE88F9CE58D95E5BA95E983A8E591BDE4BBA4E58CBAE698BEE7A4BA0D0A
+@@SC~5442383DE58887E68DA2E58FAAE8AFBB202F20E6A8A1E68B9FE6A8A1E5BC8F2028E4BB85E7949FE68890E4B88EE5A48DE588B6E591BDE4BBA4EFBC8CE4B88DE58699E585A5E7A381E79B98290D0A
+@@SC~4E4F54455F323648325F4452563DE68F90E7A4BA202857696E313120323648322B29EFBC9AE58685E6A0B8E5BCBAE58C96E7ADBEE5908DE6A0A1E9AA8CEFBC8CE5BBBAE8AEAEE4BC98E58588E4BDBFE794A8205748435020E7ADBEE5908DE79A84E9A9B1E58AA8E7A88BE5BA8FE380820D0A
+@@SC~4452313DE4BB8EE5BD93E5898DE8BF90E8A18CE79A842057696E646F777320E5AFBCE587BAE9A9B1E58AA8E7A88BE5BA8F20282F4F6E6C696E65290D0A
+@@SC~4452323DE4BB8EE884B1E69CBA2057696E646F777320E9A9B1E58AA8E599A8E5AFBCE587BAE9A9B1E58AA8E7A88BE5BA8F2028E4BE8BE5A682E9878DE8A385E5898DE5A487E4BBBDE697A720433A5C290D0A
+@@SC~4452333DE4BB8E2049534F202F2057494D202F20455344202F2053574D20E698A0E5838FE68F90E58F96E9A9B1E58AA8E7A88BE5BA8F2028E590ABE7BAAFE9A9B1E58AA82049534F290D0A
+@@SC~4452343DE7AB8BE58DB3E59091E884B1E69CBA2057696E646F777320E6B7BBE58AA0E9A9B1E58AA8E7A88BE5BA8F20282F4164642D447269766572290D0A
+@@SC~4452353DE58897E587BA2057696E646F777320E9A9B1E58AA8E599A8E5B7B2E5AE89E8A385E79A84E7ACACE4B889E696B9E9A9B1E58AA8E7A88BE5BA8F20282F4765742D44726976657273290D0A
+@@SC~4452363DE8AEBEE7BDAE202F20E6B885E999A4E5AE89E8A385E697B6E887AAE58AA8E6B7BBE58AA0E79A84E9A9B1E58AA8E7A88BE5BA8FE69687E4BBB6E5A4B90D0A
+@@SC~4452373DE58887E68DA2E58581E8AEB8E69CAAE7ADBEE5908DE9A9B1E58AA8E7A88BE5BA8F20282F466F726365556E7369676E6564290D0A
+@@SC~4243313DE79BB4E68EA5E5B086E696B0E5AE89E8A385E79A842057696E646F777320E6B7BBE58AA0E588B0E590AFE58AA8E88F9CE58D952028424344426F6F74290D0A
+@@SC~4243323DE69FA5E79C8BE5BD93E5898DE590AFE58AA8E88F9CE58D95E9A1B90D0A
+@@SC~4243333DE8AEBEE7BDAEE9BB98E8AEA4E590AFE58AA8E7B3BBE7BB9FE4B88EE88F9CE58D95E8B685E697B6E7A792E695B00D0A
+@@SC~4243343DE4BFAEE694B9E590AFE58AA8E88F9CE58D95E698BEE7A4BAE5908DE7A7B020286465736372697074696F6E290D0A
+@@SC~4243353DE588A0E999A4E590AFE58AA8E88F9CE58D95E9A1B920282F64656C657465290D0A
+@@SC~4243363DE58887E68DA2E79BAEE6A0872042434420E9A9B1E58AA8E599A820282F73746F7265290D0A
+@@SC~424C313DE58887E68DA2E5AE89E8A385E697B6E7A681E794A8204269744C6F636B657220E887AAE58AA8E8AEBEE5A487E58AA0E5AF860D0A
+@@SC~424C323DE7AB8BE58DB3E58699E585A5E68896E8A7A3E999A42050726576656E74446576696365456E6372797074696F6E20E7AD96E795A52028E884B1E69CBA2FE88194E69CBA290D0A
+@@SC~424C333DE69FA5E79C8BE68980E69C89E58DB7E79A84204269744C6F636B657220E78AB6E6808120286D616E6167652D626465202D737461747573290D0A
+@@SC~424C343DE8A7A3E99481204269744C6F636B657220E58AA0E5AF86E9A9B1E58AA8E599A82028343820E4BD8DE681A2E5A48DE5AF86E992A5E68896E5AF86E7A081290D0A
+@@SC~424C353DE585B3E997ADE5B9B6E8A7A3E5AF86204269744C6F636B657220286D616E6167652D626465202D6F6666290D0A
+@@SC~424C363DE68C82E8B5B7202F20E681A2E5A48D204269744C6F636B657220E4BFAEE68AA40D0A
+@@SC~424C373DE6898BE58AA8E5BC80E590AF204269744C6F636B657220E58AA0E5AF8620286D616E6167652D626465202D6F6E290D0A
+@@SC~4F42313DE58887E68DA2E5AE89E8A385E697B6E887AAE58AA8E5BA94E794A8204F4F424520E8B7B3E8BF87E8AEBEE7BDAE0D0A
+@@SC~4F42323DE58887E68DA2E69CACE59CB0E5B890E688B7E6A8A1E5BC8F202850524F4D505420E6898BE58AA8E8BE93E585A5E5908DE7A7B0202F205553455220E887AAE58AA8E5889BE5BBBA290D0A
+@@SC~4F42333DE8AEBEE7BDAEE887AAE58AA8E5889BE5BBBAE5B890E688B7E79A84E794A8E688B7E5908DE4B88EE5AF86E7A08120285553455220E6A8A1E5BC8FE794A8290D0A
+@@SC~4F42343DE8AEBEE7BDAE202F20E6B885E999A4E887AAE5AE9AE4B989E8AEA1E7AE97E69CBAE5908D2028E98089E5A1AB290D0A
+@@SC~4F42353DE8AEBEE7BDAE202F20E6B885E999A4E9A696E6ACA1E799BBE5BD95E887AAE58AA8E689A7E8A18CE8849AE69CAC202846697273744C6F676F6E436F6D6D616E6473290D0A
+@@SC~4F42363DE98089E68BA920584D4C20E5A484E79086E599A8E4BD93E7B3BBE7BB93E69E8420284155544F202F20616D643634202F2061726D3634290D0A
+@@SC~4F42373DE7AB8BE58DB3E59091E884B1E69CBA2057696E646F777320E58699E585A520756E617474656E642E786D6C20E4B88E204279706173734E524F0D0A
+@@SC~4F42383DE4BB8EE884B1E69CBA2057696E646F777320E588A0E999A420756E617474656E642E786D6C0D0A
+@@SC~4F50545F444553433DE4BBBF204469736D2B2B20E99A90E7A781E4BC98E58C96E4B88EE7BAAF204449534D20E588A0E999A4E9A284E9858DE5BA94E794A82028E5858D20506F7765725368656C6CEFBC8CE4BF9DE79599204D6963726F736F66742053746F726520E4B88EE59FBAE7A180E5B7A5E585B729E380820D0A
+@@SC~4F50313DE58887E68DA2E5AE89E8A385E697B6E887AAE58AA8E585B3E997ADE5B9BFE5918AE68EA8E5B9BFE4B88EE8AF8AE696ADE695B0E68DAE2028E981A5E6B58B290D0A
+@@SC~4F50323DE58887E68DA2E5AE89E8A385E697B6E887AAE58AA8E588A0E999A4E9BB98E8AEA4E58897E8A1A8E79A84E58697E4BD99E9A284E9858DE5BA94E794A80D0A
+@@SC~4F50333DE7AB8BE58DB3E5AFB9E68C87E5AE9A2057696E646F777320E5BA94E794A8E2809CE585B3E997ADE5B9BFE5918AE4B88EE8AF8AE696ADE695B0E68DAEE2809D28E884B1E69CBA2FE88194E69CBA290D0A
+@@SC~4F50343DE58897E587BAE68C87E5AE9A2057696E646F777320E79A84E9A284E9858DE5BA94E794A8E58897E8A1A8202850726F766973696F6E65642041707078290D0A
+@@SC~4F50353DE7AB8BE58DB3E689A7E8A18CE5AE89E585A8E9BB98E8AEA4E58897E8A1A8E588A0E999A4E58697E4BD99E5BA94E794A82028E4BF9DE795992053746F72652FE8AEA1E7AE97E599A82FE785A7E78987290D0A
+@@SC~4F50363DE68C89E585B3E994AEE8AF8DE588A0E999A4E68C87E5AE9AE9A284E9858DE5BA94E794A82028E4BE8BE5A6822058626F78E3808142696E67E38081436C69706368616D70E380815465616D73290D0A
+@@SC~5754313DE58887E68DA2E5AE89E8A385E4B8BA2057696E646F777320546F20476F20285754472920E4BEBFE690BAE5BC8FE7B3BBE7BB9FE6A8A1E5BC8F0D0A
+@@SC~5754323DE58887E68DA2E5B18FE894BDE4B8BBE69CBAE58685E7BDAEE7A381E79B98202853616E506F6C6963793D34EFBC8CE998B2E6ADA2E8AFAFE58AA8E4B8BBE69CBAE695B0E68DAE290D0A
+@@SC~5754333DE4B880E994AEE58786E5A4872057544720E5A496E68EA5E7A381E79B98EFBC9A4D425220E58F8CE590AFE58AA820283330304D42204641543332202B204E544653EFBC8CE585BCE5AEB920554546492B42494F53290D0A
+@@SC~5754343DE4B880E994AEE58786E5A4872057544720E5A496E68EA5E7A381E79B98EFBC9A47505420E7BAAF205545464920283236304D4220454649202B204D5352202B204E544653EFBC8CE694AFE68C81203254422B20535344290D0A
+@@SC~5754353DE7AB8BE58DB3E5AFB9E78EB0E69C89E884B1E69CBA2057696E646F777320E5BA94E794A82057544720E6B3A8E5868CE8A1A8E58F82E695B00D0A
+@@SC~444F4E455F494E5354414C4C3DE585A8E983A8E5AE89E8A385E4BD9CE4B89AE5B7B2E5AE8CE68890EFBC81E8AFB7E9878DE590AFE8AEA1E7AE97E69CBAE5B9B6E7A7BBE999A4E5AE89E8A39DE5AA92E8B4A8E380820D0A
