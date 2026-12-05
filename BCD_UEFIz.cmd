@@ -1,15 +1,16 @@
 @echo off
 setlocal
 set "S=%~f0"
-set "D=System32"
-if exist "%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe" set "D=Sysnative"
-start "" "%SystemRoot%\%D%\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -STA -Command "$b=[IO.File]::ReadAllBytes($env:S);try{$t=(New-Object Text.UTF8Encoding($false,$true)).GetString($b)}catch{$t=[Text.Encoding]::Default.GetString($b)};$p=($t -split '#===PS_CODE_BEGIN===\r?\n',2)[1] -split '#===I18N_BEGIN===\r?\n',2;$global:I18nRaw=$p[1];&([scriptblock]::Create($p[0]))"
+set "W=\WindowsPowerShell\v1.0\powershell.exe"
+set "P=%WINDIR%\System32%W%"
+if exist "%WINDIR%\Sysnative%W%" set "P=%WINDIR%\Sysnative%W%"
+start "" "%P%" -NoP -EP Bypass -W Hidden -STA -C "$b=[IO.File]::ReadAllBytes($env:S);$t=try{[Text.UTF8Encoding]::new($false,$true).GetString($b)}catch{[Text.Encoding]::Default.GetString($b)};$p=($t -split '#===PS_CODE_BEGIN===\r?\n',2)[1] -split '#===I18N_BEGIN===\r?\n',2;$global:I18nRaw=$p[1];&([scriptblock]::Create($p[0]))"
 exit /b
 #===PS_CODE_BEGIN===
-$env:SCRIPT_PATH = $env:S
+if ([string]::IsNullOrWhiteSpace($env:SCRIPT_PATH) -and $env:S) { $env:SCRIPT_PATH = $env:S }
 $ErrorActionPreference = 'Stop'
 
-$script:AppVersion = '0.11'
+$script:AppVersion = '0.11a'
 $script:RepoUrl    = 'www.github.com/ck-from-hk/sys'
 
 # [H2] 受限語言模式必須在最前面檢查（FullLanguage 之外不可呼叫 .NET 方法與 New-Object）
@@ -269,7 +270,7 @@ function Test-NoReparsePoint {
 }
 
 function Initialize-SecureAdminDir {
-    param([string]$DirPath)
+    param([string]$DirPath, [switch]$AllowUsersRead)
     if (-not (Test-NoReparsePoint $DirPath)) {
         throw "Security alert: ReparsePoint (symlink/junction) detected at '$DirPath'."
     }
@@ -289,22 +290,26 @@ function Initialize-SecureAdminDir {
         $propFlags = [System.Security.AccessControl.PropagationFlags]::None
         $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sidAdmins, 'FullControl', $inhFlags, $propFlags, 'Allow')))
         $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sidSystem, 'FullControl', $inhFlags, $propFlags, 'Allow')))
+        if ($AllowUsersRead) {
+            $sidUsers = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::BuiltinUsersSid, $null)
+            $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sidUsers, 'ReadAndExecute', $inhFlags, $propFlags, 'Allow')))
+        }
         Set-Acl -LiteralPath $DirPath -AclObject $acl -ErrorAction Stop
     } catch {}
 }
 
-$lockAcquired = $false
 try {
     Initialize-SecureAdminDir -DirPath $script:AdminDataRoot
-    Initialize-SecureAdminDir -DirPath $script:AutoBackupDir
+    Initialize-SecureAdminDir -DirPath $script:AutoBackupDir -AllowUsersRead
     if (-not (Test-NoReparsePoint $script:LockFilePath)) {
         throw "Security alert: ReparsePoint detected at '$($script:LockFilePath)'."
     }
-    $script:LockStream = [System.IO.File]::Open($script:LockFilePath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
-    $lockAcquired = $true
-} catch [System.IO.IOException] {
-    [void][System.Windows.Forms.MessageBox]::Show((T 'Boot_MutexMsg'), (T 'Boot_MutexTitle'), 'OK', 'Warning')
-    exit
+    try {
+        $script:LockStream = [System.IO.File]::Open($script:LockFilePath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    } catch [System.IO.IOException] {
+        [void][System.Windows.Forms.MessageBox]::Show((T 'Boot_MutexMsg'), (T 'Boot_MutexTitle'), 'OK', 'Warning')
+        exit
+    }
 } catch {
     try {
         $mutexCreated = $false
@@ -314,7 +319,6 @@ try {
             try { $script:AppMutex.Dispose() } catch {}
             exit
         }
-        $lockAcquired = $true
     } catch {}
 }
 
@@ -465,13 +469,12 @@ function Test-ValidBcdId {
     ))
 }
 
-# [SEC-03] 透過非提權桌面殼層（Explorer COM）開啟 URL，避免瀏覽器繼承管理員權杖
+# [SEC-03] 透過 explorer.exe 委派非提權桌面殼層開啟 URL，避免瀏覽器繼承管理員權杖
 function Open-UrlNonElevated {
     param([string]$Url)
     if ($Url -notmatch '^https://') { return }
     try {
-        $shell = New-Object -ComObject Shell.Application
-        $shell.ShellExecute($Url, '', '', 'open', 1)
+        Start-Process -FilePath $script:ExplorerExe -ArgumentList $Url
         return
     } catch {}
     try {
@@ -1092,7 +1095,7 @@ function New-SideButton {
 
 function New-AutoBackup {
     try {
-        Initialize-SecureAdminDir -DirPath $script:AutoBackupDir
+        Initialize-SecureAdminDir -DirPath $script:AutoBackupDir -AllowUsersRead
         if ($script:IsOffline) {
             if ([string]::IsNullOrWhiteSpace($script:StorePath) -or (-not [System.IO.File]::Exists($script:StorePath))) { return $null }
             $file = Join-Path $script:AutoBackupDir ("bcd_offline_" + (Get-Date -Format 'yyyyMMdd_HHmmss_fff') + ".bcd")
@@ -1129,7 +1132,7 @@ function New-AutoBackup {
 function New-FwStateSnapshot {
     if ($script:IsOffline -or (-not $script:HasUefi)) { return }
     try {
-        Initialize-SecureAdminDir -DirPath $script:AutoBackupDir
+        Initialize-SecureAdminDir -DirPath $script:AutoBackupDir -AllowUsersRead
         $file = Join-Path $script:AutoBackupDir ('fw_state_' + (Get-Date -Format 'yyyyMMdd_HHmmss_fff') + '.txt')
         if (-not (Test-NoReparsePoint $file)) { return }
         $r = Invoke-BcdEdit @('/enum', 'firmware', '/v') -QuietLog
@@ -2346,7 +2349,7 @@ function Test-BitLockerStatus {
     $r = Invoke-NativeExe -FileName $script:ManageBdeExe -Arguments @('-status') -QuietLog
     if ($r.ExitCode -eq 0 -and (-not [string]::IsNullOrWhiteSpace($r.Output))) {
         $statusLines = @($r.Output -split "`r?`n" | Where-Object { $_ -match '(?i)Protection\s*Status|保護狀態|保护状态' })
-        $onLines = @($statusLines | Where-Object { $_ -match '(?i)\bOn\b|已開啟|已开启|保護開啟' })
+        $onLines = @($statusLines | Where-Object { $_ -match '(?i)\bOn\b|已開啟|已开启|保護開啟|已打開|已打开' })
         if ($onLines.Count -gt 0) {
             $script:BlKind = 'BdeOn'; $script:BlCount = $onLines.Count
             return [PSCustomObject]@{ Known = $true; On = $true; Detail = (Format-BlDetail 'BdeOn' $onLines.Count) }
@@ -2553,7 +2556,7 @@ $btnRestoreAuto.Add_Click({
 })
 $btnAutoBakDir.Add_Click({
     try {
-        Initialize-SecureAdminDir -DirPath $script:AutoBackupDir
+        Initialize-SecureAdminDir -DirPath $script:AutoBackupDir -AllowUsersRead
         Start-Process -FilePath $script:ExplorerExe -ArgumentList (Format-CliArg $script:AutoBackupDir)
     } catch { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Top_AutoBakDir'), $_.Exception.Message)) -Title (T 'Common_Error') -Icon Error) }
 })
@@ -2723,7 +2726,10 @@ $btnHideEntry.Add_Click({
     $reasons = @(Get-CurrentBootPathReasons -Id $id -Action 'HideMenu')
     if ($reasons.Count -gt 0) {
         if (-not (Confirm-TripleDanger -ActionLabel (T 'Act_HideMenu') -TargetLabel $name -TargetId $id -Reasons $reasons)) { return }
-        [void](New-AutoBackup)
+        $bakFile = New-AutoBackup
+        if (-not $bakFile) {
+            if ((Show-MsgBox -Text (T 'Msg_HideBakFailAsk') -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
+        }
     } else {
         if ((Show-MsgBox -Text (T 'Msg_HideMenuAsk' @($name)) -Title (T 'Common_Info') -Buttons YesNo -Icon Question -DefaultButton Button2) -ne 'Yes') { return }
     }
@@ -3381,6 +3387,7 @@ Msg_ResOffAsk|Overwrite offline BCD file ({0}) with this backup?\n(Current offli
 Msg_ResOffBakFail|Auto-backup of offline BCD failed. Restore aborted (original file untouched).|覆寫前自動備份離線 BCD 失敗，已中止還原（現有離線檔案未受影響）。|覆盖前自动备份离线 BCD 失败，已中止还原（现有离线文件未受影响）。
 Msg_ResLiveBakFail|Auto-backup of Local System BCD failed (disk full, permission, or file lock). Restore aborted to prevent unrecoverable boot loss!|還原前自動備份「本機系統 BCD」失敗（可能因磁碟空間不足、權限或檔案被鎖定）。為避免覆寫失敗無法復原，已中止還原！|还原前自动备份“本机系统 BCD”失败（可能因磁盘空间不足、权限或文件被锁定）。为避免覆盖失败无法恢复，已中止还原！
 Msg_DelBakFailAsk|Warning: Automatic BCD backup failed before deletion!\nProceeding without a backup means this deletion cannot be undone via auto-restore. Continue anyway?|警告：刪除前自動備份 BCD 失敗！\n若在無備份狀態下繼續刪除，將無法透過自動備份還原。確定仍要繼續刪除嗎？|警告：删除前自动备份 BCD 失败！\n若在无备份状态下继续删除，将无法通过自动备份还原。确定仍要继续删除吗？
+Msg_HideBakFailAsk|Warning: Automatic BCD backup failed before hiding this boot entry!\nProceeding without a backup means you must re-add it manually in Tab 3 if needed. Continue anyway?|警告：隱藏此高風險開機項目前自動備份 BCD 失敗！\n若在無備份狀態下繼續隱藏，日後需自行至分頁 3 手動加回。確定仍要繼續隱藏嗎？|警告：隐藏此高风险启动项目前自动备份 BCD 失败！\n若在无备份状态下继续隐藏，日后需自行至标签页 3 手动加回。确定仍要继续隐藏吗？
 Msg_ResLiveAsk|Overwrite Local System BCD with this backup?\n(Current BCD will be auto-backed up first)\n\nSource: {0}|確定要以備份檔覆寫還原「本機系統 BCD」嗎？\n（還原前將先自動備份目前的 BCD）\n\n來源：{0}|确定要用备份文件覆盖还原“本机系统 BCD”吗？\n（还原前将先自动备份当前的 BCD）\n\n来源：{0}
 Msg_ResSuccess|BCD restore completed!|BCD 還原完成！|BCD 还原完成！
 Msg_RptSuccess|Diagnostic report exported!\n{0}|診斷報告匯出完成！\n{0}|诊断报告导出完成！\n{0}
