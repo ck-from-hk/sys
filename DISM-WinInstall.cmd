@@ -4639,17 +4639,7 @@ goto :eof
 :: Keeps CP 65001 active [avoids conhost screen-clear on DBCS<->UTF-8 chcp switch]
 set "%~1="
 set "_ASK_P=%~2"
-if not "!CP_CHANGED!"=="1" (
-    set /p "%~1=!_ASK_P!"
-    goto :eof
-)
-echo(!_ASK_P!
-set /p "%~1=> "
-goto :eof
-
-:CLEAN_INPUT
-if not defined %~1 goto :eof
-set "%~1=!%~1:"=!"
+set /p "%~1=!_ASK_P!"
 goto :eof
 
 :IS_NUM
