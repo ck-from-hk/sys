@@ -1,3473 +1,5336 @@
 @echo off
-setlocal
-set "S=%~f0"
-set "W=\WindowsPowerShell\v1.0\powershell.exe"
-set "P=%WINDIR%\System32%W%"
-if exist "%WINDIR%\Sysnative%W%" set "P=%WINDIR%\Sysnative%W%"
-start "" "%P%" -NoP -EP Bypass -W Hidden -STA -C "$b=[IO.File]::ReadAllBytes($env:S);$t=try{[Text.UTF8Encoding]::new($false,$true).GetString($b)}catch{[Text.Encoding]::Default.GetString($b)};$p=($t -split '#===PS_CODE_BEGIN===\r?\n',2)[1] -split '#===I18N_BEGIN===\r?\n',2;$global:I18nRaw=$p[1];&([scriptblock]::Create($p[0]))"
-exit /b
-#===PS_CODE_BEGIN===
-if ([string]::IsNullOrWhiteSpace($env:SCRIPT_PATH) -and $env:S) { $env:SCRIPT_PATH = $env:S }
-$ErrorActionPreference = 'Stop'
+rem ============================================================================
+rem  BCD / UEFI Boot Menu Editor [WinPE Console Edition 0.11a v2]
+rem  Project : www.github.com/ck-from-hk/sys
+rem  Target  : WinPE / WinRE / Windows Admin CMD (Zero PowerShell / .NET / WMIC)
+rem  Encoding: 100% Pure ASCII (No BOM), Windows Line Endings (CRLF)
+rem ============================================================================
+setlocal EnableExtensions EnableDelayedExpansion
 
-$script:AppVersion = '0.11a'
-$script:RepoUrl    = 'www.github.com/ck-from-hk/sys'
+set "APP_VER=0.11a v2"
+set "REPO_URL=www.github.com/ck-from-hk/sys"
 
-# [H2] 受限語言模式必須在最前面檢查（FullLanguage 之外不可呼叫 .NET 方法與 New-Object）
-if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
-    $msg = "System policy restricts PowerShell language mode (current: $($ExecutionContext.SessionState.LanguageMode)), preventing the GUI from loading.`r`nPlease open Command Prompt (CMD) as Administrator and use bcdedit directly.`r`n`r`n系統原則限制了 PowerShell 執行模式（目前為：$($ExecutionContext.SessionState.LanguageMode)），無法載入圖形介面。請改以系統管理員身分開啟命令提示字元 (CMD) 直接使用 bcdedit 指令。"
-    $logFile = Join-Path $env:TEMP 'BCD_GUI_error.log'
-    try {
-        Add-Content -Path $logFile -Value ("$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')`r`n$msg`r`n================")
-        Start-Process -FilePath 'notepad.exe' -ArgumentList $logFile
-    } catch {}
-    exit 1
-}
+rem --- Resolve native system executables (Sysnative priority for 32-bit hosts) ---
+call :ResolveSysExe bcdedit.exe BCDEDIT
+call :ResolveSysExe diskpart.exe DISKPART
+call :ResolveSysExe bcdboot.exe BCDBOOT
+call :ResolveSysExe wpeutil.exe WPEUTIL
+call :ResolveSysExe shutdown.exe SHUTDOWN
+call :ResolveSysExe manage-bde.exe MANAGEBDE
+call :ResolveSysExe findstr.exe FINDSTR
+call :ResolveSysExe reg.exe REGEXE
+call :ResolveSysExe mountvol.exe MOUNTVOL
+call :ResolveSysExe more.com MORECOM
 
-# ===== 早期語系偵測與 I18N 載入 =====
-$script:LangRegPath = 'HKCU:\Software\BCD_UEFI_Editor'
-$script:Lang = 'en'
-$script:I18n = @{ en = @{}; tc = @{}; sc = @{} }
-
-function Initialize-I18n {
-    if (-not [string]::IsNullOrWhiteSpace($global:I18nRaw)) {
-        foreach ($rawLine in ($global:I18nRaw -split "`r?`n")) {
-            $ln = $rawLine.Trim()
-            if ([string]::IsNullOrWhiteSpace($ln) -or $ln.StartsWith('#')) { continue }
-            $parts = $ln -split '\|', 4
-            if ($parts.Count -lt 2) { continue }
-            $k = $parts[0].Trim()
-            if ([string]::IsNullOrWhiteSpace($k)) { continue }
-            $vEn = $parts[1] -replace '\\n', "`r`n"
-            $vTc = if ($parts.Count -ge 3 -and $parts[2] -ne '') { $parts[2] -replace '\\n', "`r`n" } else { $vEn }
-            $vSc = if ($parts.Count -ge 4 -and $parts[3] -ne '') { $parts[3] -replace '\\n', "`r`n" } else { $vEn }
-            $script:I18n['en'][$k] = $vEn
-            $script:I18n['tc'][$k] = $vTc
-            $script:I18n['sc'][$k] = $vSc
-        }
-    }
-
-    $saved = ''
-    try {
-        if (Test-Path -LiteralPath $script:LangRegPath) {
-            $saved = [string](Get-ItemProperty -Path $script:LangRegPath -Name 'Lang' -ErrorAction SilentlyContinue).Lang
-        }
-    } catch {}
-    if ($saved -in @('en', 'tc', 'sc')) {
-        $script:Lang = $saved
-        return
-    }
-
-    $uiName = ''
-    try { $uiName = [System.Globalization.CultureInfo]::CurrentUICulture.Name } catch {}
-    if ($uiName -match '(?i)^zh-(TW|HK|MO|Hant)') {
-        $script:Lang = 'tc'
-    } elseif ($uiName -match '(?i)^zh-(CN|SG|Hans)') {
-        $script:Lang = 'sc'
-    } else {
-        $script:Lang = 'en'
-    }
-}
-
-function T {
-    param([string]$Key, [object[]]$FmtArgs = $null)
-    $val = $null
-    if ($script:I18n.ContainsKey($script:Lang) -and $script:I18n[$script:Lang].ContainsKey($Key)) {
-        $val = $script:I18n[$script:Lang][$Key]
-    } elseif ($script:I18n['en'].ContainsKey($Key)) {
-        $val = $script:I18n['en'][$Key]
-    } else {
-        $val = "[$Key]"
-    }
-    if ($null -ne $FmtArgs -and $FmtArgs.Count -gt 0) {
-        $ms = [regex]::Matches($val, '\{(\d+)\}')
-        if ($ms.Count -gt 0) {
-            $sb = New-Object System.Text.StringBuilder
-            $pos = 0
-            foreach ($m in $ms) {
-                if ($m.Index -gt $pos) { [void]$sb.Append($val.Substring($pos, $m.Index - $pos)) }
-                $idx = [int]$m.Groups[1].Value
-                if ($idx -ge 0 -and $idx -lt $FmtArgs.Count) {
-                    if ($null -ne $FmtArgs[$idx]) { [void]$sb.Append([string]$FmtArgs[$idx]) }
-                } else {
-                    [void]$sb.Append($m.Value)
-                }
-                $pos = $m.Index + $m.Length
-            }
-            if ($pos -lt $val.Length) { [void]$sb.Append($val.Substring($pos)) }
-            return $sb.ToString()
-        }
-    }
-    return $val
-}
-
-function Save-LangPref {
-    param([string]$LangCode)
-    try {
-        if (-not (Test-Path -LiteralPath $script:LangRegPath)) {
-            New-Item -Path $script:LangRegPath -Force | Out-Null
-        }
-        Set-ItemProperty -Path $script:LangRegPath -Name 'Lang' -Value $LangCode -Force
-    } catch {}
-}
-
-function Get-UiFontName {
-    switch ($script:Lang) {
-        'tc' { return 'Microsoft JhengHei UI' }
-        'sc' { return 'Microsoft YaHei UI' }
-        default { return 'Segoe UI' }
-    }
-}
-
-function Get-FileSha256Hex {
-    param([string]$FilePath)
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    try {
-        $bytes = [System.IO.File]::ReadAllBytes($FilePath)
-        $hash  = $sha.ComputeHash($bytes)
-        return ([System.BitConverter]::ToString($hash) -replace '-', '').ToLowerInvariant()
-    } finally {
-        $sha.Dispose()
-    }
-}
-
-Initialize-I18n
-
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-[System.Windows.Forms.Application]::EnableVisualStyles()
-
-if ($script:I18n['en'].Count -eq 0) {
-    $mk = '#===I18N' + '_BEGIN==='
-    [void][System.Windows.Forms.MessageBox]::Show(
-        "Missing language table ($mk).`r`nPlease append the $mk dictionary block to the end of this .cmd file and run again.`r`n`r`n找不到三語資料表 ($mk)，請將完整三語資料表接貼於本檔案最尾端後重新執行。",
-        'I18N Data Missing',
-        'OK',
-        'Error'
-    )
-    exit 1
-}
-
-try {
-    [System.Windows.Forms.Application]::SetUnhandledExceptionMode([System.Windows.Forms.UnhandledExceptionMode]::CatchException)
-    [System.Windows.Forms.Application]::add_ThreadException({
-        param($s, $e)
-        try {
-            Add-Log ("[UI Error] " + $e.Exception.Message)
-            [void][System.Windows.Forms.MessageBox]::Show((T 'Boot_UiErrMsg' @($e.Exception.ToString())), (T 'Boot_UiErrTitle'), 'OK', 'Error')
-        } catch {}
-    })
-} catch {}
-
-if ([Environment]::OSVersion.Version.Major -lt 10) {
-    [void][System.Windows.Forms.MessageBox]::Show((T 'Boot_OsWarnMsg'), (T 'Boot_OsWarnTitle'), 'OK', 'Warning')
-}
-
-# [SEC-01 + M6 + M10] 自動請求系統管理員權限（附 SHA-256 防 TOCTOU 竄改驗證 + 網路暫存檔自動清理）
-$principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
-if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    try {
-        if ([string]::IsNullOrWhiteSpace($env:SCRIPT_PATH) -or -not [System.IO.File]::Exists($env:SCRIPT_PATH)) {
-            throw (T 'Boot_NoPath' @($env:SCRIPT_PATH))
-        }
-        $targetPath = $env:SCRIPT_PATH
-        $isTempCopy = $false
-        $isNet = $targetPath.StartsWith('\\')
-        if (-not $isNet -and $targetPath.Length -ge 2 -and $targetPath[1] -eq ':') {
-            try {
-                $di = New-Object System.IO.DriveInfo($targetPath.Substring(0, 1))
-                if ($di.DriveType -eq [System.IO.DriveType]::Network) { $isNet = $true }
-            } catch {}
-        }
-        if ($isNet) {
-            $tmpBat = Join-Path $env:TEMP ("BCD_GUI_" + [Guid]::NewGuid().ToString('N') + ".cmd")
-            Copy-Item -LiteralPath $targetPath -Destination $tmpBat -Force
-            $targetPath = $tmpBat
-            $isTempCopy = $true
-        }
-
-        $expectedHash = Get-FileSha256Hex -FilePath $targetPath
-
-        $psExe = Join-Path $PSHOME 'powershell.exe'
-        if (-not [System.IO.File]::Exists($psExe)) {
-            $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-        }
-        $escapedPath = $targetPath -replace "'", "''"
-        $cleanupFlag = if ($isTempCopy) { '$true' } else { '$false' }
-        $bootTemplate = @'
-$env:SCRIPT_PATH = '__PATH__'
-$expectedHash = '__HASH__'
-$cleanupTemp = __CLEANUP__
-try {
-    $m1 = '#===PS_CODE' + '_BEGIN==='
-    $m2 = '#===I18N' + '_BEGIN==='
-    $b = [IO.File]::ReadAllBytes($env:SCRIPT_PATH)
-    $sha = [Security.Cryptography.SHA256]::Create()
-    try {
-        $actualHash = ([BitConverter]::ToString($sha.ComputeHash($b)) -replace '-', '').ToLowerInvariant()
-    } finally {
-        $sha.Dispose()
-    }
-    if ($actualHash -ne $expectedHash) {
-        throw "Script integrity verification failed (SHA-256 mismatch). Possible tampering detected during elevation.`r`n腳本完整性驗證失敗（SHA-256 不符），提權過程中檔案可能遭到修改。"
-    }
-    if ($cleanupTemp) {
-        try { Remove-Item -LiteralPath $env:SCRIPT_PATH -Force -ErrorAction SilentlyContinue } catch {}
-    }
-    if ($b.Length -ge 3 -and $b[0] -eq 239 -and $b[1] -eq 187 -and $b[2] -eq 191) {
-        $t = [Text.Encoding]::UTF8.GetString($b, 3, $b.Length - 3)
-    } elseif ($b.Length -ge 2 -and $b[0] -eq 255 -and $b[1] -eq 254) {
-        $t = [Text.Encoding]::Unicode.GetString($b, 2, $b.Length - 2)
-    } else {
-        try { $t = (New-Object Text.UTF8Encoding($false, $true)).GetString($b) } catch { $t = [Text.Encoding]::Default.GetString($b) }
-    }
-    $c = $t -split ('(?m)^' + [regex]::Escape($m1) + '\r?$'), 2
-    if ($c.Count -lt 2) { throw 'PowerShell code marker not found' }
-    $p = $c[1] -split ('(?m)^' + [regex]::Escape($m2) + '\r?$'), 2
-    $global:I18nRaw = if ($p.Count -ge 2) { $p[1] } else { '' }
-    & ([scriptblock]::Create($p[0]))
-} catch {
-    if ($cleanupTemp -and $env:SCRIPT_PATH) {
-        try { Remove-Item -LiteralPath $env:SCRIPT_PATH -Force -ErrorAction SilentlyContinue } catch {}
-    }
-    $err = $_.Exception.ToString()
-    $hint = 'If your PC enforces AppLocker/WDAC (ConstrainedLanguage), please run bcdedit directly in an elevated CMD.' + "`r`n" + '若系統受原則限制（ConstrainedLanguage），請改用系統管理員 CMD 執行 bcdedit。'
-    $fullMsg = $hint + "`r`n`r`n" + $err
-    try { [IO.File]::AppendAllText((Join-Path $env:TEMP 'BCD_GUI_error.log'), ([DateTime]::Now.ToString('yyyy-MM-dd HH:mm:ss') + "`r`n" + $fullMsg + "`r`n================`r`n")) } catch {}
-    Add-Type -AssemblyName System.Windows.Forms
-    [void][System.Windows.Forms.MessageBox]::Show($fullMsg, 'BCD_GUI Startup Failed', 'OK', 'Error')
-}
-'@
-        $bootCode = $bootTemplate.Replace('__PATH__', $escapedPath).Replace('__HASH__', $expectedHash).Replace('__CLEANUP__', $cleanupFlag)
-        $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($bootCode))
-        Start-Process -FilePath $psExe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-STA', '-EncodedCommand', $enc) -Verb RunAs -WindowStyle Hidden
-    } catch {
-        if ($isTempCopy -and $targetPath -and [System.IO.File]::Exists($targetPath)) {
-            try { Remove-Item -LiteralPath $targetPath -Force -ErrorAction SilentlyContinue } catch {}
-        }
-        [void][System.Windows.Forms.MessageBox]::Show((T 'Boot_AdminMsg' @($_.Exception.Message)), (T 'Boot_AdminTitle'), 'OK', 'Warning')
-    }
-    exit
-}
-
-# [SEC-02 + SEC-08 + L3] 管理員專用資料夾初始化（ACL 鎖定 + ReparsePoint 防符號連結劫持）與獨占檔案鎖
-$script:AdminDataRoot = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'BCD_UEFI_Editor'
-$script:AutoBackupDir = Join-Path $script:AdminDataRoot 'AutoBackup'
-$script:LockFilePath  = Join-Path $script:AdminDataRoot '.instance.lock'
-$script:LockStream    = $null
-$script:AppMutex      = $null
-
-function Test-NoReparsePoint {
-    param([string]$TargetPath)
-    if ([string]::IsNullOrWhiteSpace($TargetPath)) { return $false }
-    try {
-        if (-not (Test-Path -LiteralPath $TargetPath)) { return $true }
-        $item = Get-Item -LiteralPath $TargetPath -Force -ErrorAction Stop
-        return (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0)
-    } catch {
-        return $false
-    }
-}
-
-function Initialize-SecureAdminDir {
-    param([string]$DirPath, [switch]$AllowUsersRead)
-    if (-not (Test-NoReparsePoint $DirPath)) {
-        throw "Security alert: ReparsePoint (symlink/junction) detected at '$DirPath'."
-    }
-    if (-not [System.IO.Directory]::Exists($DirPath)) {
-        [void][System.IO.Directory]::CreateDirectory($DirPath)
-    }
-    if (-not (Test-NoReparsePoint $DirPath)) {
-        throw "Security alert: ReparsePoint (symlink/junction) detected after creating '$DirPath'."
-    }
-    try {
-        $acl = Get-Acl -LiteralPath $DirPath -ErrorAction Stop
-        $acl.SetAccessRuleProtection($true, $false)
-        foreach ($rule in @($acl.Access)) { [void]$acl.RemoveAccessRule($rule) }
-        $sidAdmins = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
-        $sidSystem = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
-        $inhFlags  = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
-        $propFlags = [System.Security.AccessControl.PropagationFlags]::None
-        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sidAdmins, 'FullControl', $inhFlags, $propFlags, 'Allow')))
-        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sidSystem, 'FullControl', $inhFlags, $propFlags, 'Allow')))
-        if ($AllowUsersRead) {
-            $sidUsers = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::BuiltinUsersSid, $null)
-            $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sidUsers, 'ReadAndExecute', $inhFlags, $propFlags, 'Allow')))
-        }
-        Set-Acl -LiteralPath $DirPath -AclObject $acl -ErrorAction Stop
-    } catch {}
-}
-
-try {
-    Initialize-SecureAdminDir -DirPath $script:AdminDataRoot
-    Initialize-SecureAdminDir -DirPath $script:AutoBackupDir -AllowUsersRead
-    if (-not (Test-NoReparsePoint $script:LockFilePath)) {
-        throw "Security alert: ReparsePoint detected at '$($script:LockFilePath)'."
-    }
-    try {
-        $script:LockStream = [System.IO.File]::Open($script:LockFilePath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
-    } catch [System.IO.IOException] {
-        [void][System.Windows.Forms.MessageBox]::Show((T 'Boot_MutexMsg'), (T 'Boot_MutexTitle'), 'OK', 'Warning')
-        exit
-    }
-} catch {
-    try {
-        $mutexCreated = $false
-        $script:AppMutex = New-Object System.Threading.Mutex($true, 'Local\BCD_GUI_SingleInstance_Admin', [ref]$mutexCreated)
-        if (-not $mutexCreated) {
-            [void][System.Windows.Forms.MessageBox]::Show((T 'Boot_MutexMsg'), (T 'Boot_MutexTitle'), 'OK', 'Warning')
-            try { $script:AppMutex.Dispose() } catch {}
-            exit
-        }
-    } catch {}
-}
-
-try {
-
-# ===== 編碼與 UTF-8 控制台初始化 =====
-$script:RealOemCp = 0
-try {
-    $regCp = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Nls\CodePage' -Name 'OEMCP' -ErrorAction Stop).OEMCP
-    [void][int]::TryParse([string]$regCp, [ref]$script:RealOemCp)
-} catch {}
-if ($script:RealOemCp -le 0) { try { $script:RealOemCp = [Console]::OutputEncoding.CodePage } catch {} }
-if ($script:RealOemCp -le 0) { try { $script:RealOemCp = [System.Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage } catch {} }
-$script:OemEncoding = $null
-try { if ($script:RealOemCp -gt 0) { $script:OemEncoding = [System.Text.Encoding]::GetEncoding($script:RealOemCp) } } catch {}
-if ($null -eq $script:OemEncoding) { $script:OemEncoding = [System.Text.Encoding]::Default }
-$script:Utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
-
-$script:UseUtf8Console = $false
-try {
-    [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
-    if ([Console]::OutputEncoding.CodePage -eq 65001) { $script:UseUtf8Console = $true }
-} catch {}
-
-# ===== 全域狀態 =====
-$script:Entries         = @{}
-$script:EntryList       = New-Object System.Collections.ArrayList
-$script:MenuOrder       = New-Object System.Collections.ArrayList
-$script:FwOrder         = New-Object System.Collections.ArrayList
-$script:SavedMenuOrder  = @()
-$script:SavedFwOrder    = @()
-$script:DriveDiskMap    = @{}
-$script:DiagCache       = @{}
-$script:WinReRefIds     = @{}
-$script:HibernateRefIds = @{}
-$script:BootMgrId       = '{9dea862c-5cdd-4e70-acc1-f32b344d4795}'
-$script:FwBootMgrId     = '{a5a30fa2-3d06-4e9f-b5f4-a01df9d1fcba}'
-$script:RamdiskOptId    = '{ae5534e0-a924-466c-b836-758539a3ee3a}'
-$script:BootMgrDevice   = ''
-$script:BootMgrLocale   = ''
-$script:CurrentId       = ''
-$script:DefaultId       = ''
-$script:BootSeqId       = ''
-$script:FwBootSeqId     = ''
-$script:Timeout         = 30
-$script:TimeoutInfinite = $false
-$script:DispBootMenu    = $false
-$script:HasUefi         = $false
-$script:OrderDirty      = $false
-$script:FwOrderDirty    = $false
-$script:GlobalDirty     = $false
-$script:OsAdvDirty      = $false
-$script:LastOsTargetId  = ''
-$script:IsOffline       = $false
-$script:StorePath       = ''
-$script:IsUiLoading     = $false
-$script:BitLockerOn     = $false
-$script:BlKind          = 'Unknown'
-$script:BlCount         = 0
-
-# [SEC-04] 核心系統結構物件（含 {ramdiskoptions}，避免誤刪破壞 WinRE / WIM 開機）
-$script:ProtectedIds = @(
-    '{9dea862c-5cdd-4e70-acc1-f32b344d4795}', # bootmgr
-    '{a5a30fa2-3d06-4e9f-b5f4-a01df9d1fcba}', # fwbootmgr
-    '{7ea2e1ac-2e61-4728-aaa3-896d9d0a9f0e}', # globalsettings
-    '{6efb52bf-1766-41db-a6b3-0ee5eff72bd7}', # bootloadersettings
-    '{1afa9c49-16ab-4a5c-901b-212802da9460}', # resumeloadersettings
-    '{4636856e-540f-4170-a130-a84776f4c654}', # dbgsettings
-    '{0ce4991b-e6b3-4b16-b23c-5e0d9250e5d9}', # emssettings
-    '{5189b25c-5558-4bf2-bca4-289b11bd29e2}', # badmemory
-    '{7ff607e0-4395-11db-b0de-0800200c9a66}', # hypervisorsettings
-    '{b2721d73-1db4-4c62-bf78-c548a880142d}', # memdiag
-    '{ae5534e0-a924-466c-b836-758539a3ee3a}'  # ramdiskoptions
+if not exist "!BCDEDIT!" (
+    echo [FATAL] bcdedit.exe was not found on this system.
+    pause
+    exit /b 1
 )
 
-$script:NonRenameableIds = @(
-    '{7ea2e1ac-2e61-4728-aaa3-896d9d0a9f0e}',
-    '{6efb52bf-1766-41db-a6b3-0ee5eff72bd7}',
-    '{1afa9c49-16ab-4a5c-901b-212802da9460}',
-    '{4636856e-540f-4170-a130-a84776f4c654}',
-    '{0ce4991b-e6b3-4b16-b23c-5e0d9250e5d9}',
-    '{5189b25c-5558-4bf2-bca4-289b11bd29e2}',
-    '{7ff607e0-4395-11db-b0de-0800200c9a66}',
-    '{ae5534e0-a924-466c-b836-758539a3ee3a}'
+rem --- Detect architecture default EFI path (for Ventoy auto-detection) ---
+set "ARCH_EFI=\EFI\BOOT\BOOTX64.EFI"
+if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" set "ARCH_EFI=\EFI\BOOT\BOOTAA64.EFI"
+if /i "%PROCESSOR_ARCHITEW6432%"=="ARM64" set "ARCH_EFI=\EFI\BOOT\BOOTAA64.EFI"
+if /i "%PROCESSOR_ARCHITECTURE%"=="x86" if not defined PROCESSOR_ARCHITEW6432 set "ARCH_EFI=\EFI\BOOT\BOOTIA32.EFI"
+
+rem --- Detect WinPE environment & firmware mode (UEFI vs Legacy BIOS) ---
+set "IS_WINPE=0"
+"!REGEXE!" query "HKLM\SYSTEM\CurrentControlSet\Control\MiniNT" >nul 2>&1
+if not errorlevel 1 set "IS_WINPE=1"
+
+set "IS_UEFI=0"
+set "FW_MODE_TXT=Legacy BIOS"
+"!REGEXE!" query "HKLM\SYSTEM\CurrentControlSet\Control\PEFirmwareType" /v PEFirmwareType >nul 2>&1
+if not errorlevel 1 (
+    for /f "usebackq tokens=3" %%A in (`""!REGEXE!" query "HKLM\SYSTEM\CurrentControlSet\Control\PEFirmwareType" /v PEFirmwareType 2^>nul"`) do (
+        if /i "%%A"=="0x2" (
+            set "IS_UEFI=1"
+            set "FW_MODE_TXT=UEFI"
+        )
+    )
+)
+if "!IS_UEFI!"=="0" (
+    "!BCDEDIT!" /enum {fwbootmgr} >nul 2>&1
+    if not errorlevel 1 (
+        set "IS_UEFI=1"
+        set "FW_MODE_TXT=UEFI"
+    )
 )
 
-function Get-SystemExePath {
-    param([string]$ExeName)
-    $sysDir = if ([Environment]::Is64BitOperatingSystem -and (-not [Environment]::Is64BitProcess)) {
-        Join-Path $env:SystemRoot 'Sysnative'
-    } else {
-        Join-Path $env:SystemRoot 'System32'
-    }
-    $full = Join-Path $sysDir $ExeName
-    if ([System.IO.File]::Exists($full)) { return $full }
-    return $ExeName
-}
-
-$script:BcdEditExe   = Get-SystemExePath 'bcdedit.exe'
-$script:ShutdownExe  = Get-SystemExePath 'shutdown.exe'
-$script:ManageBdeExe = Get-SystemExePath 'manage-bde.exe'
-$script:ExplorerExe  = Join-Path $env:SystemRoot 'explorer.exe'
-
-# ===== 工具函式 =====
-function Add-Log {
-    param([string]$Message)
-    $ts = Get-Date -Format 'HH:mm:ss'
-    $line = "[$ts] $Message`r`n"
-    if ($null -ne $script:txtLog -and -not $script:txtLog.IsDisposed) {
-        $script:txtLog.AppendText($line)
-    }
-}
-
-function Show-MsgBox {
-    param(
-        [string]$Text,
-        [string]$Title = '',
-        [System.Windows.Forms.MessageBoxButtons]$Buttons = [System.Windows.Forms.MessageBoxButtons]::OK,
-        [System.Windows.Forms.MessageBoxIcon]$Icon = [System.Windows.Forms.MessageBoxIcon]::Information,
-        [System.Windows.Forms.MessageBoxDefaultButton]$DefaultButton = [System.Windows.Forms.MessageBoxDefaultButton]::Button1
+rem --- Require Administrator privileges if running on full Windows ---
+if "!IS_WINPE!"=="0" (
+    fltmc >nul 2>&1
+    if errorlevel 1 (
+        echo [ERROR] Administrator privileges are required.
+        echo         Please right-click this .cmd file and select "Run as administrator".
+        pause
+        exit /b 1
     )
-    if ([string]::IsNullOrEmpty($Title)) { $Title = T 'Common_Info' }
-    if ($null -ne $form -and (-not $form.IsDisposed) -and $form.Visible) {
-        return [System.Windows.Forms.MessageBox]::Show($form, $Text, $Title, $Buttons, $Icon, $DefaultButton)
-    }
-    return [System.Windows.Forms.MessageBox]::Show($Text, $Title, $Buttons, $Icon, $DefaultButton)
-}
+)
 
-function Format-CliArg {
-    param([string]$Arg)
-    if ([string]::IsNullOrEmpty($Arg)) { return '""' }
-    if ($Arg -match '[\s"]') {
-        $escaped = ($Arg -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1'
-        return "`"$escaped`""
-    }
-    return $Arg
-}
-
-# [SEC-06] 嚴格 BCD 識別碼白名單驗證（標準 36 碼 UUID 或已知官方別名）
-function Test-ValidBcdId {
-    param([string]$Id)
-    if ([string]::IsNullOrWhiteSpace($Id)) { return $false }
-    if ($Id -match '^\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}$') { return $true }
-    return ($Id.ToLowerInvariant() -in @(
-        '{bootmgr}', '{fwbootmgr}', '{current}', '{default}', '{memdiag}',
-        '{globalsettings}', '{bootloadersettings}', '{resumeloadersettings}',
-        '{dbgsettings}', '{emssettings}', '{badmemory}', '{hypervisorsettings}', '{ramdiskoptions}'
-    ))
-}
-
-# [SEC-03] 透過 explorer.exe 委派非提權桌面殼層開啟 URL，避免瀏覽器繼承管理員權杖
-function Open-UrlNonElevated {
-    param([string]$Url)
-    if ($Url -notmatch '^https://') { return }
-    try {
-        Start-Process -FilePath $script:ExplorerExe -ArgumentList $Url
-        return
-    } catch {}
-    try {
-        [System.Windows.Forms.Clipboard]::SetText($Url)
-        Update-Status (T 'St_UrlCopied' @($Url))
-    } catch {}
-}
-
-function Decode-NativeBytes {
-    param([byte[]]$Bytes)
-    if ($null -eq $Bytes -or $Bytes.Length -eq 0) { return '' }
-    $offset = 0
-    if ($Bytes.Length -ge 3 -and $Bytes[0] -eq 239 -and $Bytes[1] -eq 187 -and $Bytes[2] -eq 191) { $offset = 3 }
-    if ($script:UseUtf8Console -or $script:RealOemCp -eq 65001 -or $offset -eq 3) {
-        try { return $script:Utf8Strict.GetString($Bytes, $offset, $Bytes.Length - $offset) } catch {}
-    }
-    return $script:OemEncoding.GetString($Bytes)
-}
-
-function Invoke-NativeExe {
-    param(
-        [string]$FileName,
-        [string[]]$Arguments,
-        [switch]$QuietLog,
-        [int]$TimeoutMs = 15000
+rem --- Create unique temporary working directory with %TEMP% fallback ---
+set "TMP_BASE=%TEMP%"
+if not defined TMP_BASE set "TMP_BASE=X:\Windows\Temp"
+if not exist "!TMP_BASE!" (
+    if exist "X:\Windows\Temp" (
+        set "TMP_BASE=X:\Windows\Temp"
+    ) else (
+        set "TMP_BASE=%SystemRoot%\Temp"
     )
-    $argStr = if ($null -ne $Arguments) { (($Arguments | ForEach-Object { Format-CliArg $_ }) -join ' ') } else { '' }
-    $stdOut = ''; $stdErr = ''; $code = -1
-    $dispName = [System.IO.Path]::GetFileName($FileName)
-    $p = $null
-    $msOut = New-Object System.IO.MemoryStream
-    $msErr = New-Object System.IO.MemoryStream
-    try {
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = $FileName
-        $psi.Arguments = $argStr
-        $psi.UseShellExecute = $false
-        # 註：UTF-8 主控台下必須設為 $false 讓子程序繼承 65001 字碼頁，否則 bcdedit 中文會退回 OEM 變問號
-        $psi.CreateNoWindow = (-not $script:UseUtf8Console)
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $true
-
-        $p = New-Object System.Diagnostics.Process
-        $p.StartInfo = $psi
-        [void]$p.Start()
-        $outTask = $p.StandardOutput.BaseStream.CopyToAsync($msOut)
-        $errTask = $p.StandardError.BaseStream.CopyToAsync($msErr)
-        if (-not $p.WaitForExit($TimeoutMs)) {
-            try { $p.Kill() } catch {}
-            try { [void]$outTask.Wait(1000); [void]$errTask.Wait(1000) } catch {}
-            $stdErr = "Timeout executing $dispName (> $([int]($TimeoutMs / 1000))s)."
-            $code = -2
-        } else {
-            [void]$outTask.Wait()
-            [void]$errTask.Wait()
-            $stdOut = Decode-NativeBytes $msOut.ToArray()
-            $stdErr = Decode-NativeBytes $msErr.ToArray()
-            $code = $p.ExitCode
-        }
-    } catch {
-        $stdErr = "Failed to run $FileName : $($_.Exception.Message)"
-        $code = -1
-    } finally {
-        if ($null -ne $p) { try { $p.Dispose() } catch {} }
-        try { $msOut.Dispose() } catch {}
-        try { $msErr.Dispose() } catch {}
-    }
-
-    $combined = ($stdOut.Trim() + $(if ($stdErr.Trim()) { "`r`n" + $stdErr.Trim() } else { '' })).Trim()
-    if ($QuietLog) {
-        $stText = if ($code -eq 0) { 'OK' } else { "ExitCode=$code" }
-        Add-Log "[Query] $dispName $argStr -> $stText"
-    } else {
-        Add-Log "[Exec] $dispName $argStr`r`n  => ExitCode=$code$(if ($combined) { "`r`n  " + ($combined -replace "`r?`n", "`r`n  ") } else { '' })"
-    }
-    return [PSCustomObject]@{ ExitCode = $code; Output = $combined; Command = "$dispName $argStr" }
-}
-
-function Invoke-BcdEdit {
-    param([string[]]$Arguments, [switch]$QuietLog, [switch]$SkipStore, [int]$TimeoutMs = 15000)
-    $finalArgs = New-Object System.Collections.ArrayList
-    if ($script:IsOffline -and (-not $SkipStore) -and (-not [string]::IsNullOrWhiteSpace($script:StorePath))) {
-        [void]$finalArgs.Add('/store')
-        [void]$finalArgs.Add($script:StorePath)
-    }
-    foreach ($a in $Arguments) { [void]$finalArgs.Add($a) }
-    return (Invoke-NativeExe -FileName $script:BcdEditExe -Arguments @($finalArgs.ToArray()) -QuietLog:$QuietLog -TimeoutMs $TimeoutMs)
-}
-
-function Get-PropValues {
-    param($Props, [string[]]$Names)
-    foreach ($n in $Names) {
-        foreach ($k in $Props.Keys) { if ($k -ieq $n) { return @($Props[$k]) } }
-    }
-    foreach ($n in $Names) {
-        if ($n -match '^[A-Za-z0-9_]+$') { continue }
-        foreach ($k in $Props.Keys) { if ($k -like "$n*") { return @($Props[$k]) } }
-    }
-    return @()
-}
-
-function Get-PropFirst {
-    param($Props, [string[]]$Names)
-    $vals = @(Get-PropValues -Props $Props -Names $Names)
-    if ($vals.Count -gt 0) { return [string]$vals[0] }
-    return ''
-}
-
-function Test-BcdBoolTrue {
-    param([string]$Val)
-    if ([string]::IsNullOrWhiteSpace($Val)) { return $false }
-    return ($Val.Trim().ToLower() -in @('yes', 'on', 'true', '1', '是'))
-}
-
-function Test-SameFilePath {
-    param([string]$PathA, [string]$PathB)
-    if ([string]::IsNullOrWhiteSpace($PathA) -or [string]::IsNullOrWhiteSpace($PathB)) { return $false }
-    try { return ([System.IO.Path]::GetFullPath($PathA) -ieq [System.IO.Path]::GetFullPath($PathB)) } catch { return ($PathA -ieq $PathB) }
-}
-
-function Get-EntryDisplayName {
-    param($Entry)
-    if ($null -eq $Entry) { return (T 'Tag_NoName') }
-    if ([string]::IsNullOrWhiteSpace($Entry.Description)) { return (T 'Tag_NoName') }
-    return [string]$Entry.Description
-}
-
-# 直接繫結 WMI ManagementObject 讀取原生 UTF-16 description/locale 及語系無關的核心結構屬性
-function Get-BcdWmiMetaMap {
-    $map = @{}
-    if ($script:IsOffline) { return $map }
-    $store = $null
-    try {
-        $store = [wmi]"root\WMI:BcdStore.FilePath=''"
-        $enumRes = $store.EnumerateObjects([uint32]0)
-        if (-not $enumRes.ReturnValue -or $null -eq $enumRes.Objects) { return $map }
-        foreach ($o in $enumRes.Objects) {
-            $rawId = [string]$o.Id
-            if (-not (Test-ValidBcdId $rawId)) { continue }
-            $oid = $rawId.ToLowerInvariant()
-            $bcdObj = $null
-            try {
-                $safeId = $rawId -replace "'", "''"
-                $bcdObj = [wmi]"root\WMI:BcdObject.Id='$safeId',StoreFilePath=''"
-                $descStr = $null; $locStr = $null; $ordArr = $null; $defStr = $null; $toVal = $null; $dbmVal = $null
-                try {
-                    $elDesc = $bcdObj.GetElement([uint32]0x12000004) # BcdLibraryString_Description
-                    if ($elDesc.ReturnValue -and $null -ne $elDesc.Element -and $null -ne $elDesc.Element.String) {
-                        $descStr = [string]$elDesc.Element.String
-                    }
-                } catch {}
-                try {
-                    $elLoc = $bcdObj.GetElement([uint32]0x12000005) # BcdLibraryString_PreferredLocale
-                    if ($elLoc.ReturnValue -and $null -ne $elLoc.Element -and $null -ne $elLoc.Element.String) {
-                        $locStr = [string]$elLoc.Element.String
-                    }
-                } catch {}
-
-                if ($oid -eq $script:BootMgrId -or $oid -eq $script:FwBootMgrId) {
-                    try {
-                        $elOrd = $bcdObj.GetElement([uint32]0x24000001) # DisplayOrder
-                        if ($elOrd.ReturnValue -and $null -ne $elOrd.Element -and $null -ne $elOrd.Element.Ids) {
-                            $ordArr = @($elOrd.Element.Ids | ForEach-Object { ([string]$_).ToLowerInvariant() } | Where-Object { Test-ValidBcdId $_ })
-                        }
-                    } catch {}
-                    if ($oid -eq $script:BootMgrId) {
-                        try {
-                            $elDef = $bcdObj.GetElement([uint32]0x23000003) # DefaultObject
-                            if ($elDef.ReturnValue -and $null -ne $elDef.Element -and $null -ne $elDef.Element.Id) {
-                                $candDef = ([string]$elDef.Element.Id).ToLowerInvariant()
-                                if (Test-ValidBcdId $candDef) { $defStr = $candDef }
-                            }
-                        } catch {}
-                        try {
-                            $elTo = $bcdObj.GetElement([uint32]0x25000004) # Timeout
-                            if ($elTo.ReturnValue -and $null -ne $elTo.Element) { $toVal = [string]$elTo.Element.Integer }
-                        } catch {}
-                        try {
-                            $elDbm = $bcdObj.GetElement([uint32]0x26000020) # DisplayBootMenu
-                            if ($elDbm.ReturnValue -and $null -ne $elDbm.Element) { $dbmVal = [bool]$elDbm.Element.Boolean }
-                        } catch {}
-                    }
-                }
-
-                $map[$oid] = [PSCustomObject]@{
-                    Description     = $descStr
-                    Locale          = $locStr
-                    DisplayOrder    = $ordArr
-                    DefaultId       = $defStr
-                    Timeout         = $toVal
-                    DisplayBootMenu = $dbmVal
-                }
-            } catch {} finally {
-                if ($null -ne $bcdObj) { try { $bcdObj.Dispose() } catch {} }
-            }
-        }
-        Add-Log "[Info] WMI metadata helper loaded $($map.Count) entry(ies)."
-    } catch {
-        Add-Log "[Info] WMI metadata helper skipped ($($_.Exception.Message))"
-    } finally {
-        if ($null -ne $store) { try { $store.Dispose() } catch {} }
-    }
-    return $map
-}
-
-function Build-DriveDiskMap {
-    $map = @{}
-    try {
-        $disks = @{}
-        foreach ($d in @(Get-Disk -ErrorAction Stop)) {
-            $model = ([string]$d.FriendlyName).Trim()
-            if ([string]::IsNullOrWhiteSpace($model)) { $model = ([string]$d.Model).Trim() }
-            $disks[[int]$d.Number] = "Disk $($d.Number): $model"
-        }
-        foreach ($pt in @(Get-Partition -ErrorAction Stop)) {
-            if ($pt.DriveLetter -and $pt.DriveLetter -ne [char]0) {
-                $key = "$($pt.DriveLetter):".ToUpper()
-                $dn = [int]$pt.DiskNumber
-                if ($disks.ContainsKey($dn)) { $map[$key] = $disks[$dn] }
-            }
-        }
-    } catch {}
-    return $map
-}
-
-function Format-LocationLabel {
-    param($Entry)
-    if ($null -eq $Entry) { return '' }
-    $dev = [string]$Entry.Device
-    $pth = [string]$Entry.Path
-    $hint = ''
-    if (-not $script:IsOffline) {
-        if ($dev -match '(?i)^partition=([A-Za-z]:)$') {
-            $drvKey = $Matches[1].ToUpper()
-            if ($script:DriveDiskMap.ContainsKey($drvKey)) { $hint = "[$drvKey $($script:DriveDiskMap[$drvKey])] " }
-        } elseif ($dev -match '(?i)^partition=\\Device\\HarddiskVolume(\d+)$') {
-            $volTag = "Vol$($Matches[1])"
-            if ($script:BootMgrDevice -and ($dev -ieq $script:BootMgrDevice)) {
-                $hint = "[$(T 'Tag_CurEfi')/$volTag] "
-            } else {
-                $hint = "[$(T 'Tag_OtherEfi')/$volTag] "
-            }
-        }
-    }
-    if ($pth) { return "$hint$pth" }
-    if ($dev) { return "$hint$dev" }
-    return ''
-}
-
-function Parse-BcdText {
-    param([string]$Text)
-    if ([string]::IsNullOrWhiteSpace($Text)) { return @() }
-    $blocks = New-Object System.Collections.ArrayList
-    $lines = $Text -split "`r?`n"
-    $cur = $null; $lastKey = $null
-
-    for ($i = 0; $i -lt $lines.Count; $i++) {
-        $line = $lines[$i]
-        $next = if ($i + 1 -lt $lines.Count) { $lines[$i + 1] } else { '' }
-        if ($next -match '^-{4,}\s*$' -and -not [string]::IsNullOrWhiteSpace($line)) {
-            if ($null -ne $cur) { [void]$blocks.Add($cur) }
-            $cur = [PSCustomObject]@{ Type = $line.Trim(); Props = [ordered]@{}; RawLines = (New-Object System.Collections.ArrayList) }
-            [void]$cur.RawLines.Add($line); [void]$cur.RawLines.Add($next)
-            $lastKey = $null; $i++; continue
-        }
-        if ($null -eq $cur) { continue }
-        if ([string]::IsNullOrWhiteSpace($line)) { $lastKey = $null; continue }
-        [void]$cur.RawLines.Add($line)
-        if ($line -match '^\s+(\S.*)$' -and $null -ne $lastKey) {
-            [void]$cur.Props[$lastKey].Add($Matches[1].Trim())
-        } elseif ($line -match '^(\S+)\s+(.+)$') {
-            $lastKey = $Matches[1].Trim(); $val = $Matches[2].Trim()
-            if (-not $cur.Props.Contains($lastKey)) { $cur.Props[$lastKey] = New-Object System.Collections.ArrayList }
-            [void]$cur.Props[$lastKey].Add($val)
-        }
-    }
-    if ($null -ne $cur) { [void]$blocks.Add($cur) }
-
-    $parsed = New-Object System.Collections.ArrayList
-    foreach ($blk in $blocks) {
-        $idRaw = Get-PropFirst -Props $blk.Props -Names @('identifier', '識別碼', '标识符')
-        $id = ''
-        if ($idRaw -match '(\{[^\}]+\})') {
-            $id = $Matches[1].ToLowerInvariant()
-        } else {
-            $guidLines = @($blk.RawLines | Where-Object { $_ -match '\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}' })
-            if ($guidLines.Count -gt 0 -and $guidLines[0] -match '(\{[^\}]+\})') { $id = $Matches[1].ToLowerInvariant() }
-        }
-        if (Test-ValidBcdId $id) {
-            $desc   = Get-PropFirst -Props $blk.Props -Names @('description', '描述', '說明', '说明')
-            $dev    = Get-PropFirst -Props $blk.Props -Names @('device', '裝置', '设备')
-            $osDev  = Get-PropFirst -Props $blk.Props -Names @('osdevice', 'OS裝置', 'os装置', '作業系統裝置')
-            $sysRt  = Get-PropFirst -Props $blk.Props -Names @('systemroot')
-            $path   = Get-PropFirst -Props $blk.Props -Names @('path', '路徑', '路径')
-            $loc    = Get-PropFirst -Props $blk.Props -Names @('locale', '地區設定', '区域设置')
-            $defRaw = Get-PropFirst -Props $blk.Props -Names @('default', '預設', '默认')
-            $defId  = if ($defRaw -match '(\{[^\}]+\})' -and (Test-ValidBcdId $Matches[1])) { $Matches[1].ToLowerInvariant() } else { '' }
-            $recRaw = Get-PropFirst -Props $blk.Props -Names @('recoverysequence')
-            $recId  = if ($recRaw -match '(\{[^\}]+\})' -and (Test-ValidBcdId $Matches[1])) { $Matches[1].ToLowerInvariant() } else { '' }
-            $resRaw = Get-PropFirst -Props $blk.Props -Names @('resumeobject')
-            $resId  = if ($resRaw -match '(\{[^\}]+\})' -and (Test-ValidBcdId $Matches[1])) { $Matches[1].ToLowerInvariant() } else { '' }
-            $toRaw  = Get-PropFirst -Props $blk.Props -Names @('timeout', '逾時', '超时')
-            $bmpRaw = Get-PropFirst -Props $blk.Props -Names @('bootmenupolicy')
-            $sbRaw  = Get-PropFirst -Props $blk.Props -Names @('safeboot')
-            $sbaRaw = Get-PropFirst -Props $blk.Props -Names @('safebootalternateshell')
-            $tsRaw  = Get-PropFirst -Props $blk.Props -Names @('testsigning')
-            $dbmRaw = Get-PropFirst -Props $blk.Props -Names @('displaybootmenu')
-
-            $ordIds = New-Object System.Collections.ArrayList
-            foreach ($ov in @(Get-PropValues -Props $blk.Props -Names @('displayorder', '顯示順序', '显示顺序'))) {
-                foreach ($m in [regex]::Matches([string]$ov, '\{[^\}]+\}')) {
-                    $cand = $m.Value.ToLowerInvariant()
-                    if (Test-ValidBcdId $cand) { [void]$ordIds.Add($cand) }
-                }
-            }
-            $seqIds = New-Object System.Collections.ArrayList
-            foreach ($sv in @(Get-PropValues -Props $blk.Props -Names @('bootsequence'))) {
-                foreach ($m in [regex]::Matches([string]$sv, '\{[^\}]+\}')) {
-                    $cand = $m.Value.ToLowerInvariant()
-                    if (Test-ValidBcdId $cand) { [void]$seqIds.Add($cand) }
-                }
-            }
-
-            $isResume     = ($blk.Type -match '(?i)Resume|休眠|繼續|继续') -or ($path -match '(?i)\\winresume\.(efi|exe)$')
-            $isDevOptions = ($blk.Type -match '(?i)Device\s*Options|裝置選項|设备选项')
-            $isFwApp      = ($blk.Type -match '(?i)Firmware\s*Application|韌體應用程式|固件应用程序|101fffff')
-            $isWinRe      = ($dev -match '(?i)^ramdisk=') -or ($osDev -match '(?i)^ramdisk=')
-            $isOs         = (-not $isResume) -and (-not $isDevOptions) -and (-not $isFwApp) -and (-not $isWinRe) -and ((-not [string]::IsNullOrWhiteSpace($osDev)) -or (-not [string]::IsNullOrWhiteSpace($sysRt)) -or ($blk.Type -match '(?i)Loader|載入器|加载器'))
-            $isWinEfi     = ($path -match '(?i)\\efi\\microsoft\\boot\\bootmgfw\.efi$') -or ($path -match '(?i)\\efi\\boot\\boot(x64|aa64|ia32)\.efi$')
-
-            [void]$parsed.Add([PSCustomObject]@{
-                Id = [string]$id; Type = [string]$blk.Type; Description = [string]$desc; UnicodePatched = $false
-                Device = [string]$dev; OsDevice = [string]$osDev; SystemRoot = [string]$sysRt; Path = [string]$path
-                Locale = [string]$loc; DefaultId = [string]$defId; RecoveryId = [string]$recId; ResumeId = [string]$resId
-                Timeout = [string]$toRaw; BootMenuPolicy = [string]$bmpRaw
-                SafeBoot = [string]$sbRaw; SafeBootAlternateShell = [string]$sbaRaw; TestSigning = [string]$tsRaw
-                DisplayBootMenu = [string]$dbmRaw; DisplayOrder = $ordIds; BootSequence = $seqIds
-                IsResume = [bool]$isResume; IsDeviceOptions = [bool]$isDevOptions; IsFirmwareApp = [bool]$isFwApp
-                IsWinRe = [bool]$isWinRe; IsOsLoader = [bool]$isOs; IsWinEfiPath = [bool]$isWinEfi
-                RawText = ($blk.RawLines -join "`r`n")
-            })
-        }
-    }
-    return @($parsed.ToArray())
-}
-
-function Compute-EntryDiagnosisRaw {
-    param([string]$Id)
-    if (-not $script:Entries.ContainsKey($Id)) { return [PSCustomObject]@{ Level = 'Error'; Key = 'Diag_Orphan'; Arg = $null } }
-    $e = $script:Entries[$Id]
-    if ($script:ProtectedIds -contains $Id) { return [PSCustomObject]@{ Level = 'Ok'; Key = 'Diag_Ok'; Arg = $null } }
-    if (($e.Device -match '(?i)\bunknown\b|未知|不明') -or ($e.OsDevice -match '(?i)\bunknown\b|未知|不明')) {
-        return [PSCustomObject]@{ Level = 'Warn'; Key = 'Diag_UnknownDev'; Arg = $null }
-    }
-    if ($script:IsOffline) { return [PSCustomObject]@{ Level = 'Ok'; Key = 'Diag_OfflineSkip'; Arg = $null } }
-
-    if ($e.Device -match '(?i)^(locate|ramdisk)=') {
-    } elseif ($e.Device -match '(?i)^partition=([A-Za-z]:)$') {
-        $devDrv = $Matches[1]
-        if (-not [System.IO.Directory]::Exists("$devDrv\")) { return [PSCustomObject]@{ Level = 'Warn'; Key = 'Diag_Unmounted'; Arg = $devDrv } }
-        if ($e.Path -and $e.Path.StartsWith('\') -and (-not [System.IO.File]::Exists("$devDrv$($e.Path)"))) {
-            return [PSCustomObject]@{ Level = 'Warn'; Key = 'Diag_BootFileMiss'; Arg = $null }
-        }
-    } elseif ($e.Device -match '(?i)^partition=(\\Device\\HarddiskVolume\d+)$') {
-        $volRoot = "\\?\GLOBALROOT$($Matches[1])"
-        try {
-            if ([System.IO.Directory]::Exists("$volRoot\")) {
-                if ($e.Path -and $e.Path.StartsWith('\') -and (-not [System.IO.File]::Exists("$volRoot$($e.Path)"))) {
-                    return [PSCustomObject]@{ Level = 'Warn'; Key = 'Diag_EfiFileMiss'; Arg = $null }
-                }
-            }
-        } catch {}
-    }
-
-    if ($e.OsDevice -match '(?i)^(locate|ramdisk)=') {
-    } elseif ($e.OsDevice -match '(?i)^partition=([A-Za-z]:)$') {
-        $osDrv = $Matches[1]
-        if (-not [System.IO.Directory]::Exists("$osDrv\")) { return [PSCustomObject]@{ Level = 'Warn'; Key = 'Diag_SysUnmounted'; Arg = $osDrv } }
-        if ($e.SystemRoot -and $e.SystemRoot.StartsWith('\') -and (-not [System.IO.Directory]::Exists("$osDrv$($e.SystemRoot)"))) {
-            return [PSCustomObject]@{ Level = 'Warn'; Key = 'Diag_SysDirMiss'; Arg = $null }
-        }
-    }
-    return [PSCustomObject]@{ Level = 'Ok'; Key = 'Diag_Ok'; Arg = $null }
-}
-
-function Get-EntryDiagnosis {
-    param([string]$Id)
-    if (-not $script:DiagCache.ContainsKey($Id)) {
-        $script:DiagCache[$Id] = Compute-EntryDiagnosisRaw $Id
-    }
-    $raw = $script:DiagCache[$Id]
-    $txt = if ($null -ne $raw.Arg) { T $raw.Key @($raw.Arg) } else { T $raw.Key }
-    return [PSCustomObject]@{ Level = $raw.Level; Text = $txt }
-}
-
-# ===== 當前系統進入途徑判斷 & 三次確認防呆 =====
-function Get-CurrentBootPathReasons {
-    param([string]$Id, [ValidateSet('Delete', 'HideMenu', 'HideFw')][string]$Action)
-    if ([string]::IsNullOrWhiteSpace($Id)) { return @() }
-    $reasons = New-Object System.Collections.ArrayList
-
-    $e = if ($script:Entries.ContainsKey($Id)) { $script:Entries[$Id] } else { $null }
-    $curEntry = if ((-not $script:IsOffline) -and $script:CurrentId -and $script:Entries.ContainsKey($script:CurrentId)) { $script:Entries[$script:CurrentId] } else { $null }
-    $mgrEntry = if ($script:Entries.ContainsKey($script:BootMgrId)) { $script:Entries[$script:BootMgrId] } else { $null }
-
-    if ((-not $script:IsOffline) -and $script:CurrentId -and ($Id -eq $script:CurrentId)) { [void]$reasons.Add((T 'Reason_Current')) }
-    if ($null -ne $curEntry -and $null -ne $e -and ($Id -ne $script:CurrentId) -and $e.IsOsLoader) {
-        if ($e.OsDevice -and $curEntry.OsDevice -and ($e.OsDevice -ieq $curEntry.OsDevice) -and
-            $e.SystemRoot -and $curEntry.SystemRoot -and ($e.SystemRoot -ieq $curEntry.SystemRoot)) {
-            [void]$reasons.Add((T 'Reason_SameSys' @($e.OsDevice, $e.SystemRoot)))
-        }
-    }
-    if ($script:DefaultId -and ($Id -eq $script:DefaultId)) { [void]$reasons.Add((T 'Reason_Default')) }
-    if ($Id -eq $script:BootMgrId) { [void]$reasons.Add((T 'Reason_BootMgr')) }
-
-    # [L9] UEFI 韌體相關風險僅於 Delete / HideFw 時觸發（分頁 1 隱藏不影響 NVRAM）
-    if ((-not $script:IsOffline) -and ($Action -in @('Delete', 'HideFw'))) {
-        if ($script:FwOrder.Count -gt 0 -and $script:FwOrder[0] -eq $Id) { [void]$reasons.Add((T 'Reason_FwFirst')) }
-        $isUnknownDev = ($null -ne $e -and ($e.Device -match '(?i)\bunknown\b|未知|不明'))
-        if ($null -ne $e -and $e.IsWinEfiPath -and (-not $isUnknownDev)) {
-            $sameEfiDev = ($null -ne $mgrEntry -and $e.Device -and $mgrEntry.Device -and ($e.Device -ieq $mgrEntry.Device))
-            if ($sameEfiDev) { [void]$reasons.Add((T 'Reason_SameEfi' @($e.Path))) }
-            else { [void]$reasons.Add((T 'Reason_WinEfi' @($e.Path))) }
-        }
-    }
-
-    if (($Action -in @('Delete', 'HideMenu')) -and $script:MenuOrder.Contains($Id)) {
-        $remainOs = 0
-        foreach ($mid in $script:MenuOrder) {
-            if ($mid -eq $Id) { continue }
-            if ($script:Entries.ContainsKey($mid) -and $script:Entries[$mid].IsOsLoader) { $remainOs++ }
-        }
-        if ($remainOs -eq 0) { [void]$reasons.Add((T 'Reason_NoOsLeft')) }
-    }
-
-    if (($Action -in @('Delete', 'HideFw')) -and (-not $script:IsOffline) -and $script:FwOrder.Contains($Id)) {
-        $remainWinFw = 0
-        foreach ($fid in $script:FwOrder) {
-            if ($fid -eq $Id) { continue }
-            if ($fid -eq $script:BootMgrId) { $remainWinFw++; continue }
-            if ($script:Entries.ContainsKey($fid) -and $script:Entries[$fid].IsWinEfiPath -and ($script:Entries[$fid].Device -notmatch '(?i)\bunknown\b|未知|不明')) { $remainWinFw++ }
-        }
-        if ($remainWinFw -eq 0) { [void]$reasons.Add((T 'Reason_NoWinFwLeft')) }
-    }
-    return @($reasons.ToArray())
-}
-
-function Confirm-BitLockerRisk {
-    param([string]$ActionDesc)
-    if ($script:IsOffline -or (-not $script:BitLockerOn)) { return $true }
-    $ans = Show-MsgBox -Text (T 'Bl_RiskMsg' @($ActionDesc)) -Title (T 'Bl_RiskTitle') -Buttons YesNo -Icon Warning -DefaultButton Button2
-    if ($ans -ne 'Yes') {
-        Add-Log "[Blocked] BitLocker risk cancelled: $ActionDesc"
-        return $false
-    }
-    return $true
-}
-
-function Show-TripleFinalDialog {
-    param([string]$ActionLabel, [string]$TargetLabel, [string]$TargetId, [string[]]$Reasons)
-    $fn = Get-UiFontName
-    $dlg = New-Object System.Windows.Forms.Form
-    $dlg.Text = T 'Triple_Title'
-    $dlg.AutoScaleDimensions = New-Object System.Drawing.SizeF(96, 96)
-    $dlg.AutoScaleMode = 'Dpi'
-    $dlg.Size = New-Object System.Drawing.Size(560, 410)
-    $dlg.FormBorderStyle = 'FixedDialog'
-    $dlg.StartPosition = 'CenterParent'
-    $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
-    $dlg.Font = New-Object System.Drawing.Font($fn, 9.5)
-
-    $pnlHead = New-Object System.Windows.Forms.Panel
-    $pnlHead.Dock = 'Top'; $pnlHead.Height = 52
-    $pnlHead.BackColor = [System.Drawing.Color]::FromArgb(183, 28, 28)
-    [void]$dlg.Controls.Add($pnlHead)
-
-    $lblHead = New-Object System.Windows.Forms.Label
-    $lblHead.Text = T 'Triple_Banner'
-    $lblHead.ForeColor = [System.Drawing.Color]::White
-    $lblHead.Font = New-Object System.Drawing.Font($fn, 10, [System.Drawing.FontStyle]::Bold)
-    $lblHead.SetBounds(14, 15, 520, 24)
-    [void]$pnlHead.Controls.Add($lblHead)
-
-    $reasonBullets = (($Reasons | ForEach-Object { "• $_" }) -join "`r`n")
-    $txtInfo = New-Object System.Windows.Forms.TextBox
-    $txtInfo.Multiline = $true; $txtInfo.ReadOnly = $true; $txtInfo.TabStop = $false
-    $txtInfo.ScrollBars = 'Vertical'
-    $txtInfo.BackColor = [System.Drawing.Color]::FromArgb(255, 248, 248)
-    $txtInfo.SetBounds(16, 66, 512, 168)
-    $txtInfo.Text = T 'Triple_InfoBody' @($ActionLabel, $TargetLabel, $TargetId, $reasonBullets)
-    [void]$dlg.Controls.Add($txtInfo)
-
-    $lblPrompt = New-Object System.Windows.Forms.Label
-    $lblPrompt.Text = T 'Triple_Prompt'
-    $lblPrompt.Font = New-Object System.Drawing.Font($fn, 9.5, [System.Drawing.FontStyle]::Bold)
-    $lblPrompt.ForeColor = [System.Drawing.Color]::DarkRed
-    $lblPrompt.SetBounds(16, 244, 512, 24)
-    [void]$dlg.Controls.Add($lblPrompt)
-
-    $tbCode = New-Object System.Windows.Forms.TextBox
-    $tbCode.SetBounds(16, 272, 512, 28)
-    $tbCode.Font = New-Object System.Drawing.Font('Consolas', 11, [System.Drawing.FontStyle]::Bold)
-    [void]$dlg.Controls.Add($tbCode)
-
-    $btnExec = New-Object System.Windows.Forms.Button
-    $btnExec.Text = T 'Triple_BtnExec'
-    $btnExec.DialogResult = 'OK'; $btnExec.Enabled = $false
-    $btnExec.ForeColor = [System.Drawing.Color]::DarkRed
-    $btnExec.Font = New-Object System.Drawing.Font($fn, 9.5, [System.Drawing.FontStyle]::Bold)
-    $btnExec.SetBounds(254, 316, 160, 34)
-    [void]$dlg.Controls.Add($btnExec)
-
-    $btnCancel = New-Object System.Windows.Forms.Button
-    $btnCancel.Text = T 'Triple_BtnCancel'
-    $btnCancel.DialogResult = 'Cancel'
-    $btnCancel.SetBounds(422, 316, 106, 34)
-    [void]$dlg.Controls.Add($btnCancel)
-
-    $dlg.CancelButton = $btnCancel
-    $tbCode.Add_TextChanged({
-        $v = $tbCode.Text.Trim()
-        $btnExec.Enabled = ($v -ieq 'YES' -or $v -eq '確認' -or $v -eq '确认')
-    })
-    $dlg.Add_Shown({ $tbCode.Focus() })
-
-    $res = 'Cancel'
-    try { $res = $dlg.ShowDialog($form) } finally { $dlg.Dispose() }
-    return ($res -eq 'OK')
-}
-
-function Confirm-TripleDanger {
-    param([string]$ActionLabel, [string]$TargetLabel, [string]$TargetId, [string[]]$Reasons, [switch]$FirmwareLevel)
-    $reasonText = (($Reasons | ForEach-Object { "• $_" }) -join "`r`n")
-
-    $a1 = Show-MsgBox -Text (T 'Triple_Step1Msg' @($ActionLabel, $TargetLabel, $TargetId, $reasonText)) -Title (T 'Triple_Step1Title') -Buttons YesNo -Icon Warning -DefaultButton Button2
-    if ($a1 -ne 'Yes') { Add-Log "[Blocked 1/3] $ActionLabel ($TargetId)"; return $false }
-
-    $bakText = if ($FirmwareLevel) { T 'Triple_Step2BakFw' } else { T 'Triple_Step2BakBcd' }
-    $a2 = Show-MsgBox -Text (T 'Triple_Step2Msg' @($bakText)) -Title (T 'Triple_Step2Title') -Buttons YesNo -Icon Error -DefaultButton Button2
-    if ($a2 -ne 'Yes') { Add-Log "[Blocked 2/3] $ActionLabel ($TargetId)"; return $false }
-
-    $ok3 = Show-TripleFinalDialog -ActionLabel $ActionLabel -TargetLabel $TargetLabel -TargetId $TargetId -Reasons $Reasons
-    if (-not $ok3) { Add-Log "[Blocked 3/3] $ActionLabel ($TargetId)"; return $false }
-
-    Add-Log "[Approved 3/3] $ActionLabel ($TargetId)"
-    return $true
-}
-
-function Show-InputDialog {
-    param([string]$Title, [string]$Prompt, [string]$DefaultValue = '', [string]$Hint = '')
-    $dlg = New-Object System.Windows.Forms.Form
-    $dlg.Text = $Title
-    $dlg.AutoScaleDimensions = New-Object System.Drawing.SizeF(96, 96)
-    $dlg.AutoScaleMode = 'Dpi'
-    $dlgH = if ($Hint) { 218 } else { 178 }
-    $dlg.Size = New-Object System.Drawing.Size(480, $dlgH)
-    $dlg.FormBorderStyle = 'FixedDialog'
-    $dlg.StartPosition = 'CenterParent'
-    $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
-    $dlg.Font = New-Object System.Drawing.Font((Get-UiFontName), 9.5)
-
-    $lbl = New-Object System.Windows.Forms.Label
-    $lbl.Text = $Prompt; $lbl.SetBounds(16, 14, 432, 26)
-    [void]$dlg.Controls.Add($lbl)
-
-    $tb = New-Object System.Windows.Forms.TextBox
-    $tb.Text = $DefaultValue; $tb.SetBounds(16, 46, 432, 26)
-    [void]$dlg.Controls.Add($tb)
-
-    $btnY = 92
-    if ($Hint) {
-        $lblHint = New-Object System.Windows.Forms.Label
-        $lblHint.Text = $Hint; $lblHint.ForeColor = [System.Drawing.Color]::DimGray
-        $lblHint.SetBounds(16, 80, 432, 42)
-        [void]$dlg.Controls.Add($lblHint)
-        $btnY = 130
-    }
-
-    $btnOk = New-Object System.Windows.Forms.Button
-    $btnOk.Text = T 'Common_Ok'; $btnOk.DialogResult = 'OK'; $btnOk.SetBounds(274, $btnY, 84, 30)
-    [void]$dlg.Controls.Add($btnOk)
-
-    $btnCancel = New-Object System.Windows.Forms.Button
-    $btnCancel.Text = T 'Common_Cancel'; $btnCancel.DialogResult = 'Cancel'; $btnCancel.SetBounds(364, $btnY, 84, 30)
-    [void]$dlg.Controls.Add($btnCancel)
-
-    $dlg.AcceptButton = $btnOk; $dlg.CancelButton = $btnCancel
-    $dlg.Add_Shown({ $tb.Focus(); $tb.SelectAll() })
-
-    $res = 'Cancel'; $val = ''
-    try { $res = $dlg.ShowDialog($form); $val = $tb.Text } finally { $dlg.Dispose() }
-    if ($res -eq 'OK') { return $val }
-    return $null
-}
-
-function New-TopButton {
-    param([string]$Text)
-    $b = New-Object System.Windows.Forms.Button
-    $b.Text = $Text
-    $b.AutoSize = $true
-    $b.AutoSizeMode = 'GrowAndShrink'
-    $b.MinimumSize = New-Object System.Drawing.Size(74, 30)
-    $b.Padding = New-Object System.Windows.Forms.Padding(6, 0, 6, 0)
-    $b.Margin = New-Object System.Windows.Forms.Padding(0, 0, 6, 4)
-    return $b
-}
-
-function New-SideButton {
-    param([string]$Text, [int]$Height = 34, [switch]$Bold, [System.Drawing.Color]$ForeColor = [System.Drawing.Color]::Black)
-    $b = New-Object System.Windows.Forms.Button
-    $b.Text = $Text
-    $b.Size = New-Object System.Drawing.Size(206, $Height)
-    $b.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 5)
-    $b.ForeColor = $ForeColor
-    if ($Bold) { $b.Font = New-Object System.Drawing.Font((Get-UiFontName), 9.5, [System.Drawing.FontStyle]::Bold) }
-    return $b
-}
-
-function New-AutoBackup {
-    try {
-        Initialize-SecureAdminDir -DirPath $script:AutoBackupDir -AllowUsersRead
-        if ($script:IsOffline) {
-            if ([string]::IsNullOrWhiteSpace($script:StorePath) -or (-not [System.IO.File]::Exists($script:StorePath))) { return $null }
-            $file = Join-Path $script:AutoBackupDir ("bcd_offline_" + (Get-Date -Format 'yyyyMMdd_HHmmss_fff') + ".bcd")
-            if (-not (Test-NoReparsePoint $file)) { return $null }
-            Copy-Item -LiteralPath $script:StorePath -Destination $file -Force
-            Add-Log "[AutoBackup] Offline BCD backed up: $file"
-            try {
-                @(Get-ChildItem -LiteralPath $script:AutoBackupDir -Filter 'bcd_offline_*.bcd' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -Skip 15) | ForEach-Object {
-                    if (Test-NoReparsePoint $_.FullName) { try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop } catch {} }
-                }
-            } catch {}
-            return $file
-        }
-        $file = Join-Path $script:AutoBackupDir ("bcd_auto_" + (Get-Date -Format 'yyyyMMdd_HHmmss_fff') + ".bcd")
-        if (-not (Test-NoReparsePoint $file)) { return $null }
-        $r = Invoke-BcdEdit @('/export', $file) -QuietLog -TimeoutMs 60000
-        if ($r.ExitCode -eq 0 -and [System.IO.File]::Exists($file)) {
-            Add-Log "[AutoBackup] Local BCD backed up: $file"
-            try {
-                @(Get-ChildItem -LiteralPath $script:AutoBackupDir -Filter 'bcd_auto_*.bcd' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -Skip 15) | ForEach-Object {
-                    if (Test-NoReparsePoint $_.FullName) { try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop } catch {} }
-                }
-            } catch {}
-            return $file
-        }
-        if ([System.IO.File]::Exists($file) -and (Test-NoReparsePoint $file)) {
-            try { Remove-Item -LiteralPath $file -Force -ErrorAction Stop } catch {}
-        }
-        Add-Log "[AutoBackup] Export failed (ExitCode=$($r.ExitCode), partial file removed): $($r.Output)"
-    } catch { Add-Log "[AutoBackup] Error: $($_.Exception.Message)" }
-    return $null
-}
-
-function New-FwStateSnapshot {
-    if ($script:IsOffline -or (-not $script:HasUefi)) { return }
-    try {
-        Initialize-SecureAdminDir -DirPath $script:AutoBackupDir -AllowUsersRead
-        $file = Join-Path $script:AutoBackupDir ('fw_state_' + (Get-Date -Format 'yyyyMMdd_HHmmss_fff') + '.txt')
-        if (-not (Test-NoReparsePoint $file)) { return }
-        $r = Invoke-BcdEdit @('/enum', 'firmware', '/v') -QuietLog
-        if ($r.ExitCode -eq 0) {
-            [IO.File]::WriteAllText($file, $r.Output, (New-Object System.Text.UTF8Encoding($true)))
-            Add-Log "[AutoBackup] UEFI NVRAM text snapshot saved: $file"
-        }
-        try {
-            @(Get-ChildItem -LiteralPath $script:AutoBackupDir -Filter 'fw_state_*.txt' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -Skip 15) | ForEach-Object {
-                if (Test-NoReparsePoint $_.FullName) { try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop } catch {} }
-            }
-        } catch {}
-    } catch { Add-Log "[AutoBackup] UEFI snapshot failed: $($_.Exception.Message)" }
-}
-
-# ===== 建立主視窗 =====
-$form = New-Object System.Windows.Forms.Form
-$form.AutoScaleDimensions = New-Object System.Drawing.SizeF(96, 96)
-$form.AutoScaleMode = 'Dpi'
-$form.Size = New-Object System.Drawing.Size(1180, 780)
-$form.MinimumSize = New-Object System.Drawing.Size(960, 640)
-$form.StartPosition = 'CenterScreen'
-$form.KeyPreview = $true
-$form.Font = New-Object System.Drawing.Font((Get-UiFontName), 9.5)
-
-$toolTip = New-Object System.Windows.Forms.ToolTip
-
-# 頂部工具列
-$pnlTop = New-Object System.Windows.Forms.Panel
-$pnlTop.Dock = 'Top'
-$pnlTop.Height = 84
-$pnlTop.BackColor = [System.Drawing.Color]::FromArgb(245, 246, 248)
-$pnlTop.Padding = New-Object System.Windows.Forms.Padding(8, 6, 8, 4)
-[void]$form.Controls.Add($pnlTop)
-
-$pnlTopRow2 = New-Object System.Windows.Forms.Panel
-$pnlTopRow2.Dock = 'Bottom'
-$pnlTopRow2.Height = 26
-[void]$pnlTop.Controls.Add($pnlTopRow2)
-
-$pnlTopRow1 = New-Object System.Windows.Forms.Panel
-$pnlTopRow1.Dock = 'Fill'
-[void]$pnlTop.Controls.Add($pnlTopRow1)
-$pnlTopRow1.BringToFront()
-
-$pnlLang = New-Object System.Windows.Forms.Panel
-$pnlLang.Dock = 'Right'
-$pnlLang.Width = 132
-[void]$pnlTopRow1.Controls.Add($pnlLang)
-
-$cboLang = New-Object System.Windows.Forms.ComboBox
-$cboLang.DropDownStyle = 'DropDownList'
-$cboLang.SetBounds(6, 3, 120, 26)
-[void]$cboLang.Items.AddRange(@('English', '繁體中文', '简体中文'))
-[void]$pnlLang.Controls.Add($cboLang)
-
-$flpTopBtns = New-Object System.Windows.Forms.FlowLayoutPanel
-$flpTopBtns.Dock = 'Fill'
-$flpTopBtns.FlowDirection = 'LeftToRight'
-$flpTopBtns.WrapContents = $true
-$flpTopBtns.AutoScroll = $false
-[void]$pnlTopRow1.Controls.Add($flpTopBtns)
-$flpTopBtns.BringToFront()
-
-$btnRefresh     = New-TopButton ''
-$btnBackup      = New-TopButton ''
-$btnRestore     = New-TopButton ''
-$btnRestoreAuto = New-TopButton ''
-$btnAutoBakDir  = New-TopButton ''
-$btnOpenStore   = New-TopButton ''
-$btnLiveStore   = New-TopButton ''; $btnLiveStore.Enabled = $false
-$btnExportRpt   = New-TopButton ''
-[void]$flpTopBtns.Controls.AddRange(@($btnRefresh, $btnBackup, $btnRestore, $btnRestoreAuto, $btnAutoBakDir, $btnOpenStore, $btnLiveStore, $btnExportRpt))
-
-$lblMode = New-Object System.Windows.Forms.Label
-$lblMode.Dock = 'Left'
-$lblMode.Width = 340
-$lblMode.AutoEllipsis = $true
-$lblMode.TextAlign = 'MiddleLeft'
-$lblMode.Font = New-Object System.Drawing.Font((Get-UiFontName), 9, [System.Drawing.FontStyle]::Bold)
-$lblMode.ForeColor = [System.Drawing.Color]::FromArgb(27, 94, 32)
-[void]$pnlTopRow2.Controls.Add($lblMode)
-
-$lblLegend = New-Object System.Windows.Forms.Label
-$lblLegend.Dock = 'Fill'
-$lblLegend.AutoEllipsis = $true
-$lblLegend.TextAlign = 'MiddleLeft'
-$lblLegend.ForeColor = [System.Drawing.Color]::DimGray
-[void]$pnlTopRow2.Controls.Add($lblLegend)
-$lblLegend.BringToFront()
-
-# 狀態列（左側訊息 + 右側版本與專案網址非提權連結）
-$statusStrip = New-Object System.Windows.Forms.StatusStrip
-$lblStatus = New-Object System.Windows.Forms.ToolStripStatusLabel
-$lblStatus.Spring = $true
-$lblStatus.TextAlign = 'MiddleLeft'
-[void]$statusStrip.Items.Add($lblStatus)
-
-$lblRepoLink = New-Object System.Windows.Forms.ToolStripStatusLabel
-$lblRepoLink.Text = "v$($script:AppVersion) | $($script:RepoUrl)"
-$lblRepoLink.IsLink = $true
-$lblRepoLink.LinkBehavior = 'HoverUnderline'
-$lblRepoLink.ToolTipText = "https://$($script:RepoUrl)"
-$lblRepoLink.Add_Click({ Open-UrlNonElevated "https://$($script:RepoUrl)" })
-[void]$statusStrip.Items.Add($lblRepoLink)
-[void]$form.Controls.Add($statusStrip)
-
-# 底部詳細資訊面板
-$grpDetail = New-Object System.Windows.Forms.GroupBox
-$grpDetail.Dock = 'Bottom'
-$grpDetail.Height = 160
-$grpDetail.Padding = New-Object System.Windows.Forms.Padding(8)
-[void]$form.Controls.Add($grpDetail)
-
-$txtDetail = New-Object System.Windows.Forms.TextBox
-$txtDetail.Multiline = $true; $txtDetail.ReadOnly = $true
-$txtDetail.ScrollBars = 'Both'; $txtDetail.WordWrap = $false
-$txtDetail.Dock = 'Fill'
-$txtDetail.Font = New-Object System.Drawing.Font('Consolas', 9.5)
-$txtDetail.BackColor = [System.Drawing.Color]::White
-[void]$grpDetail.Controls.Add($txtDetail)
-
-# 中間分頁
-$tabs = New-Object System.Windows.Forms.TabControl
-$tabs.Dock = 'Fill'
-[void]$form.Controls.Add($tabs)
-$tabs.BringToFront()
-
-# ===== 分頁 1 ({bootmgr}) =====
-$tabMenu = New-Object System.Windows.Forms.TabPage
-$tabMenu.Padding = New-Object System.Windows.Forms.Padding(8)
-[void]$tabs.TabPages.Add($tabMenu)
-
-$flpMenu = New-Object System.Windows.Forms.FlowLayoutPanel
-$flpMenu.Dock = 'Right'; $flpMenu.Width = 226
-$flpMenu.FlowDirection = 'TopDown'; $flpMenu.WrapContents = $false; $flpMenu.AutoScroll = $true
-$flpMenu.Padding = New-Object System.Windows.Forms.Padding(8, 2, 2, 2)
-[void]$tabMenu.Controls.Add($flpMenu)
-
-$btnTopAndDef    = New-SideButton '' -Height 36 -Bold -ForeColor ([System.Drawing.Color]::FromArgb(27, 94, 32))
-$btnMoveTop      = New-SideButton ''
-$btnMoveUp       = New-SideButton ''
-$btnMoveDown     = New-SideButton ''
-$btnMoveBottom   = New-SideButton ''
-$btnSaveOrder    = New-SideButton '' -Height 36 -Bold
-$btnRevertOrder  = New-SideButton '' -Height 30; $btnRevertOrder.Enabled = $false
-$btnSetDefault   = New-SideButton ''
-$btnBootSeq      = New-SideButton ''
-$btnClearBootSeq = New-SideButton ''
-$btnRenameMenu   = New-SideButton ''
-$btnHideEntry    = New-SideButton ''
-[void]$flpMenu.Controls.AddRange(@($btnTopAndDef, $btnMoveTop, $btnMoveUp, $btnMoveDown, $btnMoveBottom, $btnSaveOrder, $btnRevertOrder, $btnSetDefault, $btnBootSeq, $btnClearBootSeq, $btnRenameMenu, $btnHideEntry))
-
-$lvMenu = New-Object System.Windows.Forms.ListView
-$lvMenu.Dock = 'Fill'; $lvMenu.View = 'Details'; $lvMenu.FullRowSelect = $true; $lvMenu.MultiSelect = $false; $lvMenu.HideSelection = $false; $lvMenu.GridLines = $true
-[void]$lvMenu.Columns.Add('#', 34)
-[void]$lvMenu.Columns.Add('', 165)
-[void]$lvMenu.Columns.Add('', 195)
-[void]$lvMenu.Columns.Add('', 150)
-[void]$lvMenu.Columns.Add('', 235)
-[void]$lvMenu.Columns.Add('', 250)
-[void]$tabMenu.Controls.Add($lvMenu)
-$lvMenu.BringToFront()
-
-# ===== 分頁 2 ({fwbootmgr}) =====
-$tabFw = New-Object System.Windows.Forms.TabPage
-$tabFw.Padding = New-Object System.Windows.Forms.Padding(8)
-[void]$tabs.TabPages.Add($tabFw)
-
-$flpFw = New-Object System.Windows.Forms.FlowLayoutPanel
-$flpFw.Dock = 'Right'; $flpFw.Width = 226
-$flpFw.FlowDirection = 'TopDown'; $flpFw.WrapContents = $false; $flpFw.AutoScroll = $true
-$flpFw.Padding = New-Object System.Windows.Forms.Padding(8, 2, 2, 2)
-[void]$tabFw.Controls.Add($flpFw)
-
-$btnFwTop      = New-SideButton ''
-$btnFwUp       = New-SideButton ''
-$btnFwDown     = New-SideButton ''
-$btnFwBottom   = New-SideButton ''
-$btnFwSave     = New-SideButton '' -Height 36 -Bold
-$btnFwRevert   = New-SideButton '' -Height 30; $btnFwRevert.Enabled = $false
-$btnFwSeq      = New-SideButton ''
-$btnFwClearSeq = New-SideButton ''
-$btnRenameFw   = New-SideButton ''
-$btnFwHide     = New-SideButton ''
-$lblFwNote     = New-Object System.Windows.Forms.Label
-$lblFwNote.AutoSize = $true; $lblFwNote.MaximumSize = New-Object System.Drawing.Size(206, 0)
-$lblFwNote.Margin = New-Object System.Windows.Forms.Padding(0, 6, 0, 8); $lblFwNote.ForeColor = [System.Drawing.Color]::DimGray
-[void]$flpFw.Controls.AddRange(@($btnFwTop, $btnFwUp, $btnFwDown, $btnFwBottom, $btnFwSave, $btnFwRevert, $btnFwSeq, $btnFwClearSeq, $btnRenameFw, $btnFwHide, $lblFwNote))
-
-$lvFw = New-Object System.Windows.Forms.ListView
-$lvFw.Dock = 'Fill'; $lvFw.View = 'Details'; $lvFw.FullRowSelect = $true; $lvFw.MultiSelect = $false; $lvFw.HideSelection = $false; $lvFw.GridLines = $true
-[void]$lvFw.Columns.Add('#', 34)
-[void]$lvFw.Columns.Add('', 165)
-[void]$lvFw.Columns.Add('', 195)
-[void]$lvFw.Columns.Add('', 150)
-[void]$lvFw.Columns.Add('', 235)
-[void]$lvFw.Columns.Add('', 250)
-[void]$tabFw.Controls.Add($lvFw)
-$lvFw.BringToFront()
-
-# ===== 分頁 3 (All Entries) =====
-$tabAll = New-Object System.Windows.Forms.TabPage
-$tabAll.Padding = New-Object System.Windows.Forms.Padding(8)
-[void]$tabs.TabPages.Add($tabAll)
-
-$flpAllFilter = New-Object System.Windows.Forms.FlowLayoutPanel
-$flpAllFilter.Dock = 'Top'; $flpAllFilter.Height = 36
-$flpAllFilter.FlowDirection = 'LeftToRight'; $flpAllFilter.WrapContents = $false
-[void]$tabAll.Controls.Add($flpAllFilter)
-
-$lblFilterMode = New-Object System.Windows.Forms.Label; $lblFilterMode.AutoSize = $true; $lblFilterMode.Margin = New-Object System.Windows.Forms.Padding(2, 7, 4, 0)
-$cboAllFilter = New-Object System.Windows.Forms.ComboBox; $cboAllFilter.DropDownStyle = 'DropDownList'; $cboAllFilter.Width = 215; $cboAllFilter.Margin = New-Object System.Windows.Forms.Padding(0, 3, 14, 0)
-$lblSearchAll = New-Object System.Windows.Forms.Label; $lblSearchAll.AutoSize = $true; $lblSearchAll.Margin = New-Object System.Windows.Forms.Padding(0, 7, 4, 0)
-$txtSearchAll = New-Object System.Windows.Forms.TextBox; $txtSearchAll.Width = 235; $txtSearchAll.Margin = New-Object System.Windows.Forms.Padding(0, 3, 6, 0)
-$btnClearSearch = New-Object System.Windows.Forms.Button; $btnClearSearch.AutoSize = $true; $btnClearSearch.MinimumSize = New-Object System.Drawing.Size(60, 26); $btnClearSearch.Margin = New-Object System.Windows.Forms.Padding(0, 2, 0, 0)
-[void]$flpAllFilter.Controls.AddRange(@($lblFilterMode, $cboAllFilter, $lblSearchAll, $txtSearchAll, $btnClearSearch))
-
-$flpAll = New-Object System.Windows.Forms.FlowLayoutPanel
-$flpAll.Dock = 'Right'; $flpAll.Width = 226
-$flpAll.FlowDirection = 'TopDown'; $flpAll.WrapContents = $false; $flpAll.AutoScroll = $true
-$flpAll.Padding = New-Object System.Windows.Forms.Padding(8, 2, 2, 2)
-[void]$tabAll.Controls.Add($flpAll)
-
-$btnAddToMenu   = New-SideButton ''
-$btnAddToFw     = New-SideButton ''
-$btnCopyEntry   = New-SideButton ''
-$btnRenameAll   = New-SideButton ''
-$btnDeleteEntry = New-SideButton '' -ForeColor ([System.Drawing.Color]::DarkRed)
-$lblSafeNote    = New-Object System.Windows.Forms.Label
-$lblSafeNote.AutoSize = $true; $lblSafeNote.MaximumSize = New-Object System.Drawing.Size(206, 0)
-$lblSafeNote.Margin = New-Object System.Windows.Forms.Padding(0, 6, 0, 8); $lblSafeNote.ForeColor = [System.Drawing.Color]::DimGray
-[void]$flpAll.Controls.AddRange(@($btnAddToMenu, $btnAddToFw, $btnCopyEntry, $btnRenameAll, $btnDeleteEntry, $lblSafeNote))
-
-$lvAll = New-Object System.Windows.Forms.ListView
-$lvAll.Dock = 'Fill'; $lvAll.View = 'Details'; $lvAll.FullRowSelect = $true; $lvAll.MultiSelect = $false; $lvAll.HideSelection = $false; $lvAll.GridLines = $true
-[void]$lvAll.Columns.Add('', 125)
-[void]$lvAll.Columns.Add('', 150)
-[void]$lvAll.Columns.Add('', 185)
-[void]$lvAll.Columns.Add('', 145)
-[void]$lvAll.Columns.Add('', 215)
-[void]$lvAll.Columns.Add('', 250)
-[void]$tabAll.Controls.Add($lvAll)
-$lvAll.BringToFront()
-
-# ===== 分頁 4 (Advanced & Reboot) =====
-$tabAdv = New-Object System.Windows.Forms.TabPage
-$tabAdv.Padding = New-Object System.Windows.Forms.Padding(10)
-[void]$tabs.TabPages.Add($tabAdv)
-
-$pnlAdvScroll = New-Object System.Windows.Forms.Panel
-$pnlAdvScroll.Dock = 'Fill'; $pnlAdvScroll.AutoScroll = $true
-[void]$tabAdv.Controls.Add($pnlAdvScroll)
-
-# GroupBox A: Global ({bootmgr})
-$grpGlobal = New-Object System.Windows.Forms.GroupBox
-$grpGlobal.Dock = 'Top'; $grpGlobal.AutoSize = $true; $grpGlobal.AutoSizeMode = 'GrowAndShrink'
-$grpGlobal.Padding = New-Object System.Windows.Forms.Padding(10, 6, 10, 10)
-
-$tblGlobal = New-Object System.Windows.Forms.TableLayoutPanel
-$tblGlobal.Dock = 'Top'; $tblGlobal.AutoSize = $true; $tblGlobal.AutoSizeMode = 'GrowAndShrink'
-$tblGlobal.ColumnCount = 3; $tblGlobal.RowCount = 3
-[void]$tblGlobal.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle('AutoSize')))
-[void]$tblGlobal.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle('Percent', 100)))
-[void]$tblGlobal.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle('Absolute', 195)))
-[void]$tblGlobal.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('AutoSize')))
-[void]$tblGlobal.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('AutoSize')))
-[void]$tblGlobal.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('AutoSize')))
-[void]$grpGlobal.Controls.Add($tblGlobal)
-
-$lblTimeout = New-Object System.Windows.Forms.Label; $lblTimeout.AutoSize = $true; $lblTimeout.Anchor = 'Left'; $lblTimeout.Margin = New-Object System.Windows.Forms.Padding(0, 8, 8, 6)
-$flpTimeout = New-Object System.Windows.Forms.FlowLayoutPanel; $flpTimeout.Dock = 'Fill'; $flpTimeout.AutoSize = $true; $flpTimeout.AutoSizeMode = 'GrowAndShrink'; $flpTimeout.WrapContents = $true
-$numTimeout = New-Object System.Windows.Forms.NumericUpDown; $numTimeout.Minimum = 0; $numTimeout.Maximum = 999999; $numTimeout.Width = 85; $numTimeout.Margin = New-Object System.Windows.Forms.Padding(0, 4, 10, 4)
-$chkNoTimeout = New-Object System.Windows.Forms.CheckBox; $chkNoTimeout.AutoSize = $true; $chkNoTimeout.Margin = New-Object System.Windows.Forms.Padding(0, 6, 0, 4)
-[void]$flpTimeout.Controls.AddRange(@($numTimeout, $chkNoTimeout))
-
-$lblBootLocale = New-Object System.Windows.Forms.Label; $lblBootLocale.AutoSize = $true; $lblBootLocale.Anchor = 'Left'; $lblBootLocale.Margin = New-Object System.Windows.Forms.Padding(0, 8, 8, 6)
-$flpLocale = New-Object System.Windows.Forms.FlowLayoutPanel; $flpLocale.Dock = 'Fill'; $flpLocale.AutoSize = $true; $flpLocale.AutoSizeMode = 'GrowAndShrink'; $flpLocale.WrapContents = $true
-$cboBootLocale = New-Object System.Windows.Forms.ComboBox; $cboBootLocale.DropDownStyle = 'DropDownList'; $cboBootLocale.Width = 205; $cboBootLocale.Margin = New-Object System.Windows.Forms.Padding(0, 4, 8, 4)
-$lblLocaleHint = New-Object System.Windows.Forms.Label; $lblLocaleHint.AutoSize = $true; $lblLocaleHint.ForeColor = [System.Drawing.Color]::DimGray; $lblLocaleHint.Margin = New-Object System.Windows.Forms.Padding(0, 8, 0, 4)
-[void]$flpLocale.Controls.AddRange(@($cboBootLocale, $lblLocaleHint))
-
-$chkDispMenu = New-Object System.Windows.Forms.CheckBox; $chkDispMenu.AutoSize = $true; $chkDispMenu.Anchor = 'Left'; $chkDispMenu.Margin = New-Object System.Windows.Forms.Padding(0, 6, 8, 4)
-$btnApplyGlobal = New-Object System.Windows.Forms.Button; $btnApplyGlobal.Size = New-Object System.Drawing.Size(180, 38); $btnApplyGlobal.Anchor = 'Right'
-$btnApplyGlobal.Font = New-Object System.Drawing.Font((Get-UiFontName), 9.5, [System.Drawing.FontStyle]::Bold)
-
-$tblGlobal.Controls.Add($lblTimeout, 0, 0)
-$tblGlobal.Controls.Add($flpTimeout, 1, 0)
-$tblGlobal.Controls.Add($lblBootLocale, 0, 1)
-$tblGlobal.Controls.Add($flpLocale, 1, 1)
-$tblGlobal.Controls.Add($chkDispMenu, 0, 2); $tblGlobal.SetColumnSpan($chkDispMenu, 2)
-$tblGlobal.Controls.Add($btnApplyGlobal, 2, 0); $tblGlobal.SetRowSpan($btnApplyGlobal, 3)
-
-# GroupBox B: Windows OS Advanced
-$grpOsAdv = New-Object System.Windows.Forms.GroupBox
-$grpOsAdv.Dock = 'Top'; $grpOsAdv.AutoSize = $true; $grpOsAdv.AutoSizeMode = 'GrowAndShrink'
-$grpOsAdv.Padding = New-Object System.Windows.Forms.Padding(10, 6, 10, 10)
-
-$tblOs = New-Object System.Windows.Forms.TableLayoutPanel
-$tblOs.Dock = 'Top'; $tblOs.AutoSize = $true; $tblOs.AutoSizeMode = 'GrowAndShrink'
-$tblOs.ColumnCount = 3; $tblOs.RowCount = 4
-[void]$tblOs.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle('AutoSize')))
-[void]$tblOs.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle('Percent', 100)))
-[void]$tblOs.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle('Absolute', 195)))
-[void]$tblOs.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('AutoSize')))
-[void]$tblOs.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('AutoSize')))
-[void]$tblOs.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('AutoSize')))
-[void]$tblOs.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('AutoSize')))
-[void]$grpOsAdv.Controls.Add($tblOs)
-
-$lblOsTarget = New-Object System.Windows.Forms.Label; $lblOsTarget.AutoSize = $true; $lblOsTarget.Anchor = 'Left'; $lblOsTarget.Margin = New-Object System.Windows.Forms.Padding(0, 8, 8, 6)
-$cboOsTarget = New-Object System.Windows.Forms.ComboBox; $cboOsTarget.DropDownStyle = 'DropDownList'; $cboOsTarget.DisplayMember = 'Label'; $cboOsTarget.Dock = 'Fill'; $cboOsTarget.Margin = New-Object System.Windows.Forms.Padding(0, 4, 10, 4)
-$lblPolicy = New-Object System.Windows.Forms.Label; $lblPolicy.AutoSize = $true; $lblPolicy.Anchor = 'Left'; $lblPolicy.Margin = New-Object System.Windows.Forms.Padding(0, 8, 8, 6)
-$cboPolicy = New-Object System.Windows.Forms.ComboBox; $cboPolicy.DropDownStyle = 'DropDownList'; $cboPolicy.Width = 360; $cboPolicy.Anchor = 'Left'; $cboPolicy.Margin = New-Object System.Windows.Forms.Padding(0, 4, 10, 4)
-$lblSafeBoot = New-Object System.Windows.Forms.Label; $lblSafeBoot.AutoSize = $true; $lblSafeBoot.Anchor = 'Left'; $lblSafeBoot.Margin = New-Object System.Windows.Forms.Padding(0, 8, 8, 6)
-$cboSafeBoot = New-Object System.Windows.Forms.ComboBox; $cboSafeBoot.DropDownStyle = 'DropDownList'; $cboSafeBoot.Width = 360; $cboSafeBoot.Anchor = 'Left'; $cboSafeBoot.Margin = New-Object System.Windows.Forms.Padding(0, 4, 10, 4)
-$chkTestSign = New-Object System.Windows.Forms.CheckBox; $chkTestSign.AutoSize = $true; $chkTestSign.Anchor = 'Left'; $chkTestSign.Margin = New-Object System.Windows.Forms.Padding(0, 6, 8, 4)
-$btnApplyOsAdv = New-Object System.Windows.Forms.Button; $btnApplyOsAdv.Size = New-Object System.Drawing.Size(180, 40); $btnApplyOsAdv.Anchor = 'Right'
-$btnApplyOsAdv.Font = New-Object System.Drawing.Font((Get-UiFontName), 9.5, [System.Drawing.FontStyle]::Bold)
-
-$tblOs.Controls.Add($lblOsTarget, 0, 0); $tblOs.Controls.Add($cboOsTarget, 1, 0)
-$tblOs.Controls.Add($lblPolicy, 0, 1);   $tblOs.Controls.Add($cboPolicy, 1, 1)
-$tblOs.Controls.Add($lblSafeBoot, 0, 2); $tblOs.Controls.Add($cboSafeBoot, 1, 2)
-$tblOs.Controls.Add($chkTestSign, 0, 3); $tblOs.SetColumnSpan($chkTestSign, 2)
-$tblOs.Controls.Add($btnApplyOsAdv, 2, 0); $tblOs.SetRowSpan($btnApplyOsAdv, 4)
-
-# GroupBox C: Quick Reboot
-$grpReboot = New-Object System.Windows.Forms.GroupBox
-$grpReboot.Dock = 'Top'; $grpReboot.AutoSize = $true; $grpReboot.AutoSizeMode = 'GrowAndShrink'
-$grpReboot.Padding = New-Object System.Windows.Forms.Padding(10, 8, 10, 10)
-$flpReboot = New-Object System.Windows.Forms.FlowLayoutPanel
-$flpReboot.Dock = 'Top'; $flpReboot.AutoSize = $true; $flpReboot.AutoSizeMode = 'GrowAndShrink'; $flpReboot.WrapContents = $true
-[void]$grpReboot.Controls.Add($flpReboot)
-
-$btnRebootUefi = New-TopButton ''; $btnRebootUefi.MinimumSize = New-Object System.Drawing.Size(220, 40)
-$btnRebootAdv  = New-TopButton ''; $btnRebootAdv.MinimumSize  = New-Object System.Drawing.Size(240, 40)
-$btnRebootNow  = New-TopButton ''; $btnRebootNow.MinimumSize  = New-Object System.Drawing.Size(160, 40)
-[void]$flpReboot.Controls.AddRange(@($btnRebootUefi, $btnRebootAdv, $btnRebootNow))
-
-$sp1 = New-Object System.Windows.Forms.Panel; $sp1.Dock = 'Top'; $sp1.Height = 10
-$sp2 = New-Object System.Windows.Forms.Panel; $sp2.Dock = 'Top'; $sp2.Height = 10
-[void]$pnlAdvScroll.Controls.AddRange(@($grpReboot, $sp2, $grpOsAdv, $sp1, $grpGlobal))
-
-# ===== 分頁 5 (Log) =====
-$tabLog = New-Object System.Windows.Forms.TabPage
-$tabLog.Padding = New-Object System.Windows.Forms.Padding(8)
-[void]$tabs.TabPages.Add($tabLog)
-
-$flpLogTop = New-Object System.Windows.Forms.FlowLayoutPanel
-$flpLogTop.Dock = 'Top'; $flpLogTop.Height = 38; $flpLogTop.WrapContents = $false
-[void]$tabLog.Controls.Add($flpLogTop)
-
-$btnCopyLog   = New-TopButton ''
-$btnClearLog  = New-TopButton ''
-$btnExportLog = New-TopButton ''
-[void]$flpLogTop.Controls.AddRange(@($btnCopyLog, $btnClearLog, $btnExportLog))
-
-$script:txtLog = New-Object System.Windows.Forms.TextBox
-$script:txtLog.Multiline = $true; $script:txtLog.ReadOnly = $true
-$script:txtLog.ScrollBars = 'Both'; $script:txtLog.WordWrap = $false
-$script:txtLog.Dock = 'Fill'
-$script:txtLog.Font = New-Object System.Drawing.Font('Consolas', 9.5)
-$script:txtLog.BackColor = [System.Drawing.Color]::FromArgb(250, 250, 250)
-[void]$tabLog.Controls.Add($script:txtLog)
-$script:txtLog.BringToFront()
-
-# ===== 右鍵快捷選單 =====
-function Copy-IdToClipboard {
-    param([string]$Id)
-    if ([string]::IsNullOrWhiteSpace($Id)) { return }
-    try { [System.Windows.Forms.Clipboard]::SetText($Id); Update-Status (T 'St_CopiedId' @($Id)) } catch {}
-}
-
-function Jump-ToAllTabById {
-    param([string]$Id)
-    if ([string]::IsNullOrWhiteSpace($Id)) { return }
-    $script:IsUiLoading = $true
-    try {
-        $cboAllFilter.SelectedIndex = 0
-        $txtSearchAll.Text = ''
-    } finally {
-        $script:IsUiLoading = $false
-    }
-    Render-AllList -SelectId $Id
-    $tabs.SelectedTab = $tabAll
-    $lvAll.Focus()
-    Show-DetailById $Id
-}
-
-$ctxMenu = New-Object System.Windows.Forms.ContextMenuStrip
-$miMTopDef = $ctxMenu.Items.Add(''); $miMDef = $ctxMenu.Items.Add(''); $miMSeq = $ctxMenu.Items.Add('')
-[void]$ctxMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
-$miMRen = $ctxMenu.Items.Add(''); $miMCopyId = $ctxMenu.Items.Add(''); $miMJump3 = $ctxMenu.Items.Add('')
-[void]$ctxMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
-$miMHide = $ctxMenu.Items.Add('')
-$lvMenu.ContextMenuStrip = $ctxMenu
-$ctxMenu.Add_Opening({ param($s, $e); if ($lvMenu.SelectedItems.Count -eq 0) { $e.Cancel = $true } })
-$miMTopDef.Add_Click({ $btnTopAndDef.PerformClick() })
-$miMDef.Add_Click({    $btnSetDefault.PerformClick() })
-$miMSeq.Add_Click({    $btnBootSeq.PerformClick() })
-$miMRen.Add_Click({    $btnRenameMenu.PerformClick() })
-$miMCopyId.Add_Click({ if ($lvMenu.SelectedItems.Count -gt 0) { Copy-IdToClipboard $lvMenu.SelectedItems[0].Tag } })
-$miMJump3.Add_Click({  if ($lvMenu.SelectedItems.Count -gt 0) { Jump-ToAllTabById $lvMenu.SelectedItems[0].Tag } })
-$miMHide.Add_Click({   $btnHideEntry.PerformClick() })
-
-$ctxFw = New-Object System.Windows.Forms.ContextMenuStrip
-$miFTop = $ctxFw.Items.Add(''); $miFBot = $ctxFw.Items.Add(''); $miFSeq = $ctxFw.Items.Add('')
-[void]$ctxFw.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
-$miFRen = $ctxFw.Items.Add(''); $miFCopyId = $ctxFw.Items.Add(''); $miFJump3 = $ctxFw.Items.Add('')
-[void]$ctxFw.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
-$miFHide = $ctxFw.Items.Add('')
-$lvFw.ContextMenuStrip = $ctxFw
-$ctxFw.Add_Opening({ param($s, $e); if ($lvFw.SelectedItems.Count -eq 0) { $e.Cancel = $true } })
-$miFTop.Add_Click({    $btnFwTop.PerformClick() })
-$miFBot.Add_Click({    $btnFwBottom.PerformClick() })
-$miFSeq.Add_Click({    $btnFwSeq.PerformClick() })
-$miFRen.Add_Click({    $btnRenameFw.PerformClick() })
-$miFCopyId.Add_Click({ if ($lvFw.SelectedItems.Count -gt 0) { Copy-IdToClipboard $lvFw.SelectedItems[0].Tag } })
-$miFJump3.Add_Click({  if ($lvFw.SelectedItems.Count -gt 0) { Jump-ToAllTabById $lvFw.SelectedItems[0].Tag } })
-$miFHide.Add_Click({   $btnFwHide.PerformClick() })
-
-$ctxAll = New-Object System.Windows.Forms.ContextMenuStrip
-$miAAddMenu = $ctxAll.Items.Add(''); $miAAddFw = $ctxAll.Items.Add(''); $miACopy = $ctxAll.Items.Add('')
-[void]$ctxAll.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
-$miARen = $ctxAll.Items.Add(''); $miACopyId = $ctxAll.Items.Add('')
-[void]$ctxAll.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
-$miADel = $ctxAll.Items.Add(''); $miADel.ForeColor = [System.Drawing.Color]::DarkRed
-$lvAll.ContextMenuStrip = $ctxAll
-$ctxAll.Add_Opening({
-    param($s, $e)
-    if ($lvAll.SelectedItems.Count -eq 0) { $e.Cancel = $true; return }
-    $miAAddFw.Enabled = ((-not $script:IsOffline) -and $script:HasUefi)
-})
-$miAAddMenu.Add_Click({ $btnAddToMenu.PerformClick() })
-$miAAddFw.Add_Click({   $btnAddToFw.PerformClick() })
-$miACopy.Add_Click({    $btnCopyEntry.PerformClick() })
-$miARen.Add_Click({     $btnRenameAll.PerformClick() })
-$miACopyId.Add_Click({  if ($lvAll.SelectedItems.Count -gt 0) { Copy-IdToClipboard $lvAll.SelectedItems[0].Tag } })
-$miADel.Add_Click({     $btnDeleteEntry.PerformClick() })
-
-# ===== 核心介面更新與即時三語重繪函式 =====
-function Update-Status { param([string]$Msg); $lblStatus.Text = $Msg }
-
-function Update-TopBarLayout {
-    if ($null -eq $pnlTop -or $pnlTop.IsDisposed) { return }
-    $availW = $pnlTop.ClientSize.Width - $pnlTop.Padding.Horizontal - $pnlLang.Width - 6
-    if ($availW -lt 200) { $availW = 200 }
-    $pref = $flpTopBtns.GetPreferredSize((New-Object System.Drawing.Size($availW, 0)))
-    $row1H = [Math]::Max(36, $pref.Height + 2)
-    $newTopH = $row1H + $pnlTopRow2.Height + $pnlTop.Padding.Vertical + 4
-    if ($pnlTop.Height -ne $newTopH) { $pnlTop.Height = $newTopH }
-}
-
-function Set-DirtyButtonStyle {
-    param([System.Windows.Forms.Button]$Btn, [bool]$Dirty, [string]$BaseText)
-    if ($Dirty) {
-        $Btn.BackColor = [System.Drawing.Color]::FromArgb(0, 120, 215)
-        $Btn.ForeColor = [System.Drawing.Color]::White
-        $Btn.Text = "$BaseText *"
-    } else {
-        $Btn.UseVisualStyleBackColor = $true
-        $Btn.ForeColor = [System.Drawing.Color]::Black
-        $Btn.Text = $BaseText
-    }
-}
-
-function Update-DirtyButtons {
-    Set-DirtyButtonStyle $btnSaveOrder   $script:OrderDirty   (T 'Btn_SaveOrder')
-    Set-DirtyButtonStyle $btnFwSave      $script:FwOrderDirty (T 'Btn_FwSave')
-    Set-DirtyButtonStyle $btnApplyGlobal $script:GlobalDirty  (T 'Adv_ApplyGlobal')
-    Set-DirtyButtonStyle $btnApplyOsAdv  $script:OsAdvDirty   (T 'Adv_ApplyOs')
-    $btnRevertOrder.Enabled = $script:OrderDirty
-    $btnFwRevert.Enabled    = $script:FwOrderDirty
-}
-
-function Get-SelectedBootLocaleValue {
-    $txt = [string]$cboBootLocale.SelectedItem
-    if ([string]::IsNullOrWhiteSpace($txt) -or $cboBootLocale.SelectedIndex -le 0) { return '' }
-    if ($txt -match '^([A-Za-z]{2,3}-[A-Za-z0-9\-]+)') { return $Matches[1] }
-    return $txt.Trim()
-}
-
-function Update-AdvDirtyFlags {
-    if ($script:IsUiLoading) { return }
-    $dispTo = [Math]::Min($script:Timeout, [int]$numTimeout.Maximum)
-    $toChanged = ($chkNoTimeout.Checked -ne $script:TimeoutInfinite) -or ((-not $chkNoTimeout.Checked) -and ([int]$numTimeout.Value -ne $dispTo))
-    $locChanged = ((Get-SelectedBootLocaleValue) -ine $script:BootMgrLocale)
-    $script:GlobalDirty = ($toChanged -or $locChanged -or ($chkDispMenu.Checked -ne $script:DispBootMenu))
-
-    $sel = $cboOsTarget.SelectedItem
-    if ($null -ne $sel -and $script:Entries.ContainsKey($sel.Id)) {
-        $e = $script:Entries[$sel.Id]
-        $curPolicyIdx = if ($e.BootMenuPolicy -ieq 'Legacy') { 1 } else { 0 }
-        $sb = ([string]$e.SafeBoot).Trim().ToLower()
-        $sba = Test-BcdBoolTrue $e.SafeBootAlternateShell
-        $curSbIdx = if ($sb -eq 'minimal' -and $sba) { 3 } elseif ($sb -eq 'minimal') { 1 } elseif ($sb -eq 'network') { 2 } else { 0 }
-        $curTs = Test-BcdBoolTrue $e.TestSigning
-        $script:OsAdvDirty = (($cboPolicy.SelectedIndex -ne $curPolicyIdx) -or ($cboSafeBoot.SelectedIndex -ne $curSbIdx) -or ($chkTestSign.Checked -ne $curTs))
-    } else {
-        $script:OsAdvDirty = $false
-    }
-    Update-DirtyButtons
-}
-
-function Apply-RowStyle {
-    param($Item, [string]$Id, $Diag, [bool]$IsBootSeq)
-    if ($Diag.Level -eq 'Error') {
-        $Item.BackColor = [System.Drawing.Color]::FromArgb(255, 235, 238); $Item.ForeColor = [System.Drawing.Color]::DarkRed
-    } elseif ($Diag.Level -eq 'Warn') {
-        $Item.BackColor = [System.Drawing.Color]::FromArgb(255, 243, 224); $Item.ForeColor = [System.Drawing.Color]::FromArgb(165, 80, 0)
-    } elseif ($Id -eq $script:CurrentId -and (-not $script:IsOffline)) {
-        $Item.BackColor = [System.Drawing.Color]::FromArgb(232, 245, 233)
-    }
-    if ($IsBootSeq -and $Diag.Level -eq 'Ok') { $Item.ForeColor = [System.Drawing.Color]::FromArgb(13, 71, 161) }
-}
-
-function Show-DetailById {
-    param([string]$Id)
-    if ([string]::IsNullOrWhiteSpace($Id)) { $txtDetail.Text = ''; return }
-    if ($script:Entries.ContainsKey($Id)) {
-        $e = $script:Entries[$Id]
-        $prefix = ''
-        if ($e.UnicodePatched) { $prefix += (T 'Detail_UnicodeName' @($e.Description)) + "`r`n" }
-        if (-not $script:IsOffline -and $e.Device -match '(?i)^partition=([A-Za-z]:)$') {
-            $dk = $Matches[1].ToUpper()
-            if ($script:DriveDiskMap.ContainsKey($dk)) { $prefix += (T 'Detail_PhysDisk' @($dk, $script:DriveDiskMap[$dk])) + "`r`n" }
-        }
-        if ($prefix) { $prefix += "--------------------------------------------------`r`n" }
-        $txtDetail.Text = $prefix + [string]$e.RawText
-    } else {
-        $txtDetail.Text = T 'Detail_Orphan' @($Id)
-    }
-}
-
-function Sync-DetailForActiveTab {
-    $tab = $tabs.SelectedTab
-    if ($tab -eq $tabMenu)     { Show-DetailById $(if ($lvMenu.SelectedItems.Count -gt 0) { $lvMenu.SelectedItems[0].Tag } else { '' }) }
-    elseif ($tab -eq $tabFw)   { Show-DetailById $(if ($lvFw.SelectedItems.Count -gt 0)   { $lvFw.SelectedItems[0].Tag }   else { '' }) }
-    elseif ($tab -eq $tabAll)  { Show-DetailById $(if ($lvAll.SelectedItems.Count -gt 0)  { $lvAll.SelectedItems[0].Tag }  else { '' }) }
-    elseif ($tab -eq $tabAdv)  { $sel = $cboOsTarget.SelectedItem; Show-DetailById $(if ($null -ne $sel) { $sel.Id } else { '' }) }
-}
-
-function Select-ListViewByTag {
-    param([System.Windows.Forms.ListView]$Lv, [string]$TargetId)
-    if ([string]::IsNullOrWhiteSpace($TargetId)) { return }
-    foreach ($it in $Lv.Items) {
-        if ([string]$it.Tag -eq $TargetId) { $it.Selected = $true; $it.Focused = $true; $it.EnsureVisible(); return }
-    }
-}
-
-function Render-MenuList {
-    param([int]$SelectIndex = -1, [string]$SelectId = '')
-    $lvMenu.BeginUpdate(); $lvMenu.Items.Clear()
-    for ($i = 0; $i -lt $script:MenuOrder.Count; $i++) {
-        $id = [string]$script:MenuOrder[$i]
-        $entry = if ($script:Entries.ContainsKey($id)) { $script:Entries[$id] } else { $null }
-        $diag = Get-EntryDiagnosis $id
-        $desc = if ($entry) { Get-EntryDisplayName $entry } else { T 'Tag_OrphanItem' }
-        $loc  = Format-LocationLabel $entry
-
-        $tags = @()
-        if ($id -eq $script:DefaultId) { $tags += T 'Tag_Default' }
-        if ($id -eq $script:CurrentId -and (-not $script:IsOffline)) { $tags += T 'Tag_Current' }
-        if ($id -eq $script:BootSeqId) { $tags += T 'Tag_NextBoot' }
-
-        $item = New-Object System.Windows.Forms.ListViewItem([string]($i + 1))
-        [void]$item.SubItems.Add([string]($tags -join ' / '))
-        [void]$item.SubItems.Add([string]$desc)
-        [void]$item.SubItems.Add([string]$diag.Text)
-        [void]$item.SubItems.Add([string]$loc)
-        [void]$item.SubItems.Add([string]$id)
-        $item.Tag = $id
-        Apply-RowStyle -Item $item -Id $id -Diag $diag -IsBootSeq ($id -eq $script:BootSeqId)
-        [void]$lvMenu.Items.Add($item)
-    }
-    $lvMenu.EndUpdate(); Update-DirtyButtons
-    if ($SelectIndex -ge 0 -and $SelectIndex -lt $lvMenu.Items.Count) {
-        $lvMenu.Items[$SelectIndex].Selected = $true; $lvMenu.Items[$SelectIndex].Focused = $true; $lvMenu.Items[$SelectIndex].EnsureVisible()
-    } elseif ($SelectId) { Select-ListViewByTag -Lv $lvMenu -TargetId $SelectId }
-}
-
-function Render-FwList {
-    param([int]$SelectIndex = -1, [string]$SelectId = '')
-    $lvFw.BeginUpdate(); $lvFw.Items.Clear()
-    $canUseFw = (-not $script:IsOffline) -and $script:HasUefi
-    foreach ($ctrl in @($btnFwTop, $btnFwUp, $btnFwDown, $btnFwBottom, $btnFwSave, $btnFwSeq, $btnFwClearSeq, $btnRenameFw, $btnFwHide)) { $ctrl.Enabled = $canUseFw }
-    $btnAddToFw.Enabled = $canUseFw
-
-    if ($canUseFw) {
-        for ($i = 0; $i -lt $script:FwOrder.Count; $i++) {
-            $id = [string]$script:FwOrder[$i]
-            $entry = if ($script:Entries.ContainsKey($id)) { $script:Entries[$id] } else { $null }
-            $diag = Get-EntryDiagnosis $id
-            $desc = if ($entry) { Get-EntryDisplayName $entry } else { T 'Tag_OrphanFw' }
-            $loc  = Format-LocationLabel $entry
-
-            $tags = @()
-            if ($i -eq 0) { $tags += T 'Tag_First' }
-            if ($id -eq $script:BootMgrId) { $tags += T 'Tag_WinMgr' }
-            elseif ($null -ne $entry -and $script:BootMgrDevice -and ($entry.Device -ieq $script:BootMgrDevice)) { $tags += T 'Tag_CurEfi' }
-            if ($id -eq $script:FwBootSeqId) { $tags += T 'Tag_NextBoot' }
-
-            $item = New-Object System.Windows.Forms.ListViewItem([string]($i + 1))
-            [void]$item.SubItems.Add([string]($tags -join ' / '))
-            [void]$item.SubItems.Add([string]$desc)
-            [void]$item.SubItems.Add([string]$diag.Text)
-            [void]$item.SubItems.Add([string]$loc)
-            [void]$item.SubItems.Add([string]$id)
-            $item.Tag = $id
-            Apply-RowStyle -Item $item -Id $id -Diag $diag -IsBootSeq ($id -eq $script:FwBootSeqId)
-            [void]$lvFw.Items.Add($item)
-        }
-    }
-    $lvFw.EndUpdate(); Update-DirtyButtons
-    if ($SelectIndex -ge 0 -and $SelectIndex -lt $lvFw.Items.Count) {
-        $lvFw.Items[$SelectIndex].Selected = $true; $lvFw.Items[$SelectIndex].Focused = $true; $lvFw.Items[$SelectIndex].EnsureVisible()
-    } elseif ($SelectId) { Select-ListViewByTag -Lv $lvFw -TargetId $SelectId }
-}
-
-function Render-AllList {
-    param([string]$SelectId = '')
-    $lvAll.BeginUpdate(); $lvAll.Items.Clear()
-    $filterIdx = $cboAllFilter.SelectedIndex; if ($filterIdx -lt 0) { $filterIdx = 0 }
-    $kw = $txtSearchAll.Text.Trim()
-    $shownIds = @{}
-
-    foreach ($e in $script:EntryList) {
-        $eid = [string]$e.Id; $shownIds[$eid] = $true
-        $idxMenu = $script:MenuOrder.IndexOf($eid)
-        $idxFw   = $script:FwOrder.IndexOf($eid)
-        $isProt  = ($script:ProtectedIds -contains $eid)
-        $isWinRe = ($e.IsWinRe -or $script:WinReRefIds.ContainsKey($eid))
-        $isHib   = ($e.IsResume -or $script:HibernateRefIds.ContainsKey($eid))
-        $diag    = Get-EntryDiagnosis $eid
-
-        $pass = $true
-        switch ($filterIdx) {
-            1 { $pass = ($diag.Level -ne 'Ok') }
-            2 { $pass = ($idxMenu -lt 0 -and $idxFw -lt 0 -and (-not $isProt) -and (-not $isWinRe) -and (-not $isHib)) }
-            3 { $pass = $e.IsOsLoader }
-            4 { $pass = ($e.IsFirmwareApp -or $idxFw -ge 0) }
-        }
-        if (-not $pass) { continue }
-
-        $desc = Get-EntryDisplayName $e
-        $loc  = Format-LocationLabel $e
-        if ($kw) {
-            $hay = "$desc $($e.Type) $loc $eid $($diag.Text)"
-            if ($hay.IndexOf($kw, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
-        }
-
-        $states = @()
-        if ($idxMenu -ge 0) { $states += (T 'Tag_MenuIdx' @($idxMenu + 1)) }
-        if ($idxFw -ge 0)   { $states += (T 'Tag_FwIdx' @($idxFw + 1)) }
-        if ($states.Count -eq 0) {
-            if ($isProt)     { $states += T 'Tag_SysReserved' }
-            elseif ($isWinRe){ $states += T 'Tag_WinRe' }
-            elseif ($isHib)  { $states += T 'Tag_Hibernate' }
-            else             { $states += T 'Tag_NotInMenu' }
-        }
-
-        $item = New-Object System.Windows.Forms.ListViewItem([string]($states -join ' / '))
-        [void]$item.SubItems.Add([string]$diag.Text)
-        [void]$item.SubItems.Add([string]$desc)
-        [void]$item.SubItems.Add([string]$e.Type)
-        [void]$item.SubItems.Add([string]$loc)
-        [void]$item.SubItems.Add([string]$eid)
-        $item.Tag = $eid
-
-        if ($diag.Level -ne 'Ok' -or ($eid -eq $script:CurrentId -and (-not $script:IsOffline))) {
-            Apply-RowStyle -Item $item -Id $eid -Diag $diag -IsBootSeq $false
-        } elseif ($idxMenu -lt 0 -and $idxFw -lt 0 -and (-not $isProt) -and (-not $isWinRe) -and (-not $isHib)) {
-            $item.ForeColor = [System.Drawing.Color]::DimGray
-        }
-        [void]$lvAll.Items.Add($item)
-    }
-
-    if ($filterIdx -in @(0, 1)) {
-        $residualIds = New-Object System.Collections.ArrayList
-        foreach ($mid in $script:MenuOrder) { if (-not $shownIds.ContainsKey($mid)) { $shownIds[$mid] = $true; [void]$residualIds.Add([string]$mid) } }
-        foreach ($fid in $script:FwOrder)   { if (-not $shownIds.ContainsKey($fid)) { $shownIds[$fid] = $true; [void]$residualIds.Add([string]$fid) } }
-
-        foreach ($rid in $residualIds) {
-            $diag = Get-EntryDiagnosis $rid
-            $orpName = T 'Tag_OrphanItem'; $orpType = T 'Tag_OrphanType'
-            if ($kw -and ("$orpName $orpType $rid $($diag.Text)").IndexOf($kw, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
-            $idxMenu = $script:MenuOrder.IndexOf($rid); $idxFw = $script:FwOrder.IndexOf($rid)
-            $states = @()
-            if ($idxMenu -ge 0) { $states += (T 'Tag_MenuIdx' @($idxMenu + 1)) }
-            if ($idxFw -ge 0)   { $states += (T 'Tag_FwIdx' @($idxFw + 1)) }
-
-            $item = New-Object System.Windows.Forms.ListViewItem([string]($states -join ' / '))
-            [void]$item.SubItems.Add([string]$diag.Text)
-            [void]$item.SubItems.Add([string]$orpName)
-            [void]$item.SubItems.Add([string]$orpType)
-            [void]$item.SubItems.Add('')
-            [void]$item.SubItems.Add([string]$rid)
-            $item.Tag = $rid
-            Apply-RowStyle -Item $item -Id $rid -Diag $diag -IsBootSeq $false
-            [void]$lvAll.Items.Add($item)
-        }
-    }
-    $lvAll.EndUpdate()
-    if ($SelectId) { Select-ListViewByTag -Lv $lvAll -TargetId $SelectId }
-}
-
-function Populate-BootLocaleCombo {
-    param([string]$CurrentLocale)
-    $cboBootLocale.Items.Clear()
-    $presets = @(
-        (T 'Adv_LocaleUnset'),
-        'zh-HK (繁體中文 - 香港)',
-        'zh-TW (繁體中文 - 台灣)',
-        'zh-CN (简体中文)',
-        'en-US (English - US)'
+)
+if not exist "!TMP_BASE!" mkdir "!TMP_BASE!" >nul 2>&1
+
+set "WORKDIR="
+for /l %%R in (1,1,10) do (
+    if not defined WORKDIR (
+        set "TS_UNIQ=!TIME:~6,2!!TIME:~9,2!_!RANDOM!"
+        set "TS_UNIQ=!TS_UNIQ: =0!"
+        set "CAND_WD=!TMP_BASE!\BCDPE_!TS_UNIQ!"
+        if not exist "!CAND_WD!" (
+            mkdir "!CAND_WD!" >nul 2>&1
+            if exist "!CAND_WD!" (
+                > "!CAND_WD!\.probe" echo ok 2>nul
+                if exist "!CAND_WD!\.probe" (
+                    del /f /q "!CAND_WD!\.probe" >nul 2>&1
+                    set "WORKDIR=!CAND_WD!"
+                )
+            )
+        )
     )
-    foreach ($p in $presets) { [void]$cboBootLocale.Items.Add($p) }
-    $selIdx = 0
-    if (-not [string]::IsNullOrWhiteSpace($CurrentLocale)) {
-        $found = -1
-        for ($i = 1; $i -lt $cboBootLocale.Items.Count; $i++) {
-            if ([string]$cboBootLocale.Items[$i] -match "^$([regex]::Escape($CurrentLocale))\b") { $found = $i; break }
-        }
-        $selIdx = if ($found -ge 0) { $found } else { $cboBootLocale.Items.Add($CurrentLocale) }
-    }
-    $cboBootLocale.SelectedIndex = $selIdx
-}
-
-function Sync-OsAdvControls {
-    $script:IsUiLoading = $true
-    try {
-        $sel = $cboOsTarget.SelectedItem
-        if ($null -eq $sel -or (-not $script:Entries.ContainsKey($sel.Id))) {
-            $cboPolicy.Enabled = $false; $cboSafeBoot.Enabled = $false; $chkTestSign.Enabled = $false; $btnApplyOsAdv.Enabled = $false
-            $script:LastOsTargetId = ''; $script:OsAdvDirty = $false
-            return
-        }
-        $cboPolicy.Enabled = $true; $cboSafeBoot.Enabled = $true; $chkTestSign.Enabled = $true; $btnApplyOsAdv.Enabled = $true
-        $e = $script:Entries[$sel.Id]
-        $script:LastOsTargetId = $sel.Id
-        $cboPolicy.SelectedIndex = if ($e.BootMenuPolicy -ieq 'Legacy') { 1 } else { 0 }
-        $sb = ([string]$e.SafeBoot).Trim().ToLower()
-        $sba = Test-BcdBoolTrue $e.SafeBootAlternateShell
-        $cboSafeBoot.SelectedIndex = if ($sb -eq 'minimal' -and $sba) { 3 } elseif ($sb -eq 'minimal') { 1 } elseif ($sb -eq 'network') { 2 } else { 0 }
-        $chkTestSign.Checked = Test-BcdBoolTrue $e.TestSigning
-        $script:OsAdvDirty = $false
-    } finally {
-        $script:IsUiLoading = $false
-        Update-DirtyButtons
-    }
-    if ($tabs.SelectedTab -eq $tabAdv -and $null -ne $cboOsTarget.SelectedItem) { Show-DetailById $cboOsTarget.SelectedItem.Id }
-}
-
-function Populate-OsTargetCombo {
-    param([string]$KeepId = '', [switch]$SkipSync)
-    $script:IsUiLoading = $true
-    try {
-        $cboOsTarget.Items.Clear()
-        $targetIdx = -1; $i = 0
-        foreach ($e in $script:EntryList) {
-            if ($e.IsOsLoader) {
-                $tag = ''
-                if ($e.Id -eq $script:DefaultId) { $tag += (T 'Tag_ComboDef') }
-                if ($e.Id -eq $script:CurrentId -and (-not $script:IsOffline)) { $tag += (T 'Tag_ComboCur') }
-                $lbl = "$(if ($tag) { "$tag " } else { '' })$(Get-EntryDisplayName $e) — $($e.Id)"
-                [void]$cboOsTarget.Items.Add([PSCustomObject]@{ Id = $e.Id; Label = $lbl })
-                if ($KeepId -and $e.Id -eq $KeepId) { $targetIdx = $i }
-                elseif ($targetIdx -lt 0 -and $e.Id -eq $script:DefaultId) { $targetIdx = $i }
-                elseif ($targetIdx -lt 0 -and $e.Id -eq $script:CurrentId) { $targetIdx = $i }
-                $i++
-            }
-        }
-        if ($cboOsTarget.Items.Count -gt 0) {
-            if ($targetIdx -lt 0) { $targetIdx = 0 }
-            $cboOsTarget.SelectedIndex = $targetIdx
-        }
-    } finally {
-        $script:IsUiLoading = $false
-    }
-    if (-not $SkipSync) { Sync-OsAdvControls }
-}
-
-function Update-ModeBanner {
-    $adminTag = T 'Boot_AdminTag'
-    $baseTitle = "$(T 'Boot_Title') v$($script:AppVersion)"
-    if ($script:IsOffline) {
-        $lblMode.Text = T 'Top_ModeOffline' @($script:StorePath)
-        $toolTip.SetToolTip($lblMode, $script:StorePath)
-        $lblMode.ForeColor = [System.Drawing.Color]::FromArgb(191, 54, 12)
-        $btnLiveStore.Enabled = $true
-        $form.Text = "$baseTitle $(T 'Boot_OfflineTag') $adminTag"
-    } else {
-        $blTag = if ($script:BitLockerOn) { T 'Top_ModeBlTag' } else { '' }
-        $lblMode.Text = T 'Top_ModeLive' @($blTag)
-        $toolTip.SetToolTip($lblMode, (T 'Top_ModeLiveTip'))
-        $lblMode.ForeColor = if ($script:BitLockerOn) { [System.Drawing.Color]::FromArgb(165, 80, 0) } else { [System.Drawing.Color]::FromArgb(27, 94, 32) }
-        $btnLiveStore.Enabled = $false
-        $form.Text = "$baseTitle $adminTag"
-    }
-}
-
-function Get-WarnCount {
-    $cnt = 0; $seen = @{}
-    foreach ($e in $script:EntryList) { $seen[$e.Id] = $true; if ((Get-EntryDiagnosis $e.Id).Level -ne 'Ok') { $cnt++ } }
-    foreach ($id in ($script:MenuOrder + $script:FwOrder)) { if (-not $seen.ContainsKey($id)) { $seen[$id] = $true; $cnt++ } }
-    return $cnt
-}
-
-function Set-UiLanguage {
-    param([string]$NewLang, [switch]$Persist, [switch]$RerenderLists)
-    if ($NewLang -notin @('en', 'tc', 'sc')) { $NewLang = 'en' }
-    $script:Lang = $NewLang
-    if ($Persist) { Save-LangPref $NewLang }
-
-    $script:IsUiLoading = $true
-    try {
-        $fn = Get-UiFontName
-        $form.Font = New-Object System.Drawing.Font($fn, 9.5)
-        $boldFont = New-Object System.Drawing.Font($fn, 9.5, [System.Drawing.FontStyle]::Bold)
-        $lblMode.Font = New-Object System.Drawing.Font($fn, 9, [System.Drawing.FontStyle]::Bold)
-        foreach ($b in @($btnTopAndDef, $btnSaveOrder, $btnFwSave, $btnApplyGlobal, $btnApplyOsAdv)) { $b.Font = $boldFont }
-
-        $cboLang.SelectedIndex = switch ($NewLang) { 'en' { 0 } 'tc' { 1 } 'sc' { 2 } default { 0 } }
-
-        # 頂部工具列
-        $btnRefresh.Text     = T 'Top_Refresh'
-        $btnBackup.Text      = T 'Top_Backup'
-        $btnRestore.Text     = T 'Top_Restore'
-        $btnRestoreAuto.Text = T 'Top_RestoreAuto'
-        $btnAutoBakDir.Text  = T 'Top_AutoBakDir'
-        $btnOpenStore.Text   = T 'Top_OpenStore'
-        $btnLiveStore.Text   = T 'Top_LiveStore'
-        $btnExportRpt.Text   = T 'Top_ExportRpt'
-        $toolTip.SetToolTip($btnRestoreAuto, (T 'Top_TipRestoreAuto' @($script:AutoBackupDir)))
-        $toolTip.SetToolTip($btnAutoBakDir,  (T 'Top_TipAutoBakDir'  @($script:AutoBackupDir)))
-        $lblLegend.Text = T 'Top_Legend'
-        Update-ModeBanner
-
-        # 分頁與群組標題
-        $tabMenu.Text   = T 'Tab_Menu'
-        $tabFw.Text     = T 'Tab_Fw'
-        $tabAll.Text    = T 'Tab_All'
-        $tabAdv.Text    = T 'Tab_Adv'
-        $tabLog.Text    = T 'Tab_Log'
-        $grpDetail.Text = T 'Grp_Detail'
-
-        # 欄標頭
-        $lvMenu.Columns[0].Text = T 'Col_Num';      $lvMenu.Columns[1].Text = T 'Col_Tag';  $lvMenu.Columns[2].Text = T 'Col_MenuName'
-        $lvMenu.Columns[3].Text = T 'Col_Diag';     $lvMenu.Columns[4].Text = T 'Col_Loc';  $lvMenu.Columns[5].Text = T 'Col_Guid'
-        $lvFw.Columns[0].Text   = T 'Col_Num';      $lvFw.Columns[1].Text   = T 'Col_Tag';  $lvFw.Columns[2].Text   = T 'Col_FwName'
-        $lvFw.Columns[3].Text   = T 'Col_Diag';     $lvFw.Columns[4].Text   = T 'Col_Loc';  $lvFw.Columns[5].Text   = T 'Col_Guid'
-        $lvAll.Columns[0].Text  = T 'Col_State';    $lvAll.Columns[1].Text  = T 'Col_Diag'; $lvAll.Columns[2].Text  = T 'Col_Desc'
-        $lvAll.Columns[3].Text  = T 'Col_Type';     $lvAll.Columns[4].Text  = T 'Col_Loc';  $lvAll.Columns[5].Text  = T 'Col_Guid'
-
-        # 側邊按鈕與說明
-        $btnTopAndDef.Text    = T 'Btn_TopAndDef'
-        $btnMoveTop.Text      = T 'Btn_MoveTop';    $btnFwTop.Text      = T 'Btn_MoveTop'
-        $btnMoveUp.Text       = T 'Btn_MoveUp';     $btnFwUp.Text       = T 'Btn_MoveUp'
-        $btnMoveDown.Text     = T 'Btn_MoveDown';   $btnFwDown.Text     = T 'Btn_MoveDown'
-        $btnMoveBottom.Text   = T 'Btn_MoveBottom'; $btnFwBottom.Text   = T 'Btn_MoveBottom'
-        $btnRevertOrder.Text  = T 'Btn_Revert';     $btnFwRevert.Text   = T 'Btn_Revert'
-        $btnSetDefault.Text   = T 'Btn_SetDefault'
-        $btnBootSeq.Text      = T 'Btn_BootSeq'
-        $btnClearBootSeq.Text = T 'Btn_ClearBootSeq'
-        $btnFwSeq.Text        = T 'Btn_FwSeq'
-        $btnFwClearSeq.Text   = T 'Btn_FwClearSeq'
-        $btnRenameMenu.Text   = T 'Btn_Rename';     $btnRenameFw.Text = T 'Btn_Rename'; $btnRenameAll.Text = T 'Btn_Rename'
-        $btnHideEntry.Text    = T 'Btn_HideMenu'
-        $btnFwHide.Text       = T 'Btn_FwHide'
-        $btnAddToMenu.Text    = T 'Btn_AddToMenu'
-        $btnAddToFw.Text      = T 'Btn_AddToFw'
-        $btnCopyEntry.Text    = T 'Btn_CopyEntry'
-        $btnDeleteEntry.Text  = T 'Btn_DeleteEntry'
-        $lblFwNote.Text       = T 'Lbl_FwNote'
-        $lblSafeNote.Text     = T 'Lbl_SafeNote'
-
-        # 分頁 3 篩選（保留原 SelectedIndex）
-        $lblFilterMode.Text  = T 'Lbl_FilterMode'
-        $lblSearchAll.Text   = T 'Lbl_Search'
-        $btnClearSearch.Text = T 'Btn_Clear'
-        $oldFlt = $cboAllFilter.SelectedIndex; if ($oldFlt -lt 0) { $oldFlt = 0 }
-        $cboAllFilter.Items.Clear()
-        [void]$cboAllFilter.Items.AddRange(@((T 'Filter_All'), (T 'Filter_Issues'), (T 'Filter_Hidden'), (T 'Filter_Os'), (T 'Filter_Fw')))
-        $cboAllFilter.SelectedIndex = [Math]::Min($oldFlt, $cboAllFilter.Items.Count - 1)
-
-        # 分頁 4
-        $grpGlobal.Text     = T 'Adv_GrpGlobal'
-        $lblTimeout.Text    = T 'Adv_Timeout'
-        $chkNoTimeout.Text  = T 'Adv_NoTimeout'
-        $lblBootLocale.Text = T 'Adv_Locale'
-        $lblLocaleHint.Text = T 'Adv_LocaleHint'
-        $chkDispMenu.Text   = T 'Adv_DispMenu'
-        $curLocSel = Get-SelectedBootLocaleValue
-        Populate-BootLocaleCombo -CurrentLocale $(if ($cboBootLocale.Items.Count -gt 0) { $curLocSel } else { $script:BootMgrLocale })
-
-        $grpOsAdv.Text     = T 'Adv_GrpOs'
-        $lblOsTarget.Text  = T 'Adv_OsTarget'
-        $lblPolicy.Text    = T 'Adv_Policy'
-        $lblSafeBoot.Text  = T 'Adv_SafeBoot'
-        $chkTestSign.Text  = T 'Adv_TestSign'
-        $oldPol = $cboPolicy.SelectedIndex; if ($oldPol -lt 0) { $oldPol = 0 }
-        $cboPolicy.Items.Clear()
-        [void]$cboPolicy.Items.AddRange(@((T 'Adv_PolicyStd'), (T 'Adv_PolicyLeg')))
-        $cboPolicy.SelectedIndex = [Math]::Min($oldPol, $cboPolicy.Items.Count - 1)
-
-        $oldSb = $cboSafeBoot.SelectedIndex; if ($oldSb -lt 0) { $oldSb = 0 }
-        $cboSafeBoot.Items.Clear()
-        [void]$cboSafeBoot.Items.AddRange(@((T 'Adv_SbOff'), (T 'Adv_SbMin'), (T 'Adv_SbNet'), (T 'Adv_SbCmd')))
-        $cboSafeBoot.SelectedIndex = [Math]::Min($oldSb, $cboSafeBoot.Items.Count - 1)
-
-        $grpReboot.Text     = T 'Adv_GrpReboot'
-        $btnRebootUefi.Text = T 'Adv_RebootUefi'
-        $btnRebootAdv.Text  = T 'Adv_RebootAdv'
-        $btnRebootNow.Text  = T 'Adv_RebootNow'
-
-        # 分頁 5
-        $btnCopyLog.Text   = T 'Btn_CopyLog'
-        $btnClearLog.Text  = T 'Btn_ClearLog'
-        $btnExportLog.Text = T 'Btn_ExportLog'
-
-        # 右鍵選單
-        $miMTopDef.Text = T 'Btn_TopAndDef'; $miMDef.Text = T 'Btn_SetDefault'; $miMSeq.Text = T 'Btn_BootSeq'
-        $miMRen.Text = T 'Btn_Rename'; $miMCopyId.Text = T 'Ctx_CopyGuid'; $miMJump3.Text = T 'Ctx_JumpTab3'; $miMHide.Text = T 'Btn_HideMenu'
-        $miFTop.Text = T 'Btn_MoveTop'; $miFBot.Text = T 'Btn_MoveBottom'; $miFSeq.Text = T 'Btn_FwSeq'
-        $miFRen.Text = T 'Btn_Rename'; $miFCopyId.Text = T 'Ctx_CopyGuid'; $miFJump3.Text = T 'Ctx_JumpTab3'; $miFHide.Text = T 'Btn_FwHide'
-        $miAAddMenu.Text = T 'Btn_AddToMenu'; $miAAddFw.Text = T 'Btn_AddToFw'; $miACopy.Text = T 'Btn_CopyEntry'
-        $miARen.Text = T 'Btn_Rename'; $miACopyId.Text = T 'Ctx_CopyGuid'; $miADel.Text = T 'Btn_DeleteEntry'
-
-        Update-DirtyButtons
-        Update-TopBarLayout
-    } finally {
-        $script:IsUiLoading = $false
-    }
-
-    if ($RerenderLists) {
-        $selM = if ($lvMenu.SelectedItems.Count -gt 0) { [string]$lvMenu.SelectedItems[0].Tag } else { '' }
-        $selF = if ($lvFw.SelectedItems.Count -gt 0)   { [string]$lvFw.SelectedItems[0].Tag }   else { '' }
-        $selA = if ($lvAll.SelectedItems.Count -gt 0)  { [string]$lvAll.SelectedItems[0].Tag }  else { '' }
-        $selOs = if ($null -ne $cboOsTarget.SelectedItem) { [string]$cboOsTarget.SelectedItem.Id } else { '' }
-        Render-MenuList -SelectId $selM
-        Render-FwList   -SelectId $selF
-        Render-AllList  -SelectId $selA
-        Populate-OsTargetCombo -KeepId $selOs -SkipSync
-        Sync-DetailForActiveTab
-        Update-Status (T 'Status_Loaded' @($script:MenuOrder.Count, $script:FwOrder.Count, $script:EntryList.Count, (Get-WarnCount)))
-    }
-}
-
-function Load-BcdData {
-    param([string]$KeepOsId = '', [string]$SelectMenuId = '', [string]$SelectAllId = '', [switch]$RebuildDiskMap)
-    try {
-        $prevMenuId = if ($SelectMenuId) { $SelectMenuId } elseif ($lvMenu.SelectedItems.Count -gt 0) { [string]$lvMenu.SelectedItems[0].Tag } else { '' }
-        $prevFwId   = if ($lvFw.SelectedItems.Count -gt 0)   { [string]$lvFw.SelectedItems[0].Tag }   else { '' }
-        $prevAllId  = if ($SelectAllId)  { $SelectAllId }  elseif ($lvAll.SelectedItems.Count -gt 0)  { [string]$lvAll.SelectedItems[0].Tag }  else { '' }
-
-        $script:Entries.Clear(); $script:EntryList.Clear(); $script:MenuOrder.Clear(); $script:FwOrder.Clear()
-        $script:DiagCache.Clear(); $script:WinReRefIds.Clear(); $script:HibernateRefIds.Clear()
-        $script:SavedMenuOrder = @(); $script:SavedFwOrder = @()
-        $script:BootMgrDevice = ''; $script:BootMgrLocale = ''; $script:CurrentId = ''; $script:DefaultId = ''
-        $script:BootSeqId = ''; $script:FwBootSeqId = ''
-        $script:Timeout = 30; $script:TimeoutInfinite = $false; $script:DispBootMenu = $false; $script:HasUefi = $false
-        $script:OrderDirty = $false; $script:FwOrderDirty = $false; $script:GlobalDirty = $false; $script:OsAdvDirty = $false
-        $txtDetail.Text = ''
-        Update-ModeBanner
-
-        if (-not $script:IsOffline) {
-            if ($RebuildDiskMap -or $script:DriveDiskMap.Count -eq 0) { $script:DriveDiskMap = Build-DriveDiskMap }
-            $rCur = Invoke-BcdEdit @('/enum', '{current}', '/v') -QuietLog
-            if ($rCur.ExitCode -eq 0) {
-                $curList = @(Parse-BcdText $rCur.Output)
-                if ($curList.Count -gt 0) { $script:CurrentId = [string]$curList[0].Id }
-            }
-        }
-
-        $rAll = Invoke-BcdEdit @('/enum', 'all', '/v') -QuietLog
-        if ($rAll.ExitCode -ne 0) {
-            [void](Show-MsgBox -Text (T 'Msg_ReadFail' @($rAll.Output)) -Title (T 'Common_Error') -Icon Error)
-            return $false
-        }
-        foreach ($e in @(Parse-BcdText $rAll.Output)) {
-            if (-not $script:Entries.ContainsKey($e.Id)) {
-                $script:Entries[$e.Id] = $e; [void]$script:EntryList.Add($e)
-                if ($e.RecoveryId) { $script:WinReRefIds[$e.RecoveryId] = $e.Id }
-                if ($e.ResumeId)   { $script:HibernateRefIds[$e.ResumeId] = $e.Id }
-            }
-        }
-        if ($script:EntryList.Count -gt 0) {
-            $emptyDesc = @($script:EntryList | Where-Object { [string]::IsNullOrWhiteSpace($_.Description) }).Count
-            if ($emptyDesc -eq $script:EntryList.Count) {
-                Add-Log '[Warning] bcdedit text attributes could not be parsed (non-EN/ZH OS locale?); falling back to WMI metadata where available.'
-            }
-        }
-
-        if (-not $script:IsOffline) {
-            $rFwMgr = Invoke-BcdEdit @('/enum', '{fwbootmgr}', '/v') -QuietLog
-            if ($rFwMgr.ExitCode -eq 0) {
-                $fwMgrList = @(Parse-BcdText $rFwMgr.Output)
-                if ($fwMgrList.Count -gt 0) {
-                    $script:HasUefi = $true
-                    $fwMgr = $fwMgrList[0]; $script:FwBootMgrId = [string]$fwMgr.Id
-                    foreach ($fid in $fwMgr.DisplayOrder) { [void]$script:FwOrder.Add([string]$fid) }
-                    if ($fwMgr.BootSequence.Count -gt 0) { $script:FwBootSeqId = [string]$fwMgr.BootSequence[0] }
-                    $rFw = Invoke-BcdEdit @('/enum', 'firmware', '/v') -QuietLog
-                    if ($rFw.ExitCode -eq 0) {
-                        foreach ($e in @(Parse-BcdText $rFw.Output)) {
-                            if (-not $script:Entries.ContainsKey($e.Id)) { $script:Entries[$e.Id] = $e; [void]$script:EntryList.Add($e) }
-                        }
-                    }
-                }
-            }
-        }
-
-        $mgrOk = $false
-        $rMgr = Invoke-BcdEdit @('/enum', '{bootmgr}', '/v') -QuietLog
-        if ($rMgr.ExitCode -eq 0) {
-            $mgrList = @(Parse-BcdText $rMgr.Output)
-            if ($mgrList.Count -gt 0) {
-                $mgrOk = $true
-                $mgr = $mgrList[0]
-                $script:BootMgrId = [string]$mgr.Id; $script:BootMgrDevice = [string]$mgr.Device
-                $script:BootMgrLocale = [string]$mgr.Locale; $script:DefaultId = [string]$mgr.DefaultId
-                foreach ($oid in $mgr.DisplayOrder) { [void]$script:MenuOrder.Add([string]$oid) }
-                if ($mgr.BootSequence.Count -gt 0) { $script:BootSeqId = [string]$mgr.BootSequence[0] }
-
-                $script:IsUiLoading = $true
-                try {
-                    $script:DispBootMenu = Test-BcdBoolTrue $mgr.DisplayBootMenu
-                    $chkDispMenu.Checked = $script:DispBootMenu
-                    if ([string]::IsNullOrWhiteSpace($mgr.Timeout)) {
-                        $script:TimeoutInfinite = $true; $script:Timeout = 30
-                        $chkNoTimeout.Checked = $true; $numTimeout.Value = 30; $numTimeout.Enabled = $false
-                    } else {
-                        $script:TimeoutInfinite = $false; $chkNoTimeout.Checked = $false; $numTimeout.Enabled = $true
-                        $parsedTo = 30
-                        if ([int]::TryParse([string]$mgr.Timeout, [ref]$parsedTo)) {
-                            if ($parsedTo -lt 0) { $parsedTo = 0 }
-                            $script:Timeout = $parsedTo
-                            $numTimeout.Value = [Math]::Min($parsedTo, [int]$numTimeout.Maximum)
-                        } else {
-                            # [M7] 解析異常非數字值時強制同步控制項歸零為 30
-                            $script:Timeout = 30
-                            $numTimeout.Value = 30
-                            Add-Log "[Warning] Invalid {bootmgr} timeout value '$($mgr.Timeout)'; defaulted UI to 30s."
-                        }
-                    }
-                    Populate-BootLocaleCombo -CurrentLocale $script:BootMgrLocale
-                } finally { $script:IsUiLoading = $false }
-            }
-            $chkNoTimeout.Enabled = $true; $cboBootLocale.Enabled = $true; $chkDispMenu.Enabled = $true; $btnApplyGlobal.Enabled = $true
-        } else {
-            Add-Log "[Warning] Failed to read {bootmgr}: $($rMgr.Output)"
-            $numTimeout.Enabled = $false; $chkNoTimeout.Enabled = $false; $cboBootLocale.Enabled = $false; $chkDispMenu.Enabled = $false; $btnApplyGlobal.Enabled = $false
-        }
-
-        if (-not $script:IsOffline) {
-            $wmiMap = Get-BcdWmiMetaMap
-            foreach ($kv in $wmiMap.GetEnumerator()) {
-                if ($script:Entries.ContainsKey($kv.Key)) {
-                    $ent = $script:Entries[$kv.Key]
-                    if (-not [string]::IsNullOrWhiteSpace($kv.Value.Description) -and $ent.Description -ne $kv.Value.Description) {
-                        $ent.Description = $kv.Value.Description; $ent.UnicodePatched = $true
-                    }
-                    if (-not [string]::IsNullOrWhiteSpace($kv.Value.Locale)) { $ent.Locale = $kv.Value.Locale }
-                }
-            }
-            if ($wmiMap.ContainsKey($script:BootMgrId)) {
-                $bm = $wmiMap[$script:BootMgrId]
-                if ($script:MenuOrder.Count -eq 0 -and $null -ne $bm.DisplayOrder) {
-                    foreach ($oid in $bm.DisplayOrder) { [void]$script:MenuOrder.Add($oid) }
-                }
-                if ([string]::IsNullOrWhiteSpace($script:DefaultId) -and (-not [string]::IsNullOrWhiteSpace($bm.DefaultId))) {
-                    $script:DefaultId = $bm.DefaultId
-                }
-                if (-not [string]::IsNullOrWhiteSpace($bm.Locale)) { $script:BootMgrLocale = $bm.Locale }
-                $script:IsUiLoading = $true
-                try {
-                    if ($mgrOk -and $null -ne $bm.Timeout -and $script:TimeoutInfinite) {
-                        $pTo = 30
-                        if ([int]::TryParse($bm.Timeout, [ref]$pTo) -and $pTo -ge 0) {
-                            $script:TimeoutInfinite = $false; $script:Timeout = $pTo
-                            $chkNoTimeout.Checked = $false; $numTimeout.Enabled = $true
-                            $numTimeout.Value = [Math]::Min($pTo, [int]$numTimeout.Maximum)
-                        }
-                    }
-                    if ($null -ne $bm.DisplayBootMenu -and (-not $script:DispBootMenu) -and $bm.DisplayBootMenu) {
-                        $script:DispBootMenu = $true; $chkDispMenu.Checked = $true
-                    }
-                    Populate-BootLocaleCombo -CurrentLocale $script:BootMgrLocale
-                } finally { $script:IsUiLoading = $false }
-            }
-            if ($wmiMap.ContainsKey($script:FwBootMgrId)) {
-                $fm = $wmiMap[$script:FwBootMgrId]
-                if ($script:FwOrder.Count -eq 0 -and $null -ne $fm.DisplayOrder -and $fm.DisplayOrder.Count -gt 0) {
-                    $script:HasUefi = $true
-                    foreach ($fid in $fm.DisplayOrder) { [void]$script:FwOrder.Add($fid) }
-                }
-            }
-        }
-
-        $script:SavedMenuOrder = @($script:MenuOrder.ToArray())
-        $script:SavedFwOrder   = @($script:FwOrder.ToArray())
-
-        Render-MenuList -SelectId $prevMenuId
-        Render-FwList   -SelectId $prevFwId
-        Render-AllList  -SelectId $prevAllId
-        Populate-OsTargetCombo -KeepId $KeepOsId
-        Update-DirtyButtons
-        Sync-DetailForActiveTab
-
-        Update-Status (T 'Status_Loaded' @($script:MenuOrder.Count, $script:FwOrder.Count, $script:EntryList.Count, (Get-WarnCount)))
-        return $true
-    } catch {
-        Add-Log "[Error] Load-BcdData failed: $($_.Exception.Message)"
-        Update-Status (T 'Status_LoadFail')
-        [void](Show-MsgBox -Text (T 'Boot_FatalMsg' @($_.Exception.ToString())) -Title (T 'Common_Error') -Icon Error)
-        return $false
-    }
-}
-
-function Confirm-DiscardDirty {
-    param([switch]$IgnoreMenu, [switch]$IgnoreFw, [switch]$IgnoreGlobal, [switch]$IgnoreOsAdv)
-    $parts = @()
-    if ((-not $IgnoreMenu)   -and $script:OrderDirty)   { $parts += T 'Msg_DirtyMenu' }
-    if ((-not $IgnoreFw)     -and $script:FwOrderDirty) { $parts += T 'Msg_DirtyFw' }
-    if ((-not $IgnoreGlobal) -and $script:GlobalDirty)  { $parts += T 'Msg_DirtyGlobal' }
-    if ((-not $IgnoreOsAdv)  -and $script:OsAdvDirty)   { $parts += T 'Msg_DirtyOsAdv' }
-    if ($parts.Count -eq 0) { return $true }
-    $ans = Show-MsgBox -Text (T 'Msg_DirtyAsk' @(($parts -join "`r`n• "))) -Title (T 'Msg_DirtyTitle') -Buttons YesNo -Icon Question -DefaultButton Button2
-    return ($ans -eq 'Yes')
-}
-
-function Move-ListOrder {
-    param([System.Windows.Forms.ListView]$ListView, [System.Collections.ArrayList]$OrderList, [string]$Dir, [bool]$IsFirmware)
-    if ($ListView.SelectedIndices.Count -eq 0) { Update-Status (T 'Status_SelectFirst'); return }
-    $idx = $ListView.SelectedIndices[0]; $cnt = $OrderList.Count
-    if ($cnt -le 1) { return }
-    $newIdx = switch ($Dir) {
-        'Top'    { 0 }
-        'Up'     { if ($idx -gt 0) { $idx - 1 } else { $idx } }
-        'Down'   { if ($idx -lt ($cnt - 1)) { $idx + 1 } else { $idx } }
-        'Bottom' { $cnt - 1 }
-    }
-    if ($newIdx -eq $idx) { return }
-    $id = $OrderList[$idx]; $OrderList.RemoveAt($idx); $OrderList.Insert($newIdx, $id)
-    if ($IsFirmware) {
-        $script:FwOrderDirty = $true; Render-FwList -SelectIndex $newIdx; Update-Status (T 'St_FwOrderPending')
-    } else {
-        $script:OrderDirty = $true; Render-MenuList -SelectIndex $newIdx; Update-Status (T 'St_OrderPending')
-    }
-}
-
-function Invoke-RenameById {
-    param([string]$Id)
-    if ([string]::IsNullOrWhiteSpace($Id)) { return }
-    if (-not (Confirm-DiscardDirty)) { return }
-    if ($script:NonRenameableIds -contains $Id) { [void](Show-MsgBox -Text (T 'Msg_RenameProtected') -Title (T 'Common_Warn') -Icon Warning); return }
-    if (-not $script:Entries.ContainsKey($Id))  { [void](Show-MsgBox -Text (T 'Msg_RenameOrphan') -Title (T 'Common_Warn') -Icon Warning); return }
-
-    $e = $script:Entries[$Id]
-    $isFwItem = ($e.IsFirmwareApp -or ($script:FwOrder.Contains($Id) -and $Id -ne $script:BootMgrId))
-    $hintText = if ($isFwItem) {
-        T 'Dlg_RenameHintFw'
-    } elseif ($script:BootMgrLocale -and ($script:BootMgrLocale -notmatch '(?i)^zh-')) {
-        T 'Dlg_RenameHintLoc' @($script:BootMgrLocale)
-    } else { '' }
-
-    $newName = Show-InputDialog -Title (T 'Dlg_RenameTitle') -Prompt (T 'Dlg_RenamePrompt' @($Id)) -DefaultValue $e.Description -Hint $hintText
-    if ($null -eq $newName) { return }
-    $newName = ($newName -replace '"', "'").Trim()
-    if ([string]::IsNullOrWhiteSpace($newName)) { [void](Show-MsgBox -Text (T 'Msg_NameEmpty') -Title (T 'Common_Warn') -Icon Warning); return }
-
-    $hasNonAscii = ($newName -match '[^\x20-\x7E]')
-    if ($hasNonAscii -and $isFwItem) {
-        if ((Show-MsgBox -Text (T 'Msg_RenameFwCjkAsk' @($newName)) -Title (T 'Msg_RenameFwCjkTitle') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
-    }
-
-    $res = Invoke-BcdEdit @('/set', $Id, 'description', $newName)
-    if ($res.ExitCode -eq 0) {
-        [void](Load-BcdData)
-        Update-Status (T 'St_Renamed' @($Id, $newName))
-        if ($hasNonAscii -and (-not $isFwItem) -and $script:BootMgrLocale -and ($script:BootMgrLocale -notmatch '(?i)^zh-')) {
-            $suggestLoc = if ($script:Lang -eq 'sc') { 'zh-CN' } else { 'zh-TW' }
-            if ((Show-MsgBox -Text (T 'Msg_RenameLocaleAsk' @($newName, $script:BootMgrLocale, $suggestLoc)) -Title (T 'Common_Info') -Buttons YesNo -Icon Question -DefaultButton Button1) -eq 'Yes') {
-                $rLoc = Invoke-BcdEdit @('/set', '{bootmgr}', 'locale', $suggestLoc)
-                if ($rLoc.ExitCode -eq 0) { [void](Load-BcdData); Update-Status (T 'St_Renamed' @($Id, "$newName ($suggestLoc)")) }
-            }
-        }
-    } else {
-        [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Dlg_RenameTitle'), $res.Output)) -Title (T 'Common_Error') -Icon Error)
-    }
-}
-
-function Format-BlDetail {
-    param([string]$Kind, [int]$Count = 0)
-    switch ($Kind) {
-        'On'    { return (T 'Bl_DetOn' @($Count)) }
-        'BdeOn' { return (T 'Bl_DetBdeOn' @($Count)) }
-        'Off'   { return (T 'Bl_DetOff') }
-        default { return (T 'Bl_DetUnknown') }
-    }
-}
-
-function Test-BitLockerStatus {
-    try {
-        $blVols = Get-BitLockerVolume -ErrorAction Stop
-        $prot = @($blVols | Where-Object { $_.ProtectionStatus -eq 'On' })
-        if ($prot.Count -gt 0) {
-            $script:BlKind = 'On'; $script:BlCount = $prot.Count
-            return [PSCustomObject]@{ Known = $true; On = $true; Detail = (Format-BlDetail 'On' $prot.Count) }
-        }
-        $script:BlKind = 'Off'; $script:BlCount = 0
-        return [PSCustomObject]@{ Known = $true; On = $false; Detail = (Format-BlDetail 'Off') }
-    } catch {}
-    $r = Invoke-NativeExe -FileName $script:ManageBdeExe -Arguments @('-status') -QuietLog
-    if ($r.ExitCode -eq 0 -and (-not [string]::IsNullOrWhiteSpace($r.Output))) {
-        $statusLines = @($r.Output -split "`r?`n" | Where-Object { $_ -match '(?i)Protection\s*Status|保護狀態|保护状态' })
-        $onLines = @($statusLines | Where-Object { $_ -match '(?i)\bOn\b|已開啟|已开启|保護開啟|已打開|已打开' })
-        if ($onLines.Count -gt 0) {
-            $script:BlKind = 'BdeOn'; $script:BlCount = $onLines.Count
-            return [PSCustomObject]@{ Known = $true; On = $true; Detail = (Format-BlDetail 'BdeOn' $onLines.Count) }
-        }
-        $script:BlKind = 'Off'; $script:BlCount = 0
-        return [PSCustomObject]@{ Known = $true; On = $false; Detail = (Format-BlDetail 'Off') }
-    }
-    $script:BlKind = 'Unknown'; $script:BlCount = 0
-    return [PSCustomObject]@{ Known = $false; On = $false; Detail = (Format-BlDetail 'Unknown') }
-}
-
-function Get-CleanedOrderForSave {
-    param([string[]]$Items)
-    $missing = @($Items | Where-Object { -not $script:Entries.ContainsKey($_) })
-    if ($missing.Count -eq 0) { return [PSCustomObject]@{ Action = 'Proceed'; Items = @($Items) } }
-    # [M8] 預設按鈕設為 Button2 保守導向
-    $ans = Show-MsgBox -Text (T 'Msg_ResidualAsk' @($missing.Count)) -Title (T 'Msg_ResidualTitle') -Buttons YesNoCancel -Icon Warning -DefaultButton Button2
-    if ($ans -eq 'Cancel') { return [PSCustomObject]@{ Action = 'Cancel'; Items = @() } }
-    if ($ans -eq 'Yes') {
-        $keep = @($Items | Where-Object { $script:Entries.ContainsKey($_) })
-        if ($keep.Count -eq 0) {
-            [void](Show-MsgBox -Text (T 'Msg_ResidualAll') -Title (T 'Common_Warn') -Icon Warning)
-            return [PSCustomObject]@{ Action = 'Cancel'; Items = @() }
-        }
-        return [PSCustomObject]@{ Action = 'Proceed'; Items = $keep }
-    }
-    return [PSCustomObject]@{ Action = 'Proceed'; Items = @($Items) }
-}
-
-function Invoke-RestoreFlow {
-    param([string]$InitialDirectory = '')
-    if (-not (Confirm-DiscardDirty)) { return }
-    $dlg = New-Object System.Windows.Forms.OpenFileDialog
-    $dlg.Title = T 'Dlg_RestoreBcdTitle'
-    $dlg.Filter = "$(T 'Flt_Bcd')|*.bcd|$(T 'Flt_All')|*.*"
-    if ($InitialDirectory -and (Test-Path -LiteralPath $InitialDirectory)) { $dlg.InitialDirectory = $InitialDirectory }
-    if ($dlg.ShowDialog($form) -ne 'OK') { return }
-
-    if ($script:IsOffline -and (Test-SameFilePath $dlg.FileName $script:StorePath)) {
-        [void](Show-MsgBox -Text (T 'Msg_SamePathRes') -Title (T 'Common_Warn') -Icon Warning); return
-    }
-
-    $chk = Invoke-BcdEdit @('/store', $dlg.FileName, '/enum', 'all', '/v') -QuietLog -SkipStore
-    if ($chk.ExitCode -ne 0) {
-        [void](Show-MsgBox -Text (T 'Msg_InvalidBcd' @($chk.Output)) -Title (T 'Common_Error') -Icon Error); return
-    }
-
-    if ($script:IsOffline) {
-        if ((Show-MsgBox -Text (T 'Msg_ResOffAsk' @($script:StorePath, $dlg.FileName)) -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
-        if ([System.IO.File]::Exists($script:StorePath) -and (-not (New-AutoBackup))) {
-            [void](Show-MsgBox -Text (T 'Msg_ResOffBakFail') -Title (T 'Common_Error') -Icon Error); return
-        }
-        try {
-            Copy-Item -LiteralPath $dlg.FileName -Destination $script:StorePath -Force
-            Add-Log "[OfflineRestore] Copy $($dlg.FileName) -> $($script:StorePath) (OK)"
-            [void](Load-BcdData)
-            [void](Show-MsgBox -Text (T 'Msg_ResSuccess') -Title (T 'Common_Done') -Icon Information)
-        } catch {
-            [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Top_Restore'), $_.Exception.Message)) -Title (T 'Common_Error') -Icon Error)
-        }
-        return
-    }
-
-    $bakEntries = @(Parse-BcdText $chk.Output)
-    $bakMap = @{}; $hasCurrentInBak = $false; $hasOsInBak = $false; $bakMgr = $null
-    foreach ($be in $bakEntries) {
-        $bakMap[$be.Id] = $be
-        if ($be.IsOsLoader) { $hasOsInBak = $true }
-        if ($script:CurrentId -and ($be.Id -eq $script:CurrentId)) { $hasCurrentInBak = $true }
-        if ($be.Id -eq $script:BootMgrId) { $bakMgr = $be }
-    }
-
-    $reasons = New-Object System.Collections.ArrayList
-    if (-not $hasOsInBak) { [void]$reasons.Add((T 'Reason_BakNoOs')) }
-    if ($script:CurrentId -and (-not $hasCurrentInBak)) { [void]$reasons.Add((T 'Reason_BakNoCur' @($script:CurrentId))) }
-    if ($null -eq $bakMgr) {
-        [void]$reasons.Add((T 'Reason_BakNoMgr'))
-    } else {
-        if ($script:CurrentId -and $hasCurrentInBak -and (-not $bakMgr.DisplayOrder.Contains($script:CurrentId))) { [void]$reasons.Add((T 'Reason_BakCurHidden')) }
-        if ($bakMgr.DefaultId -and (-not $bakMap.ContainsKey($bakMgr.DefaultId))) { [void]$reasons.Add((T 'Reason_BakBadDef' @($bakMgr.DefaultId))) }
-    }
-
-    if ($reasons.Count -gt 0) {
-        if (-not (Confirm-TripleDanger -ActionLabel (T 'Act_RestoreLive') -TargetLabel ([System.IO.Path]::GetFileName($dlg.FileName)) -TargetId $dlg.FileName -Reasons @($reasons.ToArray()))) { return }
-    } else {
-        if ((Show-MsgBox -Text (T 'Msg_ResLiveAsk' @($dlg.FileName)) -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
-    }
-
-    # [SEC-05 + H1] 本機還原前若自動備份失敗，立即中止覆寫
-    $bakFile = New-AutoBackup
-    if (-not $bakFile) {
-        [void](Show-MsgBox -Text (T 'Msg_ResLiveBakFail') -Title (T 'Common_Error') -Icon Error)
-        return
-    }
-
-    $res = Invoke-BcdEdit @('/import', $dlg.FileName)
-    if ($res.ExitCode -eq 0) {
-        [void](Load-BcdData)
-        [void](Show-MsgBox -Text (T 'Msg_ResSuccess') -Title (T 'Common_Done') -Icon Information)
-    } else {
-        [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Top_Restore'), $res.Output)) -Title (T 'Common_Error') -Icon Error)
-    }
-}
-
-# ===== 事件繫結 =====
-$form.Add_Resize({ Update-TopBarLayout })
-
-$cboLang.Add_SelectedIndexChanged({
-    if ($script:IsUiLoading) { return }
-    $code = switch ($cboLang.SelectedIndex) { 0 { 'en' } 1 { 'tc' } 2 { 'sc' } default { 'en' } }
-    if ($code -ne $script:Lang) { Set-UiLanguage -NewLang $code -Persist -RerenderLists }
-})
-
-$lvMenu.Add_SelectedIndexChanged({ if ($lvMenu.SelectedItems.Count -gt 0) { Show-DetailById $lvMenu.SelectedItems[0].Tag } })
-$lvFw.Add_SelectedIndexChanged({   if ($lvFw.SelectedItems.Count -gt 0)   { Show-DetailById $lvFw.SelectedItems[0].Tag } })
-$lvAll.Add_SelectedIndexChanged({  if ($lvAll.SelectedItems.Count -gt 0)  { Show-DetailById $lvAll.SelectedItems[0].Tag } })
-$tabs.Add_SelectedIndexChanged({ Sync-DetailForActiveTab })
-
-$lvMenu.Add_DoubleClick({ if ($lvMenu.SelectedItems.Count -gt 0) { Invoke-RenameById $lvMenu.SelectedItems[0].Tag } })
-$lvFw.Add_DoubleClick({   if ($lvFw.SelectedItems.Count -gt 0)   { Invoke-RenameById $lvFw.SelectedItems[0].Tag } })
-$lvAll.Add_DoubleClick({  if ($lvAll.SelectedItems.Count -gt 0)  { Invoke-RenameById $lvAll.SelectedItems[0].Tag } })
-
-$form.Add_KeyDown({
-    param($s, $e)
-    if ($e.KeyCode -eq [System.Windows.Forms.Keys]::F5) { $e.Handled = $true; $btnRefresh.PerformClick() }
-    elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::F2) {
-        if ($tabs.SelectedTab -eq $tabMenu -and $lvMenu.SelectedItems.Count -gt 0)    { $e.Handled = $true; Invoke-RenameById $lvMenu.SelectedItems[0].Tag }
-        elseif ($tabs.SelectedTab -eq $tabFw -and $lvFw.SelectedItems.Count -gt 0)    { $e.Handled = $true; Invoke-RenameById $lvFw.SelectedItems[0].Tag }
-        elseif ($tabs.SelectedTab -eq $tabAll -and $lvAll.SelectedItems.Count -gt 0)  { $e.Handled = $true; Invoke-RenameById $lvAll.SelectedItems[0].Tag }
-    }
-})
-
-$lvMenu.Add_KeyDown({
-    param($s, $e)
-    if ($e.Control -and $e.KeyCode -eq [System.Windows.Forms.Keys]::Up)   { $e.Handled = $true; $e.SuppressKeyPress = $true; Move-ListOrder -ListView $lvMenu -OrderList $script:MenuOrder -Dir 'Up'   -IsFirmware $false }
-    elseif ($e.Control -and $e.KeyCode -eq [System.Windows.Forms.Keys]::Down) { $e.Handled = $true; $e.SuppressKeyPress = $true; Move-ListOrder -ListView $lvMenu -OrderList $script:MenuOrder -Dir 'Down' -IsFirmware $false }
-})
-$lvFw.Add_KeyDown({
-    param($s, $e)
-    if ($e.Control -and $e.KeyCode -eq [System.Windows.Forms.Keys]::Up)   { $e.Handled = $true; $e.SuppressKeyPress = $true; Move-ListOrder -ListView $lvFw -OrderList $script:FwOrder -Dir 'Up'   -IsFirmware $true }
-    elseif ($e.Control -and $e.KeyCode -eq [System.Windows.Forms.Keys]::Down) { $e.Handled = $true; $e.SuppressKeyPress = $true; Move-ListOrder -ListView $lvFw -OrderList $script:FwOrder -Dir 'Down' -IsFirmware $true }
-})
-$lvAll.Add_KeyDown({
-    param($s, $e)
-    if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Delete -and $lvAll.SelectedItems.Count -gt 0) { $e.Handled = $true; $btnDeleteEntry.PerformClick() }
-})
-
-$cboAllFilter.Add_SelectedIndexChanged({
-    if ($script:IsUiLoading) { return }
-    $prevId = if ($lvAll.SelectedItems.Count -gt 0) { [string]$lvAll.SelectedItems[0].Tag } else { '' }
-    Render-AllList -SelectId $prevId; Sync-DetailForActiveTab
-})
-$txtSearchAll.Add_TextChanged({
-    if ($script:IsUiLoading) { return }
-    $prevId = if ($lvAll.SelectedItems.Count -gt 0) { [string]$lvAll.SelectedItems[0].Tag } else { '' }
-    Render-AllList -SelectId $prevId; Sync-DetailForActiveTab
-})
-$btnClearSearch.Add_Click({
-    $prevId = if ($lvAll.SelectedItems.Count -gt 0) { [string]$lvAll.SelectedItems[0].Tag } else { '' }
-    $script:IsUiLoading = $true
-    try {
-        $txtSearchAll.Text = ''
-        $cboAllFilter.SelectedIndex = 0
-    } finally {
-        $script:IsUiLoading = $false
-    }
-    Render-AllList -SelectId $prevId; Sync-DetailForActiveTab
-    $txtSearchAll.Focus()
-})
-
-$numTimeout.Add_ValueChanged({ Update-AdvDirtyFlags })
-$chkNoTimeout.Add_CheckedChanged({ if (-not $script:IsUiLoading) { $numTimeout.Enabled = (-not $chkNoTimeout.Checked); Update-AdvDirtyFlags } })
-$cboBootLocale.Add_SelectedIndexChanged({ Update-AdvDirtyFlags })
-$chkDispMenu.Add_CheckedChanged({ Update-AdvDirtyFlags })
-$cboPolicy.Add_SelectedIndexChanged({ Update-AdvDirtyFlags })
-$cboSafeBoot.Add_SelectedIndexChanged({ Update-AdvDirtyFlags })
-$chkTestSign.Add_CheckedChanged({ Update-AdvDirtyFlags })
-
-$cboOsTarget.Add_SelectedIndexChanged({
-    if ($script:IsUiLoading) { return }
-    $sel = $cboOsTarget.SelectedItem
-    if ($script:OsAdvDirty -and $null -ne $sel -and $sel.Id -ne $script:LastOsTargetId) {
-        if ((Show-MsgBox -Text (T 'Msg_DirtyOsSwitch') -Title (T 'Msg_DirtyTitle') -Buttons YesNo -Icon Question -DefaultButton Button2) -ne 'Yes') {
-            $script:IsUiLoading = $true
-            try {
-                for ($i = 0; $i -lt $cboOsTarget.Items.Count; $i++) {
-                    if ($cboOsTarget.Items[$i].Id -eq $script:LastOsTargetId) { $cboOsTarget.SelectedIndex = $i; break }
-                }
-            } finally { $script:IsUiLoading = $false }
-            return
-        }
-    }
-    Sync-OsAdvControls
-})
-
-# 頂部按鈕事件
-$btnRefresh.Add_Click({ if (Confirm-DiscardDirty) { [void](Load-BcdData -RebuildDiskMap) } })
-$btnRestore.Add_Click({ Invoke-RestoreFlow })
-$btnRestoreAuto.Add_Click({
-    if (-not (Test-Path -LiteralPath $script:AutoBackupDir)) {
-        [void](Show-MsgBox -Text (T 'Msg_NoAutoBak' @($script:AutoBackupDir)) -Title (T 'Common_Info') -Icon Information); return
-    }
-    Invoke-RestoreFlow -InitialDirectory $script:AutoBackupDir
-})
-$btnAutoBakDir.Add_Click({
-    try {
-        Initialize-SecureAdminDir -DirPath $script:AutoBackupDir -AllowUsersRead
-        Start-Process -FilePath $script:ExplorerExe -ArgumentList (Format-CliArg $script:AutoBackupDir)
-    } catch { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Top_AutoBakDir'), $_.Exception.Message)) -Title (T 'Common_Error') -Icon Error) }
-})
-$btnOpenStore.Add_Click({
-    if (-not (Confirm-DiscardDirty)) { return }
-    $dlg = New-Object System.Windows.Forms.OpenFileDialog
-    $dlg.Title = T 'Dlg_OpenBcdTitle'; $dlg.Filter = "$(T 'Flt_BcdOpen')|BCD;*.bcd|$(T 'Flt_All')|*.*"; $dlg.CheckFileExists = $true
-    if ($dlg.ShowDialog($form) -eq 'OK') {
-        $prevOff = $script:IsOffline; $prevPath = $script:StorePath
-        $script:StorePath = $dlg.FileName; $script:IsOffline = $true
-        Add-Log "[Mode] Opening offline BCD: $($script:StorePath)"
-        if (-not (Load-BcdData)) {
-            $script:IsOffline = $prevOff; $script:StorePath = $prevPath
-            Add-Log '[Mode] Offline load failed, reverted to previous mode.'
-            [void](Load-BcdData)
-        }
-    }
-})
-$btnLiveStore.Add_Click({
-    if (-not (Confirm-DiscardDirty)) { return }
-    $script:StorePath = ''; $script:IsOffline = $false
-    Add-Log '[Mode] Switched to local BCD'
-    [void](Load-BcdData)
-})
-$btnBackup.Add_Click({
-    $dlg = New-Object System.Windows.Forms.SaveFileDialog
-    $dlg.Title = T 'Dlg_SaveBcdTitle'; $dlg.FileName = "bcd_backup_$(Get-Date -Format 'yyyyMMdd_HHmm').bcd"
-    $dlg.Filter = "$(T 'Flt_Bcd')|*.bcd|$(T 'Flt_All')|*.*"
-    if ($dlg.ShowDialog($form) -eq 'OK') {
-        try {
-            if ($script:IsOffline) {
-                if (Test-SameFilePath $dlg.FileName $script:StorePath) { [void](Show-MsgBox -Text (T 'Msg_SamePathBak') -Title (T 'Common_Warn') -Icon Warning); return }
-                Copy-Item -LiteralPath $script:StorePath -Destination $dlg.FileName -Force
-                Add-Log "[OfflineBackup] Copy $($script:StorePath) -> $($dlg.FileName) (OK)"
-                [void](Show-MsgBox -Text (T 'Msg_BakSuccess' @($dlg.FileName)) -Title (T 'Common_Done') -Icon Information)
-            } else {
-                $tmpFile = "$($dlg.FileName).tmp_$(Get-Date -Format 'HHmmssfff')"
-                $res = Invoke-BcdEdit @('/export', $tmpFile) -TimeoutMs 60000
-                if ($res.ExitCode -eq 0 -and [System.IO.File]::Exists($tmpFile)) {
-                    Move-Item -LiteralPath $tmpFile -Destination $dlg.FileName -Force
-                    [void](Show-MsgBox -Text (T 'Msg_BakSuccess' @($dlg.FileName)) -Title (T 'Common_Done') -Icon Information)
-                } else {
-                    if ([System.IO.File]::Exists($tmpFile)) { Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue }
-                    [void](Show-MsgBox -Text (T 'Msg_BakFail' @($res.Output)) -Title (T 'Common_Error') -Icon Error)
-                }
-            }
-        } catch { [void](Show-MsgBox -Text (T 'Msg_BakFail' @($_.Exception.Message)) -Title (T 'Common_Error') -Icon Error) }
-    }
-})
-$btnExportRpt.Add_Click({
-    $dlg = New-Object System.Windows.Forms.SaveFileDialog
-    $dlg.Title = T 'Dlg_ExportRptTitle'; $dlg.FileName = "bcd_report_$(Get-Date -Format 'yyyyMMdd_HHmm').txt"
-    $dlg.Filter = "$(T 'Flt_Txt')|*.txt|$(T 'Flt_All')|*.*"
-    if ($dlg.ShowDialog($form) -eq 'OK') {
-        $sb = New-Object System.Text.StringBuilder
-        [void]$sb.AppendLine('==================================================')
-        [void]$sb.AppendLine("BCD / UEFI Diagnostic Report v$($script:AppVersion) - $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')")
-        [void]$sb.AppendLine("Project: https://$($script:RepoUrl)")
-        [void]$sb.AppendLine("Mode: $(if ($script:IsOffline) { "Offline ($($script:StorePath))" } else { 'Local System BCD' })")
-        [void]$sb.AppendLine("CodePage: RealOEM=$($script:RealOemCp) / UTF8Console=$($script:UseUtf8Console) / UILang=$($script:Lang)")
-        [void]$sb.AppendLine('==================================================')
-        [void]$sb.AppendLine('')
-        $r1 = Invoke-BcdEdit @('/enum', 'all', '/v') -QuietLog
-        [void]$sb.AppendLine('--- [bcdedit /enum all /v] ---'); [void]$sb.AppendLine($r1.Output)
-        if (-not $script:IsOffline) {
-            $r2 = Invoke-BcdEdit @('/enum', 'firmware', '/v') -QuietLog
-            [void]$sb.AppendLine(''); [void]$sb.AppendLine('--- [bcdedit /enum firmware /v] ---'); [void]$sb.AppendLine($r2.Output)
-        }
-        try {
-            [System.IO.File]::WriteAllText($dlg.FileName, $sb.ToString(), (New-Object System.Text.UTF8Encoding($true)))
-            [void](Show-MsgBox -Text (T 'Msg_RptSuccess' @($dlg.FileName)) -Title (T 'Common_Done') -Icon Information)
-        } catch { [void](Show-MsgBox -Text (T 'Msg_WriteFail' @($_.Exception.Message)) -Title (T 'Common_Error') -Icon Error) }
-    }
-})
-
-# 分頁 1 ({bootmgr}) 事件
-$btnTopAndDef.Add_Click({
-    if ($lvMenu.SelectedItems.Count -eq 0) { Update-Status (T 'Status_SelectFirst'); return }
-    if (-not (Confirm-DiscardDirty)) { return }
-    $id = [string]$lvMenu.SelectedItems[0].Tag; $name = [string]$lvMenu.SelectedItems[0].SubItems[2].Text
-    if ($script:ProtectedIds -contains $id) { [void](Show-MsgBox -Text (T 'Msg_ProtNoDef') -Title (T 'Common_Warn') -Icon Warning); return }
-    $diag = Get-EntryDiagnosis $id
-    if ($diag.Level -ne 'Ok') {
-        if ((Show-MsgBox -Text (T 'Msg_WarnDefAsk' @($name, $diag.Text)) -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
-    } elseif ($script:Entries.ContainsKey($id) -and (-not $script:Entries[$id].IsOsLoader)) {
-        if ((Show-MsgBox -Text (T 'Msg_NonOsDefAsk' @($name, $script:Entries[$id].Type)) -Title (T 'Common_Info') -Buttons YesNo -Icon Question -DefaultButton Button2) -ne 'Yes') { return }
-    }
-    if ((-not $script:TimeoutInfinite) -and $script:Timeout -eq 0 -and (-not $script:IsOffline) -and $script:CurrentId -and ($id -ne $script:CurrentId)) {
-        if ((Show-MsgBox -Text (T 'Msg_ZeroSecDefWarn' @($name)) -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
-    }
-    $r1 = Invoke-BcdEdit @('/displayorder', $id, '/addfirst')
-    if ($r1.ExitCode -ne 0) { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_TopAndDef'), $r1.Output)) -Title (T 'Common_Error') -Icon Error); return }
-    $r2 = Invoke-BcdEdit @('/default', $id)
-    [void](Load-BcdData -SelectMenuId $id)
-    if ($r2.ExitCode -eq 0) { Update-Status (T 'St_TopAndDefOk' @($name)) }
-    else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_SetDefault'), $r2.Output)) -Title (T 'Common_Warn') -Icon Warning) }
-})
-$btnMoveTop.Add_Click({    Move-ListOrder -ListView $lvMenu -OrderList $script:MenuOrder -Dir 'Top'    -IsFirmware $false })
-$btnMoveUp.Add_Click({     Move-ListOrder -ListView $lvMenu -OrderList $script:MenuOrder -Dir 'Up'     -IsFirmware $false })
-$btnMoveDown.Add_Click({   Move-ListOrder -ListView $lvMenu -OrderList $script:MenuOrder -Dir 'Down'   -IsFirmware $false })
-$btnMoveBottom.Add_Click({ Move-ListOrder -ListView $lvMenu -OrderList $script:MenuOrder -Dir 'Bottom' -IsFirmware $false })
-$btnRevertOrder.Add_Click({
-    if (-not $script:OrderDirty) { return }
-    $curSel = if ($lvMenu.SelectedItems.Count -gt 0) { [string]$lvMenu.SelectedItems[0].Tag } else { '' }
-    $script:MenuOrder.Clear(); foreach ($x in $script:SavedMenuOrder) { [void]$script:MenuOrder.Add($x) }
-    $script:OrderDirty = $false; Render-MenuList -SelectId $curSel; Update-Status (T 'St_RevertedMenu')
-})
-$btnSaveOrder.Add_Click({
-    if ($script:MenuOrder.Count -eq 0) { return }
-    if (-not (Confirm-DiscardDirty -IgnoreMenu)) { return }
-    $clean = Get-CleanedOrderForSave -Items @($script:MenuOrder.ToArray())
-    if ($clean.Action -eq 'Cancel') { return }
-    $res = Invoke-BcdEdit (@('/displayorder') + @($clean.Items))
-    if ($res.ExitCode -eq 0) {
-        $script:OrderDirty = $false
-        $firstId = $clean.Items[0]
-        $askDefault = ($firstId -ne $script:DefaultId) -and $script:Entries.ContainsKey($firstId) -and $script:Entries[$firstId].IsOsLoader
-        $firstDesc = if ($script:Entries.ContainsKey($firstId)) { Get-EntryDisplayName $script:Entries[$firstId] } else { $firstId }
-        [void](Load-BcdData); Update-Status (T 'St_OrderSaved')
-        if ($askDefault -and ((Show-MsgBox -Text (T 'Msg_AskSyncDef' @($firstDesc)) -Title (T 'Common_Info') -Buttons YesNo -Icon Question -DefaultButton Button1) -eq 'Yes')) {
-            if ((Invoke-BcdEdit @('/default', $firstId)).ExitCode -eq 0) { [void](Load-BcdData); Update-Status (T 'St_TopAndDefOk' @($firstDesc)) }
-        }
-    } else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_SaveOrder'), $res.Output)) -Title (T 'Common_Error') -Icon Error) }
-})
-$btnSetDefault.Add_Click({
-    if ($lvMenu.SelectedItems.Count -eq 0) { Update-Status (T 'Status_SelectFirst'); return }
-    if (-not (Confirm-DiscardDirty)) { return }
-    $id = $lvMenu.SelectedItems[0].Tag; $name = $lvMenu.SelectedItems[0].SubItems[2].Text
-    if ($script:ProtectedIds -contains $id) { [void](Show-MsgBox -Text (T 'Msg_ProtNoDef') -Title (T 'Common_Warn') -Icon Warning); return }
-    $diag = Get-EntryDiagnosis $id
-    if ($diag.Level -ne 'Ok') {
-        if ((Show-MsgBox -Text (T 'Msg_WarnDefAsk' @($name, $diag.Text)) -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
-    } elseif ($script:Entries.ContainsKey($id) -and (-not $script:Entries[$id].IsOsLoader)) {
-        if ((Show-MsgBox -Text (T 'Msg_NonOsDefAsk' @($name, $script:Entries[$id].Type)) -Title (T 'Common_Info') -Buttons YesNo -Icon Question -DefaultButton Button2) -ne 'Yes') { return }
-    }
-    if ((-not $script:TimeoutInfinite) -and $script:Timeout -eq 0 -and (-not $script:IsOffline) -and $script:CurrentId -and ($id -ne $script:CurrentId)) {
-        if ((Show-MsgBox -Text (T 'Msg_ZeroSecDefWarn' @($name)) -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
-    }
-    $res = Invoke-BcdEdit @('/default', $id)
-    if ($res.ExitCode -eq 0) { [void](Load-BcdData); Update-Status (T 'St_DefaultSet' @($name, $id)) }
-    else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_SetDefault'), $res.Output)) -Title (T 'Common_Error') -Icon Error) }
-})
-$btnBootSeq.Add_Click({
-    if ($lvMenu.SelectedItems.Count -eq 0) { Update-Status (T 'Status_SelectFirst'); return }
-    if (-not (Confirm-DiscardDirty)) { return }
-    $id = $lvMenu.SelectedItems[0].Tag; $name = $lvMenu.SelectedItems[0].SubItems[2].Text
-    if ($script:BootSeqId -and ($script:BootSeqId -ne $id)) {
-        if ((Show-MsgBox -Text (T 'Msg_OverSeqAsk' @($script:BootSeqId, $name)) -Title (T 'Common_Info') -Buttons YesNo -Icon Question -DefaultButton Button2) -ne 'Yes') { return }
-    }
-    $res = Invoke-BcdEdit @('/bootsequence', $id)
-    if ($res.ExitCode -eq 0) { [void](Load-BcdData); Update-Status (T 'St_SeqSet' @($name)) }
-    else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_BootSeq'), $res.Output)) -Title (T 'Common_Error') -Icon Error) }
-})
-$btnClearBootSeq.Add_Click({
-    if (-not (Confirm-DiscardDirty)) { return }
-    if ([string]::IsNullOrWhiteSpace($script:BootSeqId)) { Update-Status (T 'St_SeqNone'); return }
-    $res = Invoke-BcdEdit @('/deletevalue', '{bootmgr}', 'bootsequence')
-    if ($res.ExitCode -eq 0) { [void](Load-BcdData); Update-Status (T 'St_SeqCleared') }
-    else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_ClearBootSeq'), $res.Output)) -Title (T 'Common_Error') -Icon Error) }
-})
-$btnRenameMenu.Add_Click({ if ($lvMenu.SelectedItems.Count -eq 0) { Update-Status (T 'Status_SelectFirst'); return }; Invoke-RenameById $lvMenu.SelectedItems[0].Tag })
-$btnHideEntry.Add_Click({
-    if ($lvMenu.SelectedItems.Count -eq 0) { Update-Status (T 'Status_SelectFirst'); return }
-    if (-not (Confirm-DiscardDirty)) { return }
-    if ($script:MenuOrder.Count -le 1) { [void](Show-MsgBox -Text (T 'Msg_MinOneMenu') -Title (T 'Common_Warn') -Icon Warning); return }
-    $id = $lvMenu.SelectedItems[0].Tag; $name = $lvMenu.SelectedItems[0].SubItems[2].Text; $wasDef = ($id -eq $script:DefaultId)
-    $reasons = @(Get-CurrentBootPathReasons -Id $id -Action 'HideMenu')
-    if ($reasons.Count -gt 0) {
-        if (-not (Confirm-TripleDanger -ActionLabel (T 'Act_HideMenu') -TargetLabel $name -TargetId $id -Reasons $reasons)) { return }
-        $bakFile = New-AutoBackup
-        if (-not $bakFile) {
-            if ((Show-MsgBox -Text (T 'Msg_HideBakFailAsk') -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
-        }
-    } else {
-        if ((Show-MsgBox -Text (T 'Msg_HideMenuAsk' @($name)) -Title (T 'Common_Info') -Buttons YesNo -Icon Question -DefaultButton Button2) -ne 'Yes') { return }
-    }
-    $res = Invoke-BcdEdit @('/displayorder', $id, '/remove')
-    if ($res.ExitCode -eq 0) {
-        [void](Load-BcdData); Update-Status (T 'St_HiddenMenu' @($name))
-        if ($wasDef -and $script:MenuOrder.Count -gt 0) {
-            $nf = [string]$script:MenuOrder[0]
-            if ($script:Entries.ContainsKey($nf)) {
-                $nfName = Get-EntryDisplayName $script:Entries[$nf]
-                if ((Show-MsgBox -Text (T 'Msg_HideDefSync' @($nfName)) -Title (T 'Common_Info') -Buttons YesNo -Icon Question -DefaultButton Button1) -eq 'Yes') {
-                    if ((Invoke-BcdEdit @('/default', $nf)).ExitCode -eq 0) { [void](Load-BcdData); Update-Status (T 'St_DefaultSet' @($nfName, $nf)) }
-                }
-            }
-        }
-    } else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_HideMenu'), $res.Output)) -Title (T 'Common_Error') -Icon Error) }
-})
-
-# 分頁 2 ({fwbootmgr}) 事件
-$btnFwTop.Add_Click({    Move-ListOrder -ListView $lvFw -OrderList $script:FwOrder -Dir 'Top'    -IsFirmware $true })
-$btnFwUp.Add_Click({     Move-ListOrder -ListView $lvFw -OrderList $script:FwOrder -Dir 'Up'     -IsFirmware $true })
-$btnFwDown.Add_Click({   Move-ListOrder -ListView $lvFw -OrderList $script:FwOrder -Dir 'Down'   -IsFirmware $true })
-$btnFwBottom.Add_Click({ Move-ListOrder -ListView $lvFw -OrderList $script:FwOrder -Dir 'Bottom' -IsFirmware $true })
-$btnFwRevert.Add_Click({
-    if (-not $script:FwOrderDirty) { return }
-    $curSel = if ($lvFw.SelectedItems.Count -gt 0) { [string]$lvFw.SelectedItems[0].Tag } else { '' }
-    $script:FwOrder.Clear(); foreach ($x in $script:SavedFwOrder) { [void]$script:FwOrder.Add($x) }
-    $script:FwOrderDirty = $false; Render-FwList -SelectId $curSel; Update-Status (T 'St_RevertedFw')
-})
-$btnFwSave.Add_Click({
-    if ($script:FwOrder.Count -eq 0) { return }
-    if (-not (Confirm-DiscardDirty -IgnoreFw)) { return }
-    $clean = Get-CleanedOrderForSave -Items @($script:FwOrder.ToArray())
-    if ($clean.Action -eq 'Cancel') { return }
-    $nf = $clean.Items[0]
-    $isWin = ($nf -eq $script:BootMgrId) -or ($script:Entries.ContainsKey($nf) -and $script:Entries[$nf].IsWinEfiPath)
-    if (-not $isWin) {
-        $fName = if ($script:Entries.ContainsKey($nf)) { Get-EntryDisplayName $script:Entries[$nf] } else { $nf }
-        if ((Show-MsgBox -Text (T 'Msg_FwNonWinFirst' @($fName)) -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
-    }
-    if (-not (Confirm-BitLockerRisk (T 'Act_BlFwOrder'))) { return }
-    [void](New-AutoBackup); New-FwStateSnapshot
-    $res = Invoke-BcdEdit (@('/set', '{fwbootmgr}', 'displayorder') + @($clean.Items))
-    if ($res.ExitCode -eq 0) { $script:FwOrderDirty = $false; [void](Load-BcdData); Update-Status (T 'St_FwOrderSaved') }
-    else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_FwSave'), $res.Output)) -Title (T 'Common_Error') -Icon Error) }
-})
-$btnFwSeq.Add_Click({
-    if ($lvFw.SelectedItems.Count -eq 0) { Update-Status (T 'Status_SelectFirst'); return }
-    if (-not (Confirm-DiscardDirty)) { return }
-    $id = $lvFw.SelectedItems[0].Tag; $name = $lvFw.SelectedItems[0].SubItems[2].Text
-    if ($script:FwBootSeqId -and ($script:FwBootSeqId -ne $id)) {
-        if ((Show-MsgBox -Text (T 'Msg_OverSeqAsk' @($script:FwBootSeqId, $name)) -Title (T 'Common_Info') -Buttons YesNo -Icon Question -DefaultButton Button2) -ne 'Yes') { return }
-    }
-    $res = Invoke-BcdEdit @('/set', '{fwbootmgr}', 'bootsequence', $id)
-    if ($res.ExitCode -eq 0) { [void](Load-BcdData); Update-Status (T 'St_SeqSet' @($name)) }
-    else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_FwSeq'), $res.Output)) -Title (T 'Common_Error') -Icon Error) }
-})
-$btnFwClearSeq.Add_Click({
-    if (-not (Confirm-DiscardDirty)) { return }
-    if ([string]::IsNullOrWhiteSpace($script:FwBootSeqId)) { Update-Status (T 'St_SeqNone'); return }
-    $res = Invoke-BcdEdit @('/deletevalue', '{fwbootmgr}', 'bootsequence')
-    if ($res.ExitCode -eq 0) { [void](Load-BcdData); Update-Status (T 'St_SeqCleared') }
-    else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_FwClearSeq'), $res.Output)) -Title (T 'Common_Error') -Icon Error) }
-})
-$btnRenameFw.Add_Click({ if ($lvFw.SelectedItems.Count -eq 0) { Update-Status (T 'Status_SelectFirst'); return }; Invoke-RenameById $lvFw.SelectedItems[0].Tag })
-$btnFwHide.Add_Click({
-    if ($lvFw.SelectedIndices.Count -eq 0) { Update-Status (T 'Status_SelectFirst'); return }
-    if (-not (Confirm-DiscardDirty)) { return }
-    if ($script:FwOrder.Count -le 1) { [void](Show-MsgBox -Text (T 'Msg_MinOneFw') -Title (T 'Common_Warn') -Icon Warning); return }
-    $idx = $lvFw.SelectedIndices[0]; $id = $script:FwOrder[$idx]; $name = $lvFw.SelectedItems[0].SubItems[2].Text
-    $reasons = @(Get-CurrentBootPathReasons -Id $id -Action 'HideFw')
-    if ($reasons.Count -gt 0) {
-        if (-not (Confirm-TripleDanger -ActionLabel (T 'Act_HideFw') -TargetLabel $name -TargetId $id -Reasons $reasons -FirmwareLevel)) { return }
-        if (-not (Confirm-BitLockerRisk (T 'Act_BlFwHide' @($name)))) { return }
-        [void](New-AutoBackup)
-    } else {
-        if ((Show-MsgBox -Text (T 'Msg_HideFwAsk' @($name)) -Title (T 'Common_Info') -Buttons YesNo -Icon Question -DefaultButton Button2) -ne 'Yes') { return }
-    }
-    $remain = @(); for ($i = 0; $i -lt $script:FwOrder.Count; $i++) { if ($i -ne $idx) { $remain += [string]$script:FwOrder[$i] } }
-    $clean = Get-CleanedOrderForSave -Items $remain
-    if ($clean.Action -eq 'Cancel') { return }
-    New-FwStateSnapshot
-    $res = Invoke-BcdEdit (@('/set', '{fwbootmgr}', 'displayorder') + @($clean.Items))
-    if ($res.ExitCode -eq 0) { [void](Load-BcdData); Update-Status (T 'St_HiddenFw' @($name)) }
-    else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_FwHide'), $res.Output)) -Title (T 'Common_Error') -Icon Error) }
-})
-
-# 分頁 3 (All Entries) 事件
-$btnAddToMenu.Add_Click({
-    if ($lvAll.SelectedItems.Count -eq 0) { Update-Status (T 'Status_SelectFirst'); return }
-    if (-not (Confirm-DiscardDirty)) { return }
-    $id = $lvAll.SelectedItems[0].Tag
-    if (-not $script:Entries.ContainsKey($id)) { [void](Show-MsgBox -Text (T 'Msg_AddOrphan') -Title (T 'Common_Warn') -Icon Warning); return }
-    if ($script:ProtectedIds -contains $id)    { [void](Show-MsgBox -Text (T 'Msg_AddProtMenu') -Title (T 'Common_Info') -Icon Information); return }
-    if ($script:MenuOrder.Contains($id))       { Update-Status (T 'St_AlreadyInMenu'); return }
-    $entry = $script:Entries[$id]; $eName = Get-EntryDisplayName $entry
-    if ($entry.IsResume -or $entry.IsDeviceOptions -or $entry.IsWinRe) { [void](Show-MsgBox -Text (T 'Msg_AddBadType' @($eName, $entry.Type)) -Title (T 'Common_Warn') -Icon Warning); return }
-    if (-not $entry.IsOsLoader) {
-        if ((Show-MsgBox -Text (T 'Msg_AddNonOsAsk' @($eName, $entry.Type)) -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
-    }
-    $res = Invoke-BcdEdit @('/displayorder', $id, '/addlast')
-    if ($res.ExitCode -eq 0) { [void](Load-BcdData); Update-Status (T 'St_AddedMenu') }
-    else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_AddToMenu'), $res.Output)) -Title (T 'Common_Error') -Icon Error) }
-})
-$btnAddToFw.Add_Click({
-    if ($lvAll.SelectedItems.Count -eq 0) { Update-Status (T 'Status_SelectFirst'); return }
-    if (-not (Confirm-DiscardDirty)) { return }
-    if ($script:IsOffline -or (-not $script:HasUefi)) { Update-Status (T 'St_NoUefiMode'); return }
-    $id = $lvAll.SelectedItems[0].Tag
-    if (-not $script:Entries.ContainsKey($id)) { [void](Show-MsgBox -Text (T 'Msg_AddOrphan') -Title (T 'Common_Warn') -Icon Warning); return }
-    if ($id -eq $script:FwBootMgrId)           { [void](Show-MsgBox -Text (T 'Msg_AddFwSelf') -Title (T 'Common_Info') -Icon Information); return }
-    if ($script:FwOrder.Contains($id))         { Update-Status (T 'St_AlreadyInFw'); return }
-    $entry = $script:Entries[$id]; $eName = Get-EntryDisplayName $entry
-    if ($entry.IsResume -or $entry.IsDeviceOptions -or $entry.IsWinRe -or ($script:NonRenameableIds -contains $id)) {
-        [void](Show-MsgBox -Text (T 'Msg_AddBadType' @($eName, $entry.Type)) -Title (T 'Common_Warn') -Icon Warning); return
-    }
-    if ($entry.IsOsLoader) {
-        if ((Show-MsgBox -Text (T 'Msg_AddOsToFwAsk' @($eName)) -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
-    }
-    $clean = Get-CleanedOrderForSave -Items (@($script:FwOrder.ToArray()) + @($id))
-    if ($clean.Action -eq 'Cancel') { return }
-    New-FwStateSnapshot
-    $res = Invoke-BcdEdit (@('/set', '{fwbootmgr}', 'displayorder') + @($clean.Items))
-    if ($res.ExitCode -eq 0) { [void](Load-BcdData); Update-Status (T 'St_AddedFw') }
-    else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_AddToFw'), $res.Output)) -Title (T 'Common_Error') -Icon Error) }
-})
-$btnCopyEntry.Add_Click({
-    if ($lvAll.SelectedItems.Count -eq 0) { Update-Status (T 'Status_SelectOsFirst'); return }
-    if (-not (Confirm-DiscardDirty)) { return }
-    $id = [string]$lvAll.SelectedItems[0].Tag
-    if (-not $script:Entries.ContainsKey($id) -or (-not $script:Entries[$id].IsOsLoader)) {
-        [void](Show-MsgBox -Text (T 'Msg_CopyOnlyOs') -Title (T 'Common_Info') -Icon Information); return
-    }
-    $e = $script:Entries[$id]
-    $newDesc = Show-InputDialog -Title (T 'Dlg_CopyTitle') -Prompt (T 'Dlg_CopyPrompt') -DefaultValue (T 'Dlg_CopyDefault' @((Get-EntryDisplayName $e))) -Hint (T 'Dlg_CopyHint')
-    if ($null -eq $newDesc) { return }
-    $newDesc = ($newDesc -replace '"', "'").Trim()
-    if ([string]::IsNullOrWhiteSpace($newDesc)) { [void](Show-MsgBox -Text (T 'Msg_NameEmpty') -Title (T 'Common_Warn') -Icon Warning); return }
-    $res = Invoke-BcdEdit @('/copy', $id, '/d', $newDesc)
-    if ($res.ExitCode -eq 0) {
-        $newId = ''
-        if ($res.Output -match '(\{[0-9a-fA-F\-]+\})') {
-            $cand = $Matches[1].ToLowerInvariant()
-            if (Test-ValidBcdId $cand) { $newId = $cand; [void](Invoke-BcdEdit @('/displayorder', $newId, '/addlast')) }
-        }
-        [void](Load-BcdData -SelectAllId $newId); Update-Status (T 'St_Cloned' @($newDesc))
-    } else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Dlg_CopyTitle'), $res.Output)) -Title (T 'Common_Error') -Icon Error) }
-})
-$btnRenameAll.Add_Click({ if ($lvAll.SelectedItems.Count -eq 0) { Update-Status (T 'Status_SelectFirst'); return }; Invoke-RenameById $lvAll.SelectedItems[0].Tag })
-$btnDeleteEntry.Add_Click({
-    if ($lvAll.SelectedItems.Count -eq 0) { Update-Status (T 'Status_SelectFirst'); return }
-    if (-not (Confirm-DiscardDirty)) { return }
-    $id = $lvAll.SelectedItems[0].Tag; $name = $lvAll.SelectedItems[0].SubItems[2].Text
-    if ($script:ProtectedIds -contains $id) { [void](Show-MsgBox -Text (T 'Msg_DelProt' @($name, $id)) -Title (T 'Common_Warn') -Icon Warning); return }
-
-    if (-not $script:Entries.ContainsKey($id)) {
-        if ((Show-MsgBox -Text (T 'Msg_DelOrphanAsk' @($name, $id)) -Title (T 'Common_Info') -Buttons YesNo -Icon Question -DefaultButton Button1) -ne 'Yes') { return }
-        [void](New-AutoBackup)
-        $rmErrs = New-Object System.Collections.ArrayList
-        if ($script:MenuOrder.Contains($id)) {
-            $r1 = Invoke-BcdEdit @('/displayorder', $id, '/remove')
-            if ($r1.ExitCode -ne 0) { [void]$rmErrs.Add("displayorder: $($r1.Output)") }
-        }
-        if ((-not $script:IsOffline) -and $script:FwOrder.Contains($id)) {
-            New-FwStateSnapshot
-            $remFw = @($script:FwOrder | Where-Object { $_ -ne $id })
-            $r2 = if ($remFw.Count -gt 0) { Invoke-BcdEdit (@('/set', '{fwbootmgr}', 'displayorder') + $remFw) } else { Invoke-BcdEdit @('/deletevalue', '{fwbootmgr}', 'displayorder') }
-            if ($r2.ExitCode -ne 0) { [void]$rmErrs.Add("fwbootmgr: $($r2.Output)") }
-        }
-        [void](Load-BcdData)
-        if ($rmErrs.Count -gt 0) { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_DeleteEntry'), ($rmErrs -join "`r`n"))) -Title (T 'Common_Error') -Icon Error) }
-        else { Update-Status (T 'St_OrphanCleared' @($id)) }
-        return
-    }
-
-    $entry = $script:Entries[$id]
-    # [SEC-04] 若項目為被現存 OS 參照的 WinRE 修復環境或休眠還原物件，額外警告
-    if ($entry.IsWinRe -or $script:WinReRefIds.ContainsKey($id)) {
-        if ((Show-MsgBox -Text (T 'Msg_DelWinReAsk' @($name, $id)) -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
-    } elseif ($entry.IsResume -or $script:HibernateRefIds.ContainsKey($id)) {
-        if ((Show-MsgBox -Text (T 'Msg_DelHibernateAsk' @($name, $id)) -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
-    }
-
-    $delIsFw = ($script:FwOrder.Contains($id)) -or $entry.IsFirmwareApp -or $entry.IsWinEfiPath
-    $reasons = @(Get-CurrentBootPathReasons -Id $id -Action 'Delete')
-    if ($reasons.Count -gt 0) {
-        if (-not (Confirm-TripleDanger -ActionLabel (T 'Act_Delete') -TargetLabel $name -TargetId $id -Reasons $reasons -FirmwareLevel:$delIsFw)) { return }
-    } else {
-        $note = if ($delIsFw) { T 'Msg_DelNoteFw' } else { T 'Msg_DelNoteBcd' }
-        if ((Show-MsgBox -Text (T 'Msg_DelAsk' @($note, $name, $id)) -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
-    }
-    if ($delIsFw -and (-not (Confirm-BitLockerRisk (T 'Act_BlFwDel' @($name))))) { return }
-
-    # [SEC-05] 刪除前自動備份失敗須明確二次確認
-    $bakFile = New-AutoBackup
-    if (-not $bakFile) {
-        if ((Show-MsgBox -Text (T 'Msg_DelBakFailAsk') -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
-    }
-    if ((-not $script:IsOffline) -and $delIsFw) { New-FwStateSnapshot }
-    $res = Invoke-BcdEdit @('/delete', $id, '/f')
-    if ($res.ExitCode -eq 0) {
-        [void](Load-BcdData)
-        if ($delIsFw) { Update-Status (T 'St_DeletedFw' @($name)) } else { Update-Status (T 'St_Deleted' @($name, $id)) }
-    } else {
-        $hint = if ($delIsFw) { T 'Msg_DelFwFailHint' } else { '' }
-        [void](Show-MsgBox -Text ((T 'Msg_ActionFail' @((T 'Btn_DeleteEntry'), $res.Output)) + $hint) -Title (T 'Common_Error') -Icon Error)
-    }
-})
-
-# 分頁 4 事件
-$btnApplyGlobal.Add_Click({
-    if (-not (Confirm-DiscardDirty -IgnoreGlobal)) { return }
-    $changed = $false; $errors = New-Object System.Collections.ArrayList
-    $newInf = $chkNoTimeout.Checked; $newSec = [int]$numTimeout.Value
-    $dispTo = [Math]::Min($script:Timeout, [int]$numTimeout.Maximum)
-    $newDisp = $chkDispMenu.Checked; $newLoc = Get-SelectedBootLocaleValue
-
-    if ((-not $newInf) -and $newSec -eq 0 -and ($script:TimeoutInfinite -or ($newSec -ne $dispTo))) {
-        $extra = if ((-not $script:IsOffline) -and $script:CurrentId -and ($script:DefaultId -ne $script:CurrentId)) { T 'Msg_Timeout0Extra' } else { '' }
-        if ((Show-MsgBox -Text (T 'Msg_Timeout0Warn' @($extra)) -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
-    }
-    if ($newInf -ne $script:TimeoutInfinite) {
-        $changed = $true
-        $r1 = if ($newInf) { Invoke-BcdEdit @('/deletevalue', '{bootmgr}', 'timeout') } else { Invoke-BcdEdit @('/timeout', $newSec.ToString()) }
-        if ($r1.ExitCode -ne 0) { [void]$errors.Add("timeout: $($r1.Output)") }
-    } elseif ((-not $newInf) -and ($newSec -ne $dispTo)) {
-        $changed = $true
-        $r1 = Invoke-BcdEdit @('/timeout', $newSec.ToString())
-        if ($r1.ExitCode -ne 0) { [void]$errors.Add("timeout: $($r1.Output)") }
-    }
-    if ($newLoc -ine $script:BootMgrLocale) {
-        $changed = $true
-        $rLoc = if ([string]::IsNullOrWhiteSpace($newLoc)) { Invoke-BcdEdit @('/deletevalue', '{bootmgr}', 'locale') } else { Invoke-BcdEdit @('/set', '{bootmgr}', 'locale', $newLoc) }
-        if ($rLoc.ExitCode -ne 0) { [void]$errors.Add("locale: $($rLoc.Output)") }
-    }
-    if ($newDisp -ne $script:DispBootMenu) {
-        $changed = $true
-        $r2 = if ($newDisp) { Invoke-BcdEdit @('/set', '{bootmgr}', 'displaybootmenu', 'yes') } else { Invoke-BcdEdit @('/deletevalue', '{bootmgr}', 'displaybootmenu') }
-        if ($r2.ExitCode -ne 0) { [void]$errors.Add("displaybootmenu: $($r2.Output)") }
-    }
-    if (-not $changed) { Update-Status (T 'St_NoChanges'); return }
-    $script:GlobalDirty = $false; [void](Load-BcdData)
-    if ($errors.Count -gt 0) { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Adv_ApplyGlobal'), ($errors -join "`r`n"))) -Title (T 'Common_Warn') -Icon Warning) }
-    else { Update-Status (T 'St_GlobalSaved') }
-})
-
-$btnApplyOsAdv.Add_Click({
-    if (-not (Confirm-DiscardDirty -IgnoreOsAdv)) { return }
-    $sel = $cboOsTarget.SelectedItem
-    if ($null -eq $sel -or (-not $script:Entries.ContainsKey($sel.Id))) { return }
-    $id = $sel.Id; $e = $script:Entries[$id]
-
-    $curPolicy = if ($e.BootMenuPolicy -ieq 'Legacy') { 'Legacy' } else { 'Standard' }
-    $newPolicy = if ($cboPolicy.SelectedIndex -eq 1) { 'Legacy' } else { 'Standard' }
-    $policyChanged = ($newPolicy -ne $curPolicy)
-
-    $curSbRaw = ([string]$e.SafeBoot).Trim().ToLower()
-    $curSba   = Test-BcdBoolTrue $e.SafeBootAlternateShell
-    $curSbMode = if ($curSbRaw -eq 'minimal' -and $curSba) { 3 } elseif ($curSbRaw -eq 'minimal') { 1 } elseif ($curSbRaw -eq 'network') { 2 } else { 0 }
-    $newSbMode = $cboSafeBoot.SelectedIndex
-    $sbChanged = ($newSbMode -ne $curSbMode)
-
-    $curTs = Test-BcdBoolTrue $e.TestSigning; $newTs = $chkTestSign.Checked
-    $tsChanged = ($newTs -ne $curTs)
-    if (-not ($policyChanged -or $sbChanged -or $tsChanged)) { Update-Status (T 'St_NoChanges'); return }
-
-    $blRisks = @()
-    if ($sbChanged -and $newSbMode -gt 0) { $blRisks += T 'Act_BlSafeBoot' }
-    if ($tsChanged -and $newTs)           { $blRisks += T 'Act_BlTestSign' }
-    if ($blRisks.Count -gt 0 -and (-not (Confirm-BitLockerRisk ($blRisks -join ', ')))) { return }
-
-    $errors = New-Object System.Collections.ArrayList
-    if ($policyChanged) {
-        $r = Invoke-BcdEdit @('/set', $id, 'bootmenupolicy', $newPolicy)
-        if ($r.ExitCode -ne 0) { [void]$errors.Add("bootmenupolicy: $($r.Output)") }
-    }
-    if ($sbChanged) {
-        switch ($newSbMode) {
-            0 {
-                if ($curSbRaw) { $r = Invoke-BcdEdit @('/deletevalue', $id, 'safeboot'); if ($r.ExitCode -ne 0) { [void]$errors.Add("safeboot: $($r.Output)") } }
-                if ($e.SafeBootAlternateShell) { $r = Invoke-BcdEdit @('/deletevalue', $id, 'safebootalternateshell'); if ($r.ExitCode -ne 0) { [void]$errors.Add("safebootalternateshell: $($r.Output)") } }
-            }
-            1 {
-                $r = Invoke-BcdEdit @('/set', $id, 'safeboot', 'Minimal'); if ($r.ExitCode -ne 0) { [void]$errors.Add("safeboot: $($r.Output)") }
-                if ($e.SafeBootAlternateShell) { $r2 = Invoke-BcdEdit @('/deletevalue', $id, 'safebootalternateshell'); if ($r2.ExitCode -ne 0) { [void]$errors.Add("safebootalternateshell: $($r2.Output)") } }
-            }
-            2 {
-                $r = Invoke-BcdEdit @('/set', $id, 'safeboot', 'Network'); if ($r.ExitCode -ne 0) { [void]$errors.Add("safeboot: $($r.Output)") }
-                if ($e.SafeBootAlternateShell) { $r2 = Invoke-BcdEdit @('/deletevalue', $id, 'safebootalternateshell'); if ($r2.ExitCode -ne 0) { [void]$errors.Add("safebootalternateshell: $($r2.Output)") } }
-            }
-            3 {
-                $r = Invoke-BcdEdit @('/set', $id, 'safeboot', 'Minimal'); if ($r.ExitCode -ne 0) { [void]$errors.Add("safeboot: $($r.Output)") }
-                $r2 = Invoke-BcdEdit @('/set', $id, 'safebootalternateshell', 'Yes'); if ($r2.ExitCode -ne 0) { [void]$errors.Add("safebootalternateshell: $($r2.Output)") }
-            }
-        }
-    }
-    if ($tsChanged) {
-        $r = if ($newTs) { Invoke-BcdEdit @('/set', $id, 'testsigning', 'on') } else { Invoke-BcdEdit @('/deletevalue', $id, 'testsigning') }
-        if ($r.ExitCode -ne 0) { [void]$errors.Add("testsigning: $($r.Output)") }
-    }
-
-    $script:OsAdvDirty = $false; [void](Load-BcdData -KeepOsId $id)
-    if ($errors.Count -gt 0) {
-        [void](Show-MsgBox -Text (T 'Msg_AdvPartialFail' @(($errors -join "`r`n"))) -Title (T 'Common_Warn') -Icon Warning)
-    } else {
-        Update-Status (T 'St_OsAdvSaved' @((Get-EntryDisplayName $e)))
-        $tips = @()
-        if ($sbChanged -and $newSbMode -gt 0) { $tips += T 'Msg_AdvTipSb' }
-        if ($policyChanged -and $script:DefaultId -and ($id -ne $script:DefaultId)) { $tips += T 'Msg_AdvTipPolicy' }
-        if ($tips.Count -gt 0) { [void](Show-MsgBox -Text (T 'Msg_AdvTips' @(($tips -join "`r`n• "))) -Title (T 'Common_Info') -Icon Information) }
-    }
-})
-
-$btnRebootUefi.Add_Click({
-    if (-not (Confirm-DiscardDirty)) { return }
-    if ((Show-MsgBox -Text (T 'Msg_RebootUefiAsk') -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
-    $r = Invoke-NativeExe -FileName $script:ShutdownExe -Arguments @('/r', '/fw', '/t', '0')
-    if ($r.ExitCode -ne 0) { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Adv_RebootUefi'), $r.Output)) -Title (T 'Common_Error') -Icon Error) }
-})
-$btnRebootAdv.Add_Click({
-    if (-not (Confirm-DiscardDirty)) { return }
-    if ((Show-MsgBox -Text (T 'Msg_RebootAdvAsk') -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
-    $r = Invoke-NativeExe -FileName $script:ShutdownExe -Arguments @('/r', '/o', '/t', '0')
-    if ($r.ExitCode -ne 0) { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Adv_RebootAdv'), $r.Output)) -Title (T 'Common_Error') -Icon Error) }
-})
-$btnRebootNow.Add_Click({
-    if (-not (Confirm-DiscardDirty)) { return }
-    if ((Show-MsgBox -Text (T 'Msg_RebootNowAsk') -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
-    $r = Invoke-NativeExe -FileName $script:ShutdownExe -Arguments @('/r', '/t', '0')
-    if ($r.ExitCode -ne 0) { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Adv_RebootNow'), $r.Output)) -Title (T 'Common_Error') -Icon Error) }
-})
-
-# 分頁 5 (Log) 事件
-$btnCopyLog.Add_Click({
-    if ($script:txtLog.TextLength -gt 0) {
-        try { [System.Windows.Forms.Clipboard]::SetText($script:txtLog.Text); Update-Status (T 'St_LogCopied') } catch {}
-    }
-})
-$btnClearLog.Add_Click({ $script:txtLog.Clear(); Update-Status (T 'St_LogCleared') })
-$btnExportLog.Add_Click({
-    $dlg = New-Object System.Windows.Forms.SaveFileDialog
-    $dlg.Title = T 'Dlg_ExportLogTitle'; $dlg.FileName = "bcd_log_$(Get-Date -Format 'yyyyMMdd_HHmm').txt"
-    $dlg.Filter = "$(T 'Flt_Txt')|*.txt|$(T 'Flt_All')|*.*"
-    if ($dlg.ShowDialog($form) -eq 'OK') {
-        try {
-            [System.IO.File]::WriteAllText($dlg.FileName, $script:txtLog.Text, (New-Object System.Text.UTF8Encoding($true)))
-            Update-Status (T 'St_LogSaved' @($dlg.FileName))
-        } catch { [void](Show-MsgBox -Text (T 'Msg_WriteFail' @($_.Exception.Message)) -Title (T 'Common_Error') -Icon Error) }
-    }
-})
-
-$form.Add_FormClosing({ param($s, $e); if (-not (Confirm-DiscardDirty)) { $e.Cancel = $true } })
-
-# ===== 啟動 =====
-Set-UiLanguage -NewLang $script:Lang
-Update-Status (T 'Status_Ready')
-Add-Log "=== BCD / UEFI Boot Menu Editor v$($script:AppVersion) ($($script:RepoUrl)) ==="
-Add-Log "[Env] Windows $([Environment]::OSVersion.Version.ToString()) / PS $($PSVersionTable.PSVersion) / 64bit=$([Environment]::Is64BitProcess) / RealOEM=$($script:RealOemCp) / UTF8Console=$($script:UseUtf8Console) / Lang=$($script:Lang)"
-
-# [M3] 初始載入期間暫時鎖定視窗，避免 DoEvents 期間誤觸按鈕產生競態
-$form.Add_Shown({
-    $form.Enabled = $false
-    $bl = $null
-    try {
-        Update-TopBarLayout
-        Update-Status (T 'Status_Loading')
-        [System.Windows.Forms.Application]::DoEvents()
-        [void](Load-BcdData)
-
-        Update-Status (T 'Status_CheckingBl')
-        [System.Windows.Forms.Application]::DoEvents()
-        $bl = Test-BitLockerStatus
-        if ($bl.On) {
-            $script:BitLockerOn = $true
-            Update-ModeBanner
-            Add-Log "[Warning] BitLocker active ($($bl.Detail))."
-        } else {
-            Add-Log "[Env] BitLocker: $($bl.Detail)"
-        }
-        Update-Status (T 'Status_Loaded' @($script:MenuOrder.Count, $script:FwOrder.Count, $script:EntryList.Count, (Get-WarnCount)))
-    } finally {
-        $form.Enabled = $true
-    }
-    if ($null -ne $bl -and $bl.On) {
-        [void](Show-MsgBox -Text (T 'Bl_StartupMsg' @($bl.Detail)) -Title (T 'Bl_StartupTitle') -Icon Warning)
-    }
-})
-
-[void]$form.ShowDialog()
-
-} catch {
-    $err = $_.Exception.ToString()
-    try {
-        $errDir = if (Test-NoReparsePoint $script:AdminDataRoot) { $script:AdminDataRoot } else { $env:TEMP }
-        [IO.File]::AppendAllText((Join-Path $errDir 'BCD_GUI_error.log'), ([DateTime]::Now.ToString('yyyy-MM-dd HH:mm:ss') + "`r`n" + $err + "`r`n================`r`n"))
-    } catch {}
-    [void][System.Windows.Forms.MessageBox]::Show((T 'Boot_FatalMsg' @($err)), (T 'Boot_FatalTitle'), 'OK', 'Error')
-} finally {
-    if ($null -ne $script:LockStream) {
-        try { $script:LockStream.Close(); $script:LockStream.Dispose() } catch {}
-        if ($script:LockFilePath -and (Test-NoReparsePoint $script:LockFilePath)) {
-            try { Remove-Item -LiteralPath $script:LockFilePath -Force -ErrorAction SilentlyContinue } catch {}
-        }
-    }
-    if ($null -ne $script:AppMutex) {
-        try { $script:AppMutex.ReleaseMutex() } catch {}
-        try { $script:AppMutex.Dispose() } catch {}
-    }
-}
-#===I18N_BEGIN===
-# 注意：每列格式為 KEY|EN|TC|SC，翻譯字串內請勿包含半形管線符號 |
-# === 啟動、環境與核心標題 ===
-Boot_Title|BCD / UEFI Boot Menu Editor|BCD / UEFI 開機選單完整編輯器|BCD / UEFI 启动菜单完整编辑器
-Boot_AdminTag|(Administrator)|（系統管理員）|（管理员）
-Boot_OfflineTag|[Offline File]|[離線檔案]|[离线文件]
-Boot_ConstrainedLang|System policy restricts PowerShell language mode (current: {0}), preventing the GUI from loading. Please open Command Prompt (CMD) as Administrator and use bcdedit directly.|系統原則限制了 PowerShell 執行模式（目前為：{0}），無法載入圖形介面。請改以系統管理員身分開啟命令提示字元 (CMD) 直接使用 bcdedit 指令。|系统策略限制了 PowerShell 执行模式（当前为：{0}），无法加载图形界面。请改用管理员身份打开命令提示符 (CMD) 直接使用 bcdedit 命令。
-Boot_UiErrTitle|Unhandled UI Error|未處理錯誤|未处理的错误
-Boot_UiErrMsg|An unexpected UI error occurred (the app can usually continue running):\n{0}|介面發生未預期錯誤（程式通常仍可繼續使用）：\n{0}|界面发生意外错误（程序通常仍可继续使用）：\n{0}
-Boot_OsWarnTitle|OS Version Notice|版本提示|版本提示
-Boot_OsWarnMsg|This tool is designed for Windows 10 / 11. Your current Windows version is untested; proceed at your own risk.|此工具針對 Windows 10 / 11 設計，目前的 Windows 版本未經測試，請自行承擔風險。|此工具针对 Windows 10 / 11 设计，当前的 Windows 版本未经测试，请自行承担风险。
-Boot_NoPath|Original script path ({0}) not found; cannot relaunch as Administrator.|找不到原始腳本路徑 ({0})，無法以管理員身分重新啟動。|找不到原始脚本路径 ({0})，无法以管理员身份重新启动。
-Boot_AdminTitle|Administrator Required|權限不足|权限不足
-Boot_AdminMsg|This tool must be run as Administrator.\n\n{0}|本工具必須以系統管理員權限執行。\n\n{0}|本工具必须以管理员权限运行。\n\n{0}
-Boot_MutexTitle|Already Running|程式執行中|程序正在运行
-Boot_MutexMsg|BCD / UEFI Boot Menu Editor is already running. Do not open multiple instances simultaneously.|BCD / UEFI 開機選單編輯器已在執行中，請勿同時開啟多個視窗。|BCD / UEFI 启动菜单编辑器已在运行中，请勿同时打开多个窗口。
-Boot_FatalTitle|Execution Error|執行錯誤|运行错误
-Boot_FatalMsg|An unexpected error occurred:\n{0}|程式發生未預期錯誤：\n{0}|程序发生意外错误：\n{0}
-
-# === 頂部工具列與狀態橫幅 ===
-Top_Refresh|Refresh (F5)|重新整理 (F5)|刷新 (F5)
-Top_Backup|Backup BCD...|備份 BCD...|备份 BCD...
-Top_Restore|Restore BCD...|還原 BCD...|还原 BCD...
-Top_RestoreAuto|Restore Auto-Backup...|從自動備份還原...|从自动备份还原...
-Top_AutoBakDir|Auto-Backup Folder|自動備份夾|自动备份文件夹
-Top_OpenStore|Open Offline BCD...|開啟離線 BCD...|打开离线 BCD...
-Top_LiveStore|Switch to Local BCD|切回本機 BCD|切回本机 BCD
-Top_ExportRpt|Export Report (.txt)|匯出診斷報告 (.txt)|导出诊断报告 (.txt)
-Top_TipRestoreAuto|Select a file directly from the auto-backup folder to restore: {0}|直接從自動備份夾選擇檔案還原：{0}|直接从自动备份文件夹选择文件还原：{0}
-Top_TipAutoBakDir|Open the admin-only auto-backup folder used before dangerous actions: {0}|開啟危險操作前的管理員專用自動備份資料夾：{0}|打开危险操作前的管理员专用自动备份文件夹：{0}
-Top_ModeLive|Mode: Local System BCD{0}|目前模式：本機系統 BCD{0}|当前模式：本机系统 BCD{0}
-Top_ModeLiveTip|Editing local Windows system BCD|正在編輯本機 Windows 系統 BCD|正在编辑本机 Windows 系统 BCD
-Top_ModeBlTag| [BitLocker Active]| [BitLocker 啟用中]| [BitLocker 已启用]
-Top_ModeOffline|Mode: Offline BCD - {0}|目前模式：離線 BCD — {0}|当前模式：离线 BCD — {0}
-Top_Legend|Legend: ■ Green=Current OS  ■ Orange=Suspected Invalid  ■ Red=Orphaned  Blue=Next Boot (Right-click for menu, double-click to rename)|提示：■ 綠底＝目前系統  ■ 橘底＝疑似失效  ■ 紅底＝殘留無定義  藍字＝下次單次開機（右鍵開快捷選單，雙擊改名）|提示：■ 绿底＝当前系统  ■ 橙底＝疑似失效  ■ 红底＝残留无定义  蓝字＝下次单次启动（右键打开快捷菜单，双击重命名）
-
-# === 分頁、詳細區與狀態列 ===
-Tab_Menu| 1. Boot Menu ({bootmgr}) | 1. 開機選單 ({bootmgr}) | 1. 启动菜单 ({bootmgr}) 
-Tab_Fw| 2. UEFI Firmware ({fwbootmgr}) | 2. UEFI 韌體排序 ({fwbootmgr}) | 2. UEFI 固件排序 ({fwbootmgr}) 
-Tab_All| 3. All Entries & Diagnosis | 3. 所有項目與診斷 | 3. 所有项目与诊断 
-Tab_Adv| 4. Advanced & Reboot | 4. 進階開機參數與重開機 | 4. 高级启动参数与重启 
-Tab_Log| 5. Command Log | 5. 指令紀錄 (Log) | 5. 命令日志 (Log) 
-Grp_Detail|Raw BCD Information of Selected Entry (for verifying disk and boot path)|選取項目的完整 BCD 原始資訊（可用於核對磁碟與啟動路徑）|选中项目的完整 BCD 原始信息（可用于核对磁盘与启动路径）
-Detail_UnicodeName|[Unicode Name] {0}|[Unicode 名稱] {0}|[Unicode 名称] {0}
-Detail_PhysDisk|[Physical Disk] {0} => {1}|[實體硬碟] {0} => {1}|[物理硬盘] {0} => {1}
-Detail_Orphan|Identifier: {0}\n(Definition not found in current BCD. This is an orphaned reference and can be safely hidden or removed.)|識別碼：{0}\n（在目前 BCD 中找不到此項目的定義，屬於殘留引用項目，可安全隱藏或移除）|标识符：{0}\n（在当前 BCD 中找不到此项目的定义，属于残留引用项目，可安全隐藏或移除）
-Status_Ready|Ready|就緒|就绪
-Status_Loading|Loading BCD, UEFI, and disk mapping data...|正在載入 BCD、UEFI 與磁碟對照資料…|正在加载 BCD、UEFI 与磁盘对照数据…
-Status_CheckingBl|Checking BitLocker status...|正在檢查 BitLocker 狀態…|正在检查 BitLocker 状态…
-Status_Loaded|Loaded: {0} Boot Menu, {1} UEFI Firmware, {2} Total ({3} warning/error).|已載入：開機選單 {0} 項、UEFI 韌體 {1} 項、總計 {2} 項（疑似異常 {3} 項）。|已加载：启动菜单 {0} 项、UEFI 固件 {1} 项、总计 {2} 项（疑似异常 {3} 项）。
-Status_LoadFail|Load failed. Check Command Log for details.|載入失敗，請查看指令紀錄。|加载失败，请查看命令日志。
-Status_SelectFirst|Please select an entry from the list first.|請先在清單中點選一個項目。|请先在列表中点击选择一个项目。
-Status_SelectOsFirst|Please select a Windows OS entry from the list first.|請先在清單中點選一個作業系統項目。|请先在列表中点击选择一个操作系统项目。
-
-# === 清單欄標頭 ===
-Col_Num|#|#|#
-Col_Tag|Tags|標記|标记
-Col_MenuName|Boot Menu Display Name|開機選單顯示名稱|启动菜单显示名称
-Col_FwName|UEFI Firmware Entry Name|UEFI 韌體項目名稱|UEFI 固件项目名称
-Col_Desc|Description|描述 (Description)|描述 (Description)
-Col_Diag|Diagnosis|診斷狀態|诊断状态
-Col_Loc|Location / Boot Path|位置 / 啟動路徑|位置 / 启动路径
-Col_Guid|Identifier (GUID)|識別碼 (GUID)|标识符 (GUID)
-Col_State|Menu Status|選單狀態|菜单状态
-Col_Type|Type|類型|类型
-
-# === 按鈕、篩選與右鍵選單 ===
-Btn_TopAndDef|Move Top & Set Default|一鍵置頂並設為預設|一键置顶并设为默认
-Btn_MoveTop|Move to Top|移到最頂|移到最顶
-Btn_MoveUp|Move Up (Ctrl+↑)|向上移動 (Ctrl+↑)|向上移动 (Ctrl+↑)
-Btn_MoveDown|Move Down (Ctrl+↓)|向下移動 (Ctrl+↓)|向下移动 (Ctrl+↓)
-Btn_MoveBottom|Move to Bottom|移到最底|移到最底
-Btn_SaveOrder|Apply Order|套用新順序|应用新顺序
-Btn_FwSave|Apply UEFI Order|套用 UEFI 順序|应用 UEFI 顺序
-Btn_Revert|Discard Unsaved Order|放棄未套用調整|放弃未应用的调整
-Btn_SetDefault|Set as Default|設為預設開機|设为默认启动
-Btn_BootSeq|Set Next Boot Only|設為下次單次開機|设为下次单次启动
-Btn_ClearBootSeq|Clear Next Boot|清除單次開機指定|清除单次启动指定
-Btn_FwSeq|Next UEFI Boot Only|下次單次 UEFI 開機|下次单次 UEFI 启动
-Btn_FwClearSeq|Clear UEFI Next Boot|清除 UEFI 單次開機|清除 UEFI 单次启动
-Btn_Rename|Rename (F2)...|重新命名 (F2)...|重命名 (F2)...
-Btn_HideMenu|Hide from Menu (Keep)|從選單隱藏 (不刪除)|从菜单隐藏 (不删除)
-Btn_FwHide|Hide from UEFI Order|從 UEFI 選單隱藏|从 UEFI 菜单隐藏
-Btn_AddToMenu|Add to Boot Menu (Bottom)|加回開機選單 (最底)|加回启动菜单 (最底)
-Btn_AddToFw|Add to UEFI Order (Bottom)|加回 UEFI 排序 (最底)|加回 UEFI 排序 (最底)
-Btn_CopyEntry|Clone for Testing (/copy)...|複製為測試副本 (/copy)...|复制为测试副本 (/copy)...
-Btn_DeleteEntry|Delete Entry (Del)|徹底刪除項目 (Del)|彻底删除项目 (Del)
-Btn_Clear|Clear|清除|清除
-Btn_CopyLog|Copy All Log|複製全部紀錄|复制全部日志
-Btn_ClearLog|Clear Log|清除紀錄|清除日志
-Btn_ExportLog|Save Log (.txt)|另存紀錄 (.txt)|另存日志 (.txt)
-Ctx_CopyGuid|Copy Identifier (GUID)|複製識別碼 (GUID)|复制标识符 (GUID)
-Ctx_JumpTab3|Inspect / Delete in Tab 3|在分頁 3 檢視 / 刪除|在标签页 3 查看 / 删除
-Lbl_FwNote|Modifies motherboard NVRAM boot order (cannot be restored via BCD backup). Most BIOS menus do not support CJK characters.|此頁修改主機板 NVRAM 開機順序（無法以 BCD 備份還原）。多數 BIOS 不支援中文名稱。|此页修改主板 NVRAM 启动顺序（无法通过 BCD 备份还原）。多数 BIOS 不支持中文名称。
-Lbl_SafeNote|Safety Protection:\n• Core system containers cannot be deleted.\n• Deleting current OS, default, last OS, or active bootmgfw.efi requires 3x confirmation and auto-backup.|防呆保護：\n• 核心系統容器禁止刪除。\n• 刪除目前系統、預設項、最後一個系統或有效 bootmgfw.efi 啟動途徑，須通過 3 次確認並自動備份。|防呆保护：\n• 核心系统容器禁止删除。\n• 删除当前系统、默认项、最后一个系统或有效 bootmgfw.efi 启动途径，须通过 3 次确认并自动备份。
-Lbl_FilterMode|Category:|分類篩選：|分类筛选：
-Lbl_Search|Search:|關鍵字搜尋：|关键字搜索：
-Filter_All|All Entries|全部項目|全部项目
-Filter_Issues|Warnings / Orphaned Only|僅異常或殘留項目|仅异常或残留项目
-Filter_Hidden|Not in Menu Only|僅未在選單項目|仅未在菜单项目
-Filter_Os|Windows OS Loaders Only|僅作業系統 (OS Loader)|仅操作系统 (OS Loader)
-Filter_Fw|UEFI Firmware Entries Only|僅 UEFI 韌體項目|仅 UEFI 固件项目
-
-# === 分頁 4：進階開機參數與重開機 ===
-Adv_GrpGlobal|Global Boot Manager Settings ({bootmgr})|全域開機管理員設定 ({bootmgr})|全局启动管理器设置 ({bootmgr})
-Adv_Timeout|Boot Menu Timeout (sec):|開機選單等待秒數 (timeout)：|启动菜单超时秒数 (timeout)：
-Adv_NoTimeout|Wait indefinitely (no countdown, remove timeout)|無限等待（不自動倒數，移除 timeout）|无限等待（不自动倒计时，移除 timeout）
-Adv_Locale|Boot Menu Language (locale):|開機選單顯示語言 (locale)：|启动菜单显示语言 (locale)：
-Adv_LocaleHint|(Set zh-TW or zh-HK if CJK characters show as boxes at boot)|（若實體開機畫面中文變方塊，請設為 zh-TW 或 zh-HK）|（若开机画面中文变方块，请设为 zh-CN / zh-TW）
-Adv_LocaleUnset|(Not Set)|(未設定)|(未设置)
-Adv_DispMenu|Always show boot menu (displaybootmenu = yes, even with a single OS)|強制顯示開機選單 (displaybootmenu = yes，即使只有單一系統也顯示)|强制显示启动菜单 (displaybootmenu = yes，即使只有一个系统也显示)
-Adv_ApplyGlobal|Apply Global Settings|套用全域設定|应用全局设置
-Adv_GrpOs|Windows OS Advanced Parameters (only modified items are written; UI style follows [Default] OS)|Windows 作業系統進階開機參數（僅對有變更的項目寫入；介面風格以 [預設] 系統為準）|Windows 操作系统高级启动参数（仅写入有更改的项目；界面风格以 [默认] 系统为准）
-Adv_OsTarget|Target Windows Entry:|目標 Windows 項目：|目标 Windows 项目：
-Adv_Policy|Boot Menu UI Style:|開機選單介面風格：|启动菜单界面风格：
-Adv_PolicyStd|Standard (Windows Blue Graphical Menu)|Standard (Windows 藍底圖形選單)|Standard (Windows 蓝底图形菜单)
-Adv_PolicyLeg|Legacy (Classic Black Text Menu, Fastest)|Legacy (傳統黑底純文字選單，反應最快)|Legacy (传统黑底纯文本菜单，响应最快)
-Adv_SafeBoot|Safe Mode (safeboot):|安全模式 (safeboot)：|安全模式 (safeboot)：
-Adv_SbOff|Off (Normal Boot)|關閉 (正常開機)|关闭 (正常启动)
-Adv_SbMin|Minimal (Basic Safe Mode)|Minimal (基本安全模式)|Minimal (基本安全模式)
-Adv_SbNet|Network (Safe Mode with Networking)|Network (含網路安全模式)|Network (带网络连接的安全模式)
-Adv_SbCmd|AlternateShell (Safe Mode with Command Prompt)|AlternateShell (安全模式含命令提示字元)|AlternateShell (带命令提示符的安全模式)
-Adv_TestSign|Enable Driver Test Signing (testsigning = on; disable Secure Boot in BIOS first)|啟用驅動程式測試簽章模式 (testsigning = on，需先在 BIOS 關閉 Secure Boot)|启用驱动程序测试签名模式 (testsigning = on，需先在 BIOS 关闭 Secure Boot)
-Adv_ApplyOs|Apply OS Parameters|套用系統進階參數|应用系统高级参数
-Adv_GrpReboot|Quick Reboot Tools (save all work before executing)|快捷重開機工具（執行前請先儲存其他工作）|快捷重启工具（执行前请先保存其他工作）
-Adv_RebootUefi|Reboot Directly to UEFI BIOS|立即重開機並進入 UEFI BIOS 設定|立即重启并进入 UEFI BIOS 设置
-Adv_RebootAdv|Reboot to Windows Advanced Startup|立即重開機並進入 Windows 進階啟動|立即重启并进入 Windows 高级启动
-Adv_RebootNow|Reboot Now (Normal)|立即正常重新開機|立即正常重新启动
-
-# === 動態標記與診斷狀態 ===
-Tag_Default|Default|預設|默认
-Tag_Current|Current OS|目前系統|当前系统
-Tag_NextBoot|Next Boot|下次單次|下次单次
-Tag_First|1st|首選|首选
-Tag_WinMgr|WinMgr|Win管理員|Win管理器
-Tag_CurEfi|CurrentEFI|目前EFI|当前EFI
-Tag_OtherEfi|OtherEFI|其他EFI|其他EFI
-Tag_MenuIdx|Menu#{0}|選單#{0}|菜单#{0}
-Tag_FwIdx|UEFI#{0}|UEFI#{0}|UEFI#{0}
-Tag_SysReserved|System Reserved|系統保留|系统保留
-Tag_WinRe|WinRE Recovery|修復環境(WinRE)|恢复环境(WinRE)
-Tag_Hibernate|Hibernate Resume|休眠還原|休眠恢复
-Tag_NotInMenu|Not in Menu|未在選單|未在菜单
-Tag_NoName|(Unnamed)|(無名稱)|(无名称)
-Tag_OrphanItem|(Orphaned/Missing)|(殘留/遺失項目)|(残留/缺失项目)
-Tag_OrphanFw|(Orphaned/Unknown FW)|(殘留/未知韌體項)|(残留/未知固件项)
-Tag_OrphanType|(Unresolved Reference)|(無定義引用)|(无定义引用)
-Tag_ComboDef|[Default]|[預設]|[默认]
-Tag_ComboCur|[Current]|[目前]|[当前]
-Diag_Ok|OK|正常|正常
-Diag_OfflineSkip|Skipped (Offline)|離線略過檢查|离线跳过检查
-Diag_Orphan|Orphaned (Missing Def)|殘留(遺失定義)|残留(缺失定义)
-Diag_UnknownDev|Suspected Invalid (Unknown Device)|疑似失效(裝置未知)|疑似失效(设备未知)
-Diag_Unmounted|Drive Unmounted ({0})|磁碟未掛載({0})|磁盘未挂载({0})
-Diag_SysUnmounted|OS Drive Unmounted ({0})|系統碟未掛載({0})|系统盘未挂载({0})
-Diag_BootFileMiss|Suspected Invalid (Boot File Missing)|疑似失效(啟動檔遺失)|疑似失效(启动文件丢失)
-Diag_EfiFileMiss|Suspected Invalid (EFI File Missing)|疑似失效(EFI啟動檔遺失)|疑似失效(EFI启动文件丢失)
-Diag_SysDirMiss|Suspected Invalid (SystemRoot Missing)|疑似失效(系統目錄遺失)|疑似失效(系统目录丢失)
-
-# === 通用對話框、檔案篩選與風險原因 ===
-Common_Info|Info|提示|提示
-Common_Warn|Warning|警告|警告
-Common_Error|Error|錯誤|错误
-Common_Done|Done|完成|完成
-Common_Ok|OK|確定|确定
-Common_Cancel|Cancel|取消|取消
-Flt_Bcd|BCD Backup Files (*.bcd)|BCD 備份檔 (*.bcd)|BCD 备份文件 (*.bcd)
-Flt_BcdOpen|BCD Files (BCD;*.bcd)|BCD 檔案 (BCD;*.bcd)|BCD 文件 (BCD;*.bcd)
-Flt_Txt|Text Files (*.txt)|文字檔 (*.txt)|文本文件 (*.txt)
-Flt_All|All Files (*.*)|所有檔案 (*.*)|所有文件 (*.*)
-Reason_Current|This entry is the currently running Windows OS ({current})|此項目是目前正在執行的 Windows 系統 ({current})|此项目是当前正在运行的 Windows 系统 ({current})
-Reason_SameSys|This entry points to the same Windows directory as the current OS ({0}{1})|此項目指向與目前系統相同的 Windows 系統目錄 ({0}{1})|此项目指向与当前系统相同的 Windows 系统目录 ({0}{1})
-Reason_Default|This entry is the current default boot OS ({default})|此項目是目前開機選單的預設系統 ({default})|此项目是当前启动菜单的默认系统 ({default})
-Reason_BootMgr|This entry is Windows Boot Manager ({bootmgr}); removing it may prevent booting into Windows|此項目是 Windows 開機管理程式 ({bootmgr})，移除後主機板可能無法進入 Windows 開機選單|此项目是 Windows 启动管理器 ({bootmgr})，移除后主板可能无法进入 Windows 启动菜单
-Reason_FwFirst|This entry is currently #1 in the motherboard UEFI boot order|此項目目前位於主機板 UEFI 韌體開機順序的第 1 順位|此项目当前位于主板 UEFI 固件启动顺序的第 1 顺位
-Reason_SameEfi|This entry points to the Windows boot file ({0}) on the same EFI partition as {bootmgr}|此項目指向與目前 {bootmgr} 相同 EFI 分割區的 Windows 啟動檔 ({0})|此项目指向与当前 {bootmgr} 相同 EFI 分区的 Windows 启动文件 ({0})
-Reason_WinEfi|This entry points to a UEFI boot file ({0}) and may be an active boot path for this system|此項目指向 UEFI 啟動檔 ({0})，可能是目前系統的開機進入途徑之一|此项目指向 UEFI 启动文件 ({0})，可能是当前系统的启动进入途径之一
-Reason_NoOsLeft|After this action, no Windows OS loaders will remain in the Boot Menu|執行後，Windows 開機選單將不再剩下任何作業系統載入器|执行后，Windows 启动菜单将不再剩下任何操作系统加载器
-Reason_NoWinFwLeft|After this action, no valid Windows Boot Manager entry will remain in UEFI boot order|執行後，主機板 UEFI 啟動順序中將不再剩下任何有效的 Windows 開機管理程式入口|执行后，主板 UEFI 启动顺序中将不再剩下任何有效的 Windows 启动管理器入口
-Reason_BakNoOs|No Windows OS loader was found in this backup file|此備份檔中找不到任何 Windows 作業系統載入器|此备份文件中找不到任何 Windows 操作系统加载器
-Reason_BakNoCur|This backup does not contain the currently running OS identifier ({0}); restoring may prevent booting|此備份檔不包含目前執行中的系統識別碼 ({0})，覆寫後可能無法進入目前 Windows|此备份文件不包含当前运行系统的标识符 ({0})，覆盖后可能无法进入当前 Windows
-Reason_BakNoMgr|This backup is missing Windows Boot Manager ({bootmgr}) settings|此備份檔缺少 Windows 開機管理程式 ({bootmgr}) 設定|此备份文件缺少 Windows 启动管理器 ({bootmgr}) 设置
-Reason_BakCurHidden|Current OS exists in this backup but is not listed in displayorder (it will be hidden)|此備份檔雖有目前系統項目，但未列於開機選單 (displayorder) 中，還原後可能會被隱藏|此备份文件虽有当前系统项目，但未列于启动菜单 (displayorder) 中，还原后可能会被隐藏
-Reason_BakBadDef|The default boot entry ({0}) in this backup has no definition|此備份檔的預設開機項目 ({0}) 遺失定義|此备份文件的默认启动项目 ({0}) 缺失定义
-
-# === 三重確認與 BitLocker 警示 ===
-Triple_Title|[Final Confirmation 3 / 3] High-Risk Boot Path Change|【最終確認 3 / 3】高風險開機路徑變更|【最终确认 3 / 3】高风险启动路径变更
-Triple_Banner|Final Confirmation (3 of 3): This affects your current OS boot path|最終確認（第 3 次 / 共 3 次）：此操作將影響當前系統開機途徑|最终确认（第 3 次 / 共 3 次）：此操作将影响当前系统启动途径
-Triple_InfoBody|Action: {0}\nTarget: {1}\nIdentifier: {2}\n\nDetected risks:\n{3}\n\nIf you lose access to Windows, you will need a Windows installation USB or recovery environment to repair boot.|即將執行：{0}\n目標項目：{1}\n識別碼：{2}\n\n偵測到的風險原因：\n{3}\n\n若誤操作導致無法進入 Windows，您將需要使用 Windows 安裝 USB 或修復環境才能還原開機。|即将执行：{0}\n目标项目：{1}\n标识符：{2}\n\n检测到的风险原因：\n{3}\n\n若误操作导致无法进入 Windows，您需要使用 Windows 安装 U 盘或修复环境才能还原启动。
-Triple_Prompt|Type YES (case-insensitive), 確認, or 确认 below to unlock execution:|請在下方輸入 YES（不分大小寫）、確認 或 确认，以解鎖「確認執行」按鈕：|请在下方输入 YES（不区分大小写）、确认 或 確認，以解锁“确认执行”按钮：
-Triple_BtnExec|Confirm Execute (3/3)|確認執行 (3/3)|确认执行 (3/3)
-Triple_BtnCancel|Cancel (Safe)|取消 (安全)|取消 (安全)
-Triple_Step1Title|Dangerous Action Confirmation (1/3)|危險操作確認 (1/3)|危险操作确认 (1/3)
-Triple_Step1Msg|[Confirmation 1 / 3] High-Risk Warning\n\nAction: {0}\nTarget: {1}\nIdentifier: {2}\n\nDetected boot path risks:\n{3}\n\nDo you want to continue?|【第 1 / 3 次確認】高風險操作警示\n\n即將執行：{0}\n目標項目：{1}\n識別碼：{2}\n\n偵測到可能影響目前系統開機途徑：\n{3}\n\n確定要繼續嗎？|【第 1 / 3 次确认】高风险操作警示\n\n即将执行：{0}\n目标项目：{1}\n标识符：{2}\n\n检测到可能影响当前系统启动途径：\n{3}\n\n确定要继续吗？
-Triple_Step2Title|Dangerous Action Confirmation (2/3)|危險操作確認 (2/3)|危险操作确认 (2/3)
-Triple_Step2BakBcd|An automatic BCD backup will be created before execution.|執行前程式會先自動備份目前的 BCD 到管理員專用備份夾。|执行前程序会先自动备份当前的 BCD 到管理员专用备份文件夹。
-Triple_Step2BakFw|BCD backup and a UEFI firmware snapshot will be saved, but motherboard NVRAM order/entries CANNOT be restored from BCD backups. Please note your BIOS order first.|執行前程式會自動備份 BCD 設定並另存 UEFI 韌體狀態快照；惟主機板 NVRAM 開機順序與韌體項目無法由 BCD 備份還原，請先確認並記錄目前的開機順序。|执行前程序会自动备份 BCD 设置并另存 UEFI 固件状态快照；但主板 NVRAM 启动顺序与固件项目无法通过 BCD 备份还原，请先确认并记录当前的启动顺序。
-Triple_Step2Msg|[Confirmation 2 / 3] Confirm Consequences\n\nIf this is the only valid boot path, your PC will NOT boot into Windows on next restart!\n\n{0}\nAre you sure you have backups or another valid boot path, and wish to proceed to the final confirmation (3/3)?|【第 2 / 3 次確認】再次確認後果\n\n如果移除的正是目前電腦唯一有效的開機路徑，下次重開機將直接無法進入 Windows！\n\n{0}\n您確定已做好備份或確認仍有其他有效開機途徑，並要進入第 3 次最終確認嗎？|【第 2 / 3 次确认】再次确认后果\n\n如果移除的正是当前电脑唯一有效的启动路径，下次重启将直接无法进入 Windows！\n\n{0}\n您确定已做好备份或确认仍有其他有效启动途径，并要进入第 3 次最终确认吗？
-Bl_StartupTitle|BitLocker Notice|BitLocker 提醒|BitLocker 提醒
-Bl_StartupMsg|BitLocker protection is enabled ({0}).\n\nModifying BCD / UEFI settings may trigger a BitLocker recovery key prompt on next boot.\nPlease ensure your 48-digit recovery key is safely backed up.|偵測到 BitLocker 已啟用（{0}）。\n\n修改 BCD / UEFI 設定可能導致下次開機時要求輸入 BitLocker 修復金鑰。\n請先確認 48 位數修復金鑰已妥善保存。|检测到 BitLocker 已启用（{0}）。\n\n修改 BCD / UEFI 设置可能导致下次开机时要求输入 BitLocker 恢复密钥。\n请先确认 48 位恢复密钥已妥善保存。
-Bl_RiskTitle|BitLocker Change Warning|BitLocker 變更警告|BitLocker 变更警告
-Bl_RiskMsg|BitLocker Risk Alert:\n\nBitLocker encryption is active. Performing "{0}" may require your 48-digit BitLocker recovery key on next boot.\n\nHave you saved your recovery key and wish to continue?|BitLocker 風險提醒：\n\n偵測到本機已啟用 BitLocker 磁碟加密。執行「{0}」可能導致下次開機時要求輸入 48 位數 BitLocker 修復金鑰。\n\n您確認已妥善保存修復金鑰並繼續執行嗎？|BitLocker 风险提醒：\n\n检测到本机已启用 BitLocker 磁盘加密。执行“{0}”可能导致下次开机时要求输入 48 位 BitLocker 恢复密钥。\n\n您确认已妥善保存恢复密钥并继续执行吗？
-Bl_DetOn|{0} volume(s) protected|{0} 個磁碟區受保護|{0} 个卷受保护
-Bl_DetBdeOn|manage-bde: {0} volume(s) On|manage-bde 偵測到 {0} 個磁碟區已開啟|manage-bde 检测到 {0} 个卷已开启
-Bl_DetOff|Off|未啟用|未启用
-Bl_DetUnknown|Unknown|無法查詢|无法查询
-
-# === 操作確認、提示與錯誤訊息 ===
-Msg_DirtyTitle|Unsaved Changes|未儲存的變更|未保存的更改
-Msg_DirtyMenu|Tab 1 Boot Menu order|分頁 1 開機選單排序|标签页 1 启动菜单排序
-Msg_DirtyFw|Tab 2 UEFI Firmware order|分頁 2 UEFI 韌體排序|标签页 2 UEFI 固件排序
-Msg_DirtyGlobal|Tab 4 Global Boot Manager settings|分頁 4 全域開機設定|标签页 4 全局启动设置
-Msg_DirtyOsAdv|Tab 4 OS Advanced parameters|分頁 4 系統進階參數|标签页 4 系统高级参数
-Msg_DirtyAsk|The following changes have not been applied:\n• {0}\n\nContinuing will discard these unsaved changes. Proceed?|以下項目仍有未按下「套用」的變更：\n• {0}\n\n繼續此操作將會放棄這些未儲存變更。確定繼續嗎？|以下项目仍有未点击“应用”的更改：\n• {0}\n\n继续此操作将会放弃这些未保存的更改。确定继续吗？
-Msg_DirtyOsSwitch|Advanced parameters for the selected OS have not been applied. Switching target OS will discard them. Continue?|目前所選系統的進階參數尚未套用，切換目標系統將會放棄未儲存的修改。確定切換嗎？|当前所选系统的高级参数尚未应用，切换目标系统将会放弃未保存的修改。确定切换吗？
-Msg_ResidualTitle|Orphaned Entries Detected|殘留項目提醒|残留项目提醒
-Msg_ResidualAsk|The order list contains {0} orphaned entry(ies) with no BCD definition, which may cause the write to fail.\n\nSkip orphaned entries and apply the remaining items?|排序清單含 {0} 個殘留項目（BCD 中無實體定義），可能導致整體寫入失敗。\n\n是否略過殘留項目、僅套用其餘項目？|排序列表含 {0} 个残留项目（BCD 中无实体定义），可能导致整体写入失败。\n\n是否跳过残留项目、仅应用其余项目？
-Msg_ResidualAll|All items in the order list are orphaned. Apply cancelled.|排序清單全部為殘留項目，已取消套用。|排序列表全部为残留项目，已取消应用。
-Dlg_RenameTitle|Rename Boot Entry|重新命名開機項目|重命名启动项目
-Dlg_RenamePrompt|Enter a new display name (ID: {0}):|請輸入新的顯示名稱（識別碼：{0}）：|请输入新的显示名称（标识符：{0}）：
-Dlg_RenameHintFw|Note: This is a motherboard UEFI BIOS entry. Most BIOS menus only support ASCII characters; English/numbers are recommended.|提示：此項目屬於主機板 UEFI BIOS 韌體選單，多數主機板僅內建英數字型，建議以英文或數字命名。|提示：此项目属于主板 UEFI BIOS 固件菜单，多数主板仅内置英文字体，建议使用英文或数字命名。
-Dlg_RenameHintLoc|Note: Current {bootmgr} locale is {0}. Non-ASCII text may show as boxes at boot (switch to zh-TW / zh-HK in Tab 4).|提示：目前開機管理員語系為 {0}，若輸入中文，實體開機畫面可能顯示方塊（可於分頁 4 改為 zh-TW / zh-HK）。|提示：当前启动管理器语言为 {0}，若输入中文，开机画面可能显示为方块（可在标签页 4 改为 zh-CN / zh-TW）。
-Msg_RenameProtected|This is a system settings container and cannot be renamed.|此項目為系統設定容器，不支援修改顯示名稱。|此项目为系统设置容器，不支持修改显示名称。
-Msg_RenameOrphan|This entry has no definition in BCD and cannot be renamed.|此項目在 BCD 中已遺失定義，無法重新命名。|此项目在 BCD 中已缺失定义，无法重命名。
-Msg_NameEmpty|Display name cannot be empty.|顯示名稱不能為空白。|显示名称不能为空。
-Msg_RenameFwCjkTitle|UEFI Non-ASCII Warning|UEFI 中文字型提醒|UEFI 中文字体提醒
-Msg_RenameFwCjkAsk|"{0}" contains non-ASCII characters (e.g., Chinese).\nMost motherboard UEFI menus lack CJK fonts and may display boxes or garbled text. Continue anyway?|「{0}」包含非英數字元（如中文）。\n多數主機板 UEFI BIOS 畫面不支援中文字型，可能會顯示為方塊或亂碼。確定仍要套用嗎？|“{0}”包含非英数字符（如中文）。\n多数主板 UEFI BIOS 界面不支持中文字体，可能会显示为方块或乱码。确定仍要应用吗？
-Msg_RenameLocaleAsk|Renamed to "{0}".\n\nCurrent {bootmgr} locale is "{1}", which may render Chinese as boxes at boot. Switch {bootmgr} locale to {2} now?|已改名為「{0}」。\n\n偵測到目前 {bootmgr} 開機選單語言為「{1}」，實際開機畫面可能會將中文顯示為方塊。是否立即將 {bootmgr} 語言切換為 {2}？|已重命名为“{0}”。\n\n检测到当前 {bootmgr} 启动菜单语言为“{1}”，实际开机画面可能会将中文显示为方块。是否立即将 {bootmgr} 语言切换为 {2}？
-Dlg_CopyTitle|Clone Windows Boot Entry|複製系統開機項目|复制系统启动项目
-Dlg_CopyPrompt|Enter a display name for the test clone:|請輸入測試副本的開機顯示名稱：|请输入测试副本的启动显示名称：
-Dlg_CopyDefault|{0} (Test Clone)|{0} (測試副本)|{0} (测试副本)
-Dlg_CopyHint|The clone will be added to the bottom of the Boot Menu. You can configure Safe Mode or Test Signing on it in Tab 4 without affecting your main OS.|副本會自動加入開機選單最底端，可於分頁 4 獨立套用安全模式或測試簽章而不影響原系統。|副本会自动添加到启动菜单最底端，可在标签页 4 独立应用安全模式或测试签名而不影响原系统。
-Msg_CopyOnlyOs|This feature only supports cloning Windows OS Loader entries.|此功能僅支援複製 Windows 作業系統載入器（OS Loader）作為測試副本。|此功能仅支持复制 Windows 操作系统加载器（OS Loader）作为测试副本。
-Dlg_OpenBcdTitle|Select Offline BCD File (usually \EFI\Microsoft\Boot\BCD or \Boot\BCD)|選擇離線 BCD 檔案（通常位於 \EFI\Microsoft\Boot\BCD 或 \Boot\BCD）|选择离线 BCD 文件（通常位于 \EFI\Microsoft\Boot\BCD 或 \Boot\BCD）
-Dlg_SaveBcdTitle|Backup Current BCD Settings|備份目前 BCD 設定|备份当前 BCD 设置
-Dlg_RestoreBcdTitle|Select BCD Backup File to Restore|選擇要還原的 BCD 備份檔|选择要还原的 BCD 备份文件
-Dlg_ExportRptTitle|Export Full BCD Diagnostic Report|匯出完整 BCD 診斷報告|导出完整 BCD 诊断报告
-Dlg_ExportLogTitle|Save Command Log|另存指令紀錄|另存命令日志
-Msg_NoAutoBak|No automatic backups have been created yet.\n(Auto-backups are saved automatically before delete, restore, or UEFI changes in:\n{0})|目前尚未產生任何自動備份檔。\n（自動備份會在執行刪除、還原或 UEFI 異動前自動建立於：\n{0}）|目前尚未生成任何自动备份文件。\n（自动备份会在执行删除、还原或 UEFI 变更前自动创建于：\n{0}）
-Msg_SamePathBak|Backup destination cannot be the same as the currently open offline BCD file.|備份目標路徑不可與目前開啟的離線 BCD 相同。|备份目标路径不能与当前打开的离线 BCD 相同。
-Msg_SamePathRes|Selected backup file is the same as the currently open offline BCD file.|來源備份檔與目前開啟的離線 BCD 為同一個檔案，無需還原。|所选备份文件与当前打开的离线 BCD 为同一个文件，无需还原。
-Msg_BakSuccess|Backup completed!\n{0}|備份完成！\n{0}|备份完成！\n{0}
-Msg_BakFail|Backup failed (existing files were not affected):\n{0}|備份失敗（既有檔案未受影響）：\n{0}|备份失败（现有文件未受影响）：\n{0}
-Msg_InvalidBcd|The selected file is not a valid BCD store. Restore aborted!\n\nSystem response:\n{0}|所選檔案不是有效的 BCD 備份檔，已中止還原！\n\n系統回應：\n{0}|所选文件不是有效的 BCD 备份文件，已中止还原！\n\n系统返回：\n{0}
-Msg_ResOffAsk|Overwrite offline BCD file ({0}) with this backup?\n(Current offline BCD will be auto-backed up first)\n\nSource: {1}|確定要以備份檔覆寫離線檔案 ({0}) 嗎？\n（覆寫前將先自動備份現有的離線 BCD）\n\n來源：{1}|确定要用备份文件覆盖离线文件 ({0}) 吗？\n（覆盖前将先自动备份现有的离线 BCD）\n\n来源：{1}
-Msg_ResOffBakFail|Auto-backup of offline BCD failed. Restore aborted (original file untouched).|覆寫前自動備份離線 BCD 失敗，已中止還原（現有離線檔案未受影響）。|覆盖前自动备份离线 BCD 失败，已中止还原（现有离线文件未受影响）。
-Msg_ResLiveBakFail|Auto-backup of Local System BCD failed (disk full, permission, or file lock). Restore aborted to prevent unrecoverable boot loss!|還原前自動備份「本機系統 BCD」失敗（可能因磁碟空間不足、權限或檔案被鎖定）。為避免覆寫失敗無法復原，已中止還原！|还原前自动备份“本机系统 BCD”失败（可能因磁盘空间不足、权限或文件被锁定）。为避免覆盖失败无法恢复，已中止还原！
-Msg_DelBakFailAsk|Warning: Automatic BCD backup failed before deletion!\nProceeding without a backup means this deletion cannot be undone via auto-restore. Continue anyway?|警告：刪除前自動備份 BCD 失敗！\n若在無備份狀態下繼續刪除，將無法透過自動備份還原。確定仍要繼續刪除嗎？|警告：删除前自动备份 BCD 失败！\n若在无备份状态下继续删除，将无法通过自动备份还原。确定仍要继续删除吗？
-Msg_HideBakFailAsk|Warning: Automatic BCD backup failed before hiding this boot entry!\nProceeding without a backup means you must re-add it manually in Tab 3 if needed. Continue anyway?|警告：隱藏此高風險開機項目前自動備份 BCD 失敗！\n若在無備份狀態下繼續隱藏，日後需自行至分頁 3 手動加回。確定仍要繼續隱藏嗎？|警告：隐藏此高风险启动项目前自动备份 BCD 失败！\n若在无备份状态下继续隐藏，日后需自行至标签页 3 手动加回。确定仍要继续隐藏吗？
-Msg_ResLiveAsk|Overwrite Local System BCD with this backup?\n(Current BCD will be auto-backed up first)\n\nSource: {0}|確定要以備份檔覆寫還原「本機系統 BCD」嗎？\n（還原前將先自動備份目前的 BCD）\n\n來源：{0}|确定要用备份文件覆盖还原“本机系统 BCD”吗？\n（还原前将先自动备份当前的 BCD）\n\n来源：{0}
-Msg_ResSuccess|BCD restore completed!|BCD 還原完成！|BCD 还原完成！
-Msg_RptSuccess|Diagnostic report exported!\n{0}|診斷報告匯出完成！\n{0}|诊断报告导出完成！\n{0}
-Msg_WriteFail|Failed to write file:\n{0}|寫入檔案失敗：\n{0}|写入文件失败：\n{0}
-Msg_ReadFail|Failed to read BCD data:\n{0}|無法讀取 BCD 資料：\n{0}|无法读取 BCD 数据：\n{0}
-Msg_ProtNoDef|System reserved entries cannot be set as the default boot entry.|不可將系統保留項目（管理程式／設定容器）設為預設開機項目。|不能将系统保留项目（管理器／设置容器）设为默认启动项目。
-Msg_WarnDefAsk|Warning: "{0}" is diagnosed as "{1}".\nSetting a suspected invalid entry as default may prevent booting. Continue?|警告：「{0}」目前診斷為「{1}」。\n將疑似失效的項目設為預設開機可能導致開機失敗，確定仍要設定嗎？|警告：“{0}”当前诊断为“{1}”。\n将疑似失效的项目设为默认启动可能导致无法开机，确定仍要设置吗？
-Msg_NonOsDefAsk|Note: "{0}" does not appear to be a standard Windows OS loader (Type: {1}).\nSet as default anyway?|提醒：「{0}」看起來不是一般的 Windows 作業系統載入器（類型：{1}）。\n確定要將它設為預設開機項目嗎？|提醒：“{0}”看起来不是普通的 Windows 操作系统加载器（类型：{1}）。\n确定要将其设为默认启动项目吗？
-Msg_ZeroSecDefWarn|High-Risk Warning: Boot menu timeout is currently 0 seconds!\nSetting a non-current OS ("{0}") as default will bypass your current Windows on next boot (set timeout >= 3 sec in Tab 4 first).\n\nContinue anyway?|高風險提醒：目前開機選單等待秒數為 0 秒！\n若將預設開機改為非目前執行的系統（「{0}」），下次開機將會直接跳入該系統而無法手動切回目前的 Windows（建議先於分頁 4 將等待秒數調為 3 秒以上）。\n\n確定仍要更改預設開機嗎？|高风险提醒：当前启动菜单超时秒数为 0 秒！\n若将默认启动改为非当前运行的系统（“{0}”），下次开机将直接进入该系统而无法手动切回当前 Windows（建议先在标签页 4 将超时秒数调至 3 秒以上）。\n\n确定仍要更改默认启动吗？
-Msg_AskSyncDef|Order saved!\n\n"{0}" is now #1 in the Boot Menu, but not yet the default OS. Set it as default as well?|順序已儲存！\n\n目前排在第 1 順位的「{0}」尚未設為預設開機系統。是否同時將它設為預設開機？|顺序已保存！\n\n当前排在第 1 顺位的“{0}”尚未设为默认启动系统。是否同时将其设为默认启动？
-Msg_OverSeqAsk|A next-boot entry ({0}) is already scheduled. Overwrite it with "{1}"?|目前已有單次開機指定（{0}），確定要覆蓋為「{1}」嗎？|当前已有单次启动指定（{0}），确定要覆盖为“{1}”吗？
-Msg_MinOneMenu|At least one entry must remain in the Boot Menu.|開機選單至少須保留一個項目。|启动菜单至少须保留一个项目。
-Msg_MinOneFw|At least one entry must remain in the UEFI boot order.|UEFI 啟動排序至少須保留一個項目。|UEFI 启动排序至少须保留一个项目。
-Msg_HideMenuAsk|Hide "{0}" from the Boot Menu?\n(Entry settings are kept and can be re-added anytime in Tab 3.)|確定要將「{0}」從開機選單隱藏嗎？\n（項目設定會完整保留，可隨時於分頁 3 加回）|确定要将“{0}”从启动菜单隐藏吗？\n（项目设置会完整保留，可随时在标签页 3 加回）
-Msg_HideDefSync|The hidden entry was previously the default OS ({default}).\nSet the new #1 entry ("{0}") as the default boot entry?|剛才隱藏的項目原本是預設開機項目 ({default})。\n是否改將目前選單第一項「{0}」設為新的預設開機項目？|刚才隐藏的项目原本是默认启动项目 ({default})。\n是否改将当前菜单第一项“{0}”设为新的默认启动项目？
-Msg_FwNonWinFirst|Note: The new #1 UEFI boot entry is "{0}", not Windows Boot Manager.\nNext restart may boot another OS or device. Apply this UEFI order?|提醒：新的主機板 UEFI 第一順位為「{0}」，並非 Windows 開機管理程式。\n重開機可能會啟動其他系統或裝置。確定要套用此 UEFI 順序嗎？|提醒：新的主板 UEFI 第一顺位为“{0}”，并非 Windows 启动管理器。\n重启可能会启动其他系统或设备。确定要应用此 UEFI 顺序吗？
-Msg_HideFwAsk|Remove "{0}" from UEFI boot order?\n(Motherboard NVRAM changes cannot be restored via BCD backup; the entry itself is kept and can be re-added in Tab 3.)|確定要將「{0}」從 UEFI 啟動順序移除嗎？\n（主機板 NVRAM 異動無法以 BCD 備份還原；不會刪除實體項目，可於分頁 3 加回）|确定要将“{0}”从 UEFI 启动顺序移除吗？\n（主板 NVRAM 变更无法通过 BCD 备份还原；不会删除实体项目，可在标签页 3 加回）
-Msg_AddOrphan|Orphaned entries with no definition cannot be added.|此項目為無定義殘留引用，無法加入。|此项目为无定义残留引用，无法添加。
-Msg_AddProtMenu|System reserved containers/managers cannot be added to the Boot Menu.|此項目為系統保留設定或管理程式，不可加入開機選單。|此项目为系统保留设置或管理器，不能添加到启动菜单。
-Msg_AddBadType|"{0}" is "{1}" (WinRE recovery, hibernate resume, or system container) and cannot be added.|「{0}」屬於「{1}」（修復環境、休眠還原或系統設定容器），不可加入。|“{0}”属于“{1}”（恢复环境、休眠恢复或系统设置容器），不能添加。
-Msg_AddNonOsAsk|"{0}" is not a Windows OS loader (Type: {1}) and may not boot from the Boot Menu. Add anyway?|「{0}」不是 Windows 作業系統載入器（類型：{1}），加入選單後可能無法啟動。確定要加入嗎？|“{0}”不是 Windows 操作系统加载器（类型：{1}），添加到菜单后可能无法启动。确定要添加吗？
-Msg_AddFwSelf|Cannot add Firmware Boot Manager ({fwbootmgr}) to its own order.|不可將韌體開機管理員本身加入排序。|不能将固件启动管理器本身添加到排序中。
-Msg_AddOsToFwAsk|"{0}" is an internal Windows BCD OS loader, not a UEFI firmware app; adding it to UEFI order may be ineffective. Add anyway?|「{0}」是 Windows 開機設定內部項目，並非韌體應用程式，加入 UEFI 排序可能無效。確定要加入嗎？|“{0}”是 Windows 启动配置内部项目，并非固件应用程序，添加到 UEFI 排序可能无效。确定要添加吗？
-Msg_DelProt|Safety Protection Blocked:\n"{0}" ({1}) is a core BCD structure and cannot be deleted.|安全保護已攔截：\n「{0}」({1}) 為 BCD 核心系統容器或管理程式結構，禁止徹底刪除。|安全保护已拦截：\n“{0}”({1}) 为 BCD 核心系统容器或管理器结构，禁止彻底删除。
-Msg_DelWinReAsk|Warning: "{0}" ({1}) is a Windows Recovery Environment (WinRE) boot entry referenced by an installed OS.\nDeleting it will break Windows Recovery / Reset this PC! Are you sure you want to continue?|警告：「{0}」({1}) 是現存 Windows 系統參照的修復環境（WinRE）項目。\n刪除後將導致無法進入「進階啟動／重設此電腦」修復功能！確定仍要繼續嗎？|警告：“{0}”({1}) 是现有 Windows 系统引用的恢复环境（WinRE）项目。\n删除后将导致无法进入“高级启动／重置此电脑”恢复功能！确定仍要继续吗？
-Msg_DelHibernateAsk|Note: "{0}" ({1}) is a Hibernate Resume entry referenced by an installed OS.\nDeleting it may prevent resuming from hibernation. Continue anyway?|提醒：「{0}」({1}) 是現存 Windows 系統參照的休眠還原項目。\n刪除後可能導致休眠喚醒失敗。確定仍要繼續嗎？|提醒：“{0}”({1}) 是现有 Windows 系统引用的休眠恢复项目。\n删除后可能导致休眠唤醒失败。确定仍要继续吗？
-Msg_DelOrphanAsk|"{0}" ({1}) is an orphaned reference with no BCD definition and cannot be deleted via /delete.\nRemove this orphaned reference from displayorder instead?|「{0}」({1}) 為殘留引用（BCD 中無實體定義），無法以「徹底刪除」移除。\n是否改為從顯示順序中清除其殘留引用？|“{0}”({1}) 为残留引用（BCD 中无实体定义），无法通过“彻底删除”移除。\n是否改为从显示顺序中清除其残留引用？
-Msg_DelAsk|Permanently delete the following entry? This cannot be undone.{0}\n\nName: {1}\nIdentifier: {2}|確定要「徹底刪除」以下項目嗎？此動作無法復原。{0}\n\n名稱：{1}\n識別碼：{2}|确定要“彻底删除”以下项目吗？此操作无法撤销。{0}\n\n名称：{1}\n标识符：{2}
-Msg_DelNoteBcd|\n(Current BCD will be auto-backed up first.)|\n（執行前將先自動備份 BCD。）|\n（执行前将先自动备份 BCD。）
-Msg_DelNoteFw|\n(Note: This is a UEFI NVRAM entry and cannot be restored from BCD backups; a text snapshot will be saved first.)|\n（注意：此為 UEFI 韌體 NVRAM 項目，刪除後無法透過 BCD 備份檔還原，執行前將另存純文字快照。）|\n（注意：此为 UEFI 固件 NVRAM 项目，删除后无法通过 BCD 备份文件还原，执行前将另存纯文本快照。）
-Msg_DelFwFailHint|\n\nTip: Some motherboards write-protect certain NVRAM entries. Use Tab 2 to "Move to Bottom" or "Hide from UEFI Order" instead.|\n\n提示：部分主機板韌體會保護特定 NVRAM 項目不允許刪除，建議改用分頁 2 將其「移到最底」或「從 UEFI 選單隱藏」。|\n\n提示：部分主板固件会保护特定 NVRAM 项目不允许删除，建议改用标签页 2 将其“移到最底”或“从 UEFI 菜单隐藏”。
-Msg_Timeout0Warn|Setting timeout to 0 seconds skips the boot menu and prevents choosing another OS at startup (at least 3 seconds is recommended).{0}\n\nSet timeout to 0 seconds anyway?|將等待秒數設為 0 秒會直接略過開機選單，開機時將無法手動選擇其他系統（建議至少留 3 秒）。{0}\n\n確定要設為 0 秒嗎？|将超时秒数设为 0 秒会直接跳过启动菜单，开机时将无法手动选择其他系统（建议至少保留 3 秒）。{0}\n\n确定要设为 0 秒吗？
-Msg_Timeout0Extra|\n\nWARNING: Current default OS is NOT your running Windows! Setting 0 seconds will boot straight into the other OS!|\n\n注意：目前的預設系統並不是現在執行的 Windows！設為 0 秒會直接跳進其他系統！|\n\n注意：当前的默认系统并不是正在运行的 Windows！设为 0 秒会直接进入其他系统！
-Msg_AdvPartialFail|Some parameters failed to apply (for testsigning, ensure Secure Boot is disabled in BIOS):\n\n{0}|部分參數套用失敗（若涉及 testsigning，請確認已在 BIOS 關閉 Secure Boot）：\n\n{0}|部分参数应用失败（若涉及 testsigning，请确认已在 BIOS 关闭 Secure Boot）：\n\n{0}
-Msg_AdvTips|Advanced parameters applied!\n\nReminders:\n• {0}|進階開機參數已成功套用！\n\n提醒：\n• {0}|高级启动参数已成功应用！\n\n提醒：\n• {0}
-Msg_AdvTipSb|Safe Mode stays active on every boot until you switch back to "Off (Normal Boot)" or disable it in msconfig.|安全模式開啟後每次開機都會進入安全模式，排查完成後請再切回「關閉 (正常開機)」或使用 msconfig 取消。|安全模式开启后每次开机都会进入安全模式，排查完成后请再切回“关闭 (正常启动)”或使用 msconfig 取消。
-Msg_AdvTipPolicy|Boot Menu UI style (Standard / Legacy) follows the [Default] OS entry. Update the [Default] entry if you want it to take effect.|開機選單介面風格 (Standard / Legacy) 以標記為 [預設] 的系統設定為準；若要立即生效，請同步修改預設系統的風格。|启动菜单界面风格 (Standard / Legacy) 以标记为 [默认] 的系统设置为准；若要立即生效，请同步修改默认系统的风格。
-Msg_RebootUefiAsk|The PC will REBOOT IMMEDIATELY into motherboard UEFI BIOS Setup. Continue?|電腦將會「立即重新開機」並直接進入主機板 UEFI BIOS 設定畫面。確定執行嗎？|电脑将会“立即重新启动”并直接进入主板 UEFI BIOS 设置界面。确定执行吗？
-Msg_RebootAdvAsk|The PC will REBOOT IMMEDIATELY into Windows Advanced Startup (blue troubleshoot menu). Continue?|電腦將會「立即重新開機」並進入 Windows 進階啟動（藍底疑難排解選單）。確定執行嗎？|电脑将会“立即重新启动”并进入 Windows 高级启动（蓝底疑难解答菜单）。确定执行吗？
-Msg_RebootNowAsk|Reboot the PC immediately? Please make sure all files are saved.|確定要立即重新開機嗎？請先確認所有檔案已儲存。|确定要立即重新启动吗？请先确认所有文件已保存。
-Msg_ActionFail|{0} failed:\n{1}|{0} 失敗：\n{1}|{0} 失败：\n{1}
-
-# === 動作名稱與狀態回饋 ===
-Act_Delete|Permanently delete entry (/delete /f)|徹底刪除開機項目 (/delete /f)|彻底删除启动项目 (/delete /f)
-Act_HideMenu|Hide from Windows Boot Menu (keep entry)|從 Windows 開機選單隱藏（不刪除實體設定）|从 Windows 启动菜单隐藏（不删除实体设置）
-Act_HideFw|Remove (hide) from UEFI boot order|從主機板 UEFI 啟動排序移除（隱藏）|从主板 UEFI 启动排序移除（隐藏）
-Act_RestoreLive|Overwrite and restore Local System BCD|覆寫還原本機系統 BCD|覆盖还原本机系统 BCD
-Act_BlFwOrder|Modify motherboard UEFI boot order|修改主機板 UEFI 開機順序|修改主板 UEFI 启动顺序
-Act_BlFwHide|Hide "{0}" from UEFI boot order|從 UEFI 啟動排序隱藏「{0}」|从 UEFI 启动排序隐藏“{0}”
-Act_BlFwDel|Delete UEFI entry "{0}"|徹底刪除 UEFI 項目「{0}」|彻底删除 UEFI 项目“{0}”
-Act_BlSafeBoot|Enable Safe Mode (safeboot)|開啟安全模式 (safeboot)|开启安全模式 (safeboot)
-Act_BlTestSign|Enable Test Signing (testsigning)|啟用測試簽章 (testsigning)|启用测试签名 (testsigning)
-St_CopiedId|Copied identifier: {0}|已複製識別碼：{0}|已复制标识符：{0}
-St_UrlCopied|Copied project URL to clipboard: {0}|已複製專案網址至剪貼簿：{0}|已复制项目网址到剪贴板：{0}
-St_OrderPending|Boot Menu order adjusted (unsaved). Click "Apply Order" to save.|開機選單順序已調整（尚未寫入系統），請按「套用新順序」儲存。|启动菜单顺序已调整（尚未写入系统），请点击“应用新顺序”保存。
-St_FwOrderPending|UEFI order adjusted (unsaved). Click "Apply UEFI Order" to save.|UEFI 順序已調整（尚未寫入主機板），請按「套用 UEFI 順序」儲存。|UEFI 顺序已调整（尚未写入主板），请点击“应用 UEFI 顺序”保存。
-St_OrderSaved|New Boot Menu order applied!|已成功寫入新的開機選單順序！|已成功写入新的启动菜单顺序！
-St_FwOrderSaved|New UEFI firmware boot order applied!|已成功寫入新的 UEFI 韌體開機順序！|已成功写入新的 UEFI 固件启动顺序！
-St_RevertedMenu|Discarded unsaved Boot Menu order changes.|已放棄開機選單排序的未套用調整。|已放弃启动菜单排序的未应用调整。
-St_RevertedFw|Discarded unsaved UEFI order changes.|已放棄 UEFI 排序的未套用調整。|已放弃 UEFI 排序的未应用调整。
-St_TopAndDefOk|Done: Moved "{0}" to #1 and set as default!|已完成：將「{0}」移至第 1 順位並設為預設開機！|已完成：将“{0}”移至第 1 顺位并设为默认启动！
-St_DefaultSet|Set "{0}" ({1}) as default boot entry.|已將「{0}」({1}) 設為預設開機項目。|已将“{0}”({1}) 设为默认启动项目。
-St_SeqSet|Scheduled "{0}" for next boot only.|已指定下次重開機僅這一次進入「{0}」。|已指定下次重启仅这一次进入“{0}”。
-St_SeqCleared|Cleared next-boot override.|已清除單次開機指定。|已清除单次启动指定。
-St_SeqNone|No next-boot entry is currently scheduled.|目前未設定單次開機項目。|当前未设置单次启动项目。
-St_Renamed|Renamed {0} to "{1}".|已將 {0} 重新命名為「{1}」。|已将 {0} 重命名为“{1}”。
-St_HiddenMenu|Hidden "{0}" from Boot Menu (entry kept).|已從開機選單隱藏「{0}」（未刪除實體設定）。|已从启动菜单隐藏“{0}”（未删除实体设置）。
-St_HiddenFw|Hidden "{0}" from UEFI boot order.|已從 UEFI 排序中隱藏「{0}」。|已从 UEFI 排序中隐藏“{0}”。
-St_AddedMenu|Added entry to the bottom of the Boot Menu.|已將項目加回開機選單最底端。|已将项目加回启动菜单最底端。
-St_AddedFw|Added entry to the bottom of the UEFI boot order.|已將項目加回 UEFI 韌體排序最底端。|已将项目加回 UEFI 固件排序最底端。
-St_Cloned|Created test clone "{0}" and added to the bottom of the Boot Menu.|已建立測試副本「{0}」並加入開機選單最底端。|已创建测试副本“{0}”并添加到启动菜单最底端。
-St_Deleted|Permanently deleted entry: {0} ({1})|已徹底刪除項目：{0} ({1})|已彻底删除项目：{0} ({1})
-St_DeletedFw|Deleted UEFI entry: {0} (if it reappears on reboot, check other disks for leftover EFI partitions).|已刪除 UEFI 項目：{0}（若重開機後自動重現，請檢查其他硬碟是否殘留 EFI 分割區）。|已删除 UEFI 项目：{0}（若重启后自动重现，请检查其他硬盘是否残留 EFI 分区）。
-St_OrphanCleared|Removed orphaned reference: {0}|已清除殘留引用：{0}|已清除残留引用：{0}
-St_GlobalSaved|Global Boot Manager settings applied!|已成功套用全域開機管理員設定！|已成功应用全局启动管理器设置！
-St_OsAdvSaved|Applied advanced parameters for "{0}"!|已套用「{0}」的進階開機參數！|已应用“{0}”的高级启动参数！
-St_NoChanges|No changes to apply.|沒有變更需要套用。|没有需要应用的更改。
-St_LogCopied|Copied all command log to clipboard.|已將全部指令紀錄複製到剪貼簿。|已将全部命令日志复制到剪贴板。
-St_LogCleared|Command log cleared.|已清除指令紀錄。|已清除命令日志。
-St_LogSaved|Saved command log to: {0}|已儲存指令紀錄至：{0}|已保存命令日志至：{0}
-St_NoUefiMode|UEFI order is unavailable in current mode (requires local BCD on a UEFI system).|目前模式無法使用 UEFI 排序（需為本機 BCD 且偵測到 UEFI 韌體）。|当前模式无法使用 UEFI 排序（需为本机 BCD 且检测到 UEFI 固件）。
-St_AlreadyInMenu|This entry is already in the Boot Menu.|此項目已經在開機選單中。|此项目已经在启动菜单中。
-St_AlreadyInFw|This entry is already in the UEFI boot order.|此項目已經在 UEFI 排序中。|此项目已经在 UEFI 排序中。
+)
+if not defined WORKDIR (
+    echo [FATAL] Unable to create a writable temporary directory.
+    pause
+    exit /b 1
+)
+
+set "LOGFILE=!WORKDIR!\session.log"
+set "CMD_OUT=!WORKDIR!\cmd_out.txt"
+set "AUTO_MOUNT_LIST="
+set "TMP_MNT_ACTIVE=0"
+set "TMP_MNT_VOL="
+set "TMP_MNT_LTR="
+set "IS_OFFLINE=0"
+set "NVRAM_ONLY=0"
+set "STORE_PATH="
+set "BITLOCKER_ON=0"
+set "BL_DETAIL=Not Detected"
+set "DPV_COUNT=0"
+set "E_COUNT=0"
+set "MENU_COUNT=0"
+set "FW_COUNT=0"
+set "ORP_COUNT=0"
+set "WARN_COUNT=0"
+set "BOOTMGR_DEV="
+set "LIVE_BOOTMGR_DEV="
+
+rem --- Core 11 protected BCD GUIDs (cannot be deleted) ---
+set "BOOTMGR_ID={9dea862c-5cdd-4e70-acc1-f32b344d4795}"
+set "FWBOOTMGR_ID={a5a30fa2-3d06-4e9f-b5f4-a01df9d1fcba}"
+set "RAMDISKOPT_ID={ae5534e0-a924-466c-b836-758539a3ee3a}"
+set "PROTECTED_IDS={9dea862c-5cdd-4e70-acc1-f32b344d4795} {a5a30fa2-3d06-4e9f-b5f4-a01df9d1fcba} {7ea2e1ac-2e61-4728-aaa3-896d9d0a9f0e} {6efb52bf-1766-41db-a6b3-0ee5eff72bd7} {1afa9c49-16ab-4a5c-901b-212802da9460} {4636856e-540f-4170-a130-a84776f4c654} {0ce4991b-e6b3-4b16-b23c-5e0d9250e5d9} {5189b25c-5558-4bf2-bca4-289b11bd29e2} {7ff607e0-4395-11db-b0de-0800200c9a66} {b2721d73-1db4-4c62-bf78-c548a880142d} {ae5534e0-a924-466c-b836-758539a3ee3a}"
+set "NONRENAME_IDS={7ea2e1ac-2e61-4728-aaa3-896d9d0a9f0e} {6efb52bf-1766-41db-a6b3-0ee5eff72bd7} {1afa9c49-16ab-4a5c-901b-212802da9460} {4636856e-540f-4170-a130-a84776f4c654} {0ce4991b-e6b3-4b16-b23c-5e0d9250e5d9} {5189b25c-5558-4bf2-bca4-289b11bd29e2} {7ff607e0-4395-11db-b0de-0800200c9a66} {ae5534e0-a924-466c-b836-758539a3ee3a}"
+
+call :LogLine "=== BCD / UEFI Boot Menu Editor [WinPE Console !APP_VER!] ==="
+call :LogLine "[Env] WinPE=!IS_WINPE! / Firmware=!FW_MODE_TXT! / ArchEfi=!ARCH_EFI!"
+
+rem --- Initialize persistent backup directory with real write probe ---
+call :InitBackupDir
+
+rem --- Check BitLocker protection / lock status (Pure ASCII) ---
+call :CheckBitLocker
+
+rem --- Startup target selection (WinPE avoids editing X: RAMDisk by default) ---
+if "!IS_WINPE!"=="1" (
+    call :StartupTargetWizard
+    if "!WIZ_EXIT!"=="1" goto :CleanupAndExit
+) else (
+    set "IS_OFFLINE=0"
+    set "NVRAM_ONLY=0"
+    set "STORE_PATH="
+)
+
+call :LoadBcdData
+goto :MainMenu
+
+rem ============================================================================
+rem  INITIALIZATION HELPERS
+rem ============================================================================
+:ResolveSysExe
+set "RSE_EXE=%~1"
+set "RSE_OUT=%~2"
+set "%RSE_OUT%=!RSE_EXE!"
+if exist "%SystemRoot%\Sysnative\!RSE_EXE!" (
+    set "%RSE_OUT%=%SystemRoot%\Sysnative\!RSE_EXE!"
+    exit /b 0
+)
+if exist "%SystemRoot%\System32\!RSE_EXE!" (
+    set "%RSE_OUT%=%SystemRoot%\System32\!RSE_EXE!"
+    exit /b 0
+)
+exit /b 0
+
+:InitBackupDir
+set "BACKUP_DIR="
+set "BACKUP_IS_RAM=0"
+
+rem 1. Prefer script directory if not on X: (WinPE RAMDisk) and writable
+set "SCR_DIR=%~dp0"
+if "!SCR_DIR:~-1!"=="\" set "SCR_DIR=!SCR_DIR:~0,-1!"
+set "SCR_DRV=!SCR_DIR:~0,2!"
+if /i not "!SCR_DRV!"=="X:" (
+    call :TrySetBackupDir "!SCR_DIR!\BCD_PE_Backup"
+)
+
+rem 2. If offline STORE_PATH is on a non-X writable drive, prefer that disk
+if not defined BACKUP_DIR if defined STORE_PATH (
+    set "ST_DRV=!STORE_PATH:~0,2!"
+    if /i not "!ST_DRV!"=="X:" if "!ST_DRV:~1,1!"==":" (
+        call :TrySetBackupDir "!ST_DRV!\BCD_PE_Backup"
+    )
+)
+
+rem 3. If not WinPE, try %ProgramData%\BCD_UEFI_Editor\AutoBackup
+if not defined BACKUP_DIR if "!IS_WINPE!"=="0" if defined ProgramData (
+    call :TrySetBackupDir "%ProgramData%\BCD_UEFI_Editor\AutoBackup"
+)
+
+rem 4. Scan mounted drives D..Z, C (excluding X:) for a writable disk
+if not defined BACKUP_DIR (
+    for %%D in (D E F G H I J K L M N O P Q R S T U V W Y Z C) do (
+        if not defined BACKUP_DIR if exist "%%D:\" (
+            call :TrySetBackupDir "%%D:\BCD_PE_Backup"
+        )
+    )
+)
+
+rem 5. Last resort: RAMDisk temporary folder (lost on reboot)
+if not defined BACKUP_DIR (
+    set "BACKUP_DIR=!WORKDIR!\BCD_PE_Backup"
+    if not exist "!BACKUP_DIR!" mkdir "!BACKUP_DIR!" >nul 2>&1
+    set "BACKUP_IS_RAM=1"
+)
+call :LogLine "[BackupDir] !BACKUP_DIR! (RamDisk=!BACKUP_IS_RAM!)"
+exit /b 0
+
+:ReprobeBackupDirIfRam
+if "!BACKUP_IS_RAM!"=="1" call :InitBackupDir
+exit /b 0
+
+:TrySetBackupDir
+set "TSB_CAND=%~1"
+if not exist "!TSB_CAND!" mkdir "!TSB_CAND!" >nul 2>&1
+if not exist "!TSB_CAND!" exit /b 1
+set "TSB_PRB=!TSB_CAND!\.write_probe_!RANDOM!"
+> "!TSB_PRB!" echo probe 2>nul
+if exist "!TSB_PRB!" (
+    del /f /q "!TSB_PRB!" >nul 2>&1
+    set "BACKUP_DIR=!TSB_CAND!"
+    exit /b 0
+)
+exit /b 1
+
+:CheckBitLocker
+set "BITLOCKER_ON=0"
+set "BL_DETAIL=Not Detected"
+if not exist "!MANAGEBDE!" (
+    set "BL_DETAIL=Unknown (manage-bde N/A)"
+    exit /b 0
+)
+"!MANAGEBDE!" -status >"!WORKDIR!\bde_out.txt" 2>&1
+if errorlevel 1 (
+    set "BL_DETAIL=Unknown"
+    exit /b 0
+)
+set "BL_HIT=0"
+"!FINDSTR!" /i /c:"Protection On" /c:"Locked" /c:"XTS-AES" /c:"AES 128" /c:"AES 256" /c:"Hardware Encryption" "!WORKDIR!\bde_out.txt" >nul 2>&1
+if not errorlevel 1 set "BL_HIT=1"
+if "!BL_HIT!"=="1" (
+    set "BITLOCKER_ON=1"
+    set "BL_DETAIL=ACTIVE / LOCKED"
+    call :LogLine "[Warning] BitLocker protection, encryption, or locked volume detected."
+    exit /b 0
+)
+"!FINDSTR!" /i /c:"Protection Off" /c:"0.0%%" /c:"No volumes" "!WORKDIR!\bde_out.txt" >nul 2>&1
+if errorlevel 1 (
+    set "BL_DETAIL=Unknown (Check Manually)"
+    call :LogLine "[Info] manage-bde output unrecognized (localized?); verify BitLocker manually."
+)
+exit /b 0
+
+rem ============================================================================
+rem  WINPE STARTUP TARGET DISCOVERY WIZARD
+rem ============================================================================
+:StartupTargetWizard
+set "WIZ_EXIT=0"
+:StartupWizardLoop
+cls
+echo ================================================================================
+echo  BCD / UEFI Boot Menu Editor [WinPE Console Edition !APP_VER!]
+echo  Project: !REPO_URL!
+echo ================================================================================
+echo  Env: WinPE [!FW_MODE_TXT!]   ^|   BitLocker: !BL_DETAIL!
+echo  [^^!] WinPE booted from RAMDisk (X:). Select your hard disk BCD below so you
+echo      do NOT accidentally edit the temporary WinPE boot menu on X:.
+echo --------------------------------------------------------------------------------
+echo  Scanning mounted drives (excluding X:) for BCD stores...
+
+for /l %%I in (1,1,52) do set "BCD_CAND_%%I="
+set "CAND_CNT=0"
+for %%D in (A B C D E F G H I J K L M N O P Q R S T U V W Y Z) do (
+    if exist "%%D:\EFI\Microsoft\Boot\BCD" (
+        set /a CAND_CNT+=1
+        set "BCD_CAND_!CAND_CNT!=%%D:\EFI\Microsoft\Boot\BCD"
+    )
+    if exist "%%D:\Boot\BCD" (
+        set /a CAND_CNT+=1
+        set "BCD_CAND_!CAND_CNT!=%%D:\Boot\BCD"
+    )
+)
+
+if !CAND_CNT! EQU 0 (
+    echo   ^(No mounted disk BCD found yet. Hidden EFI partitions may lack a drive letter.^)
+) else (
+    for /l %%I in (1,1,!CAND_CNT!) do (
+        echo   [%%I] Open Disk BCD : !BCD_CAND_%%I!
+    )
+)
+echo --------------------------------------------------------------------------------
+echo   [M] Auto-Mount Hidden EFI System Partition (ESP) ^& Load BCD
+echo   [B] Enter Custom Offline BCD File Path
+if "!IS_UEFI!"=="1" echo   [F] Manage Motherboard UEFI NVRAM Only ({fwbootmgr}, No Disk BCD)
+echo   [R] Rebuild Boot Files via bcdboot Wizard (if disk BCD is missing/corrupt)
+echo   [0] Exit
+echo --------------------------------------------------------------------------------
+set "W_OPT="
+set "W_OPT_F="
+if "!IS_UEFI!"=="1" set "W_OPT_F=, F"
+if !CAND_CNT! EQU 0 (
+    set /p "W_OPT= Select target [M, B!W_OPT_F!, R, 0]: "
+) else (
+    set /p "W_OPT= Select target [1-!CAND_CNT!, M, B!W_OPT_F!, R, 0]: "
+)
+call :StripQuotes W_OPT
+if "!W_OPT!"=="" goto :StartupWizardLoop
+if "!W_OPT!"=="0" (
+    set "WIZ_EXIT=1"
+    exit /b 0
+)
+if /i "!W_OPT!"=="M" (
+    call :AutoMountEspAndPickBcd
+    if "!ESP_PICK_OK!"=="1" (
+        call :ReprobeBackupDirIfRam
+        exit /b 0
+    )
+    goto :StartupWizardLoop
+)
+if /i "!W_OPT!"=="B" (
+    call :PromptOpenOfflineBcd
+    if "!OFF_PICK_OK!"=="1" (
+        call :ReprobeBackupDirIfRam
+        exit /b 0
+    )
+    goto :StartupWizardLoop
+)
+if /i "!W_OPT!"=="F" if "!IS_UEFI!"=="1" (
+    set "IS_OFFLINE=1"
+    set "NVRAM_ONLY=1"
+    set "STORE_PATH="
+    call :LogLine "[Mode] WinPE UEFI NVRAM-only mode selected."
+    exit /b 0
+)
+if /i "!W_OPT!"=="R" (
+    call :BcdbootRebuildWizard
+    if "!BB_OK!"=="1" if defined STORE_PATH (
+        call :ReprobeBackupDirIfRam
+        exit /b 0
+    )
+    goto :StartupWizardLoop
+)
+call :ValidateIndex "!W_OPT!" !CAND_CNT! W_IDX
+if defined W_IDX (
+    for %%K in (!W_IDX!) do set "STORE_PATH=!BCD_CAND_%%K!"
+    if not defined STORE_PATH (
+        echo [ERROR] Invalid selection.
+        pause
+        goto :StartupWizardLoop
+    )
+    set "IS_OFFLINE=1"
+    set "NVRAM_ONLY=0"
+    call :LogLine "[Mode] Selected disk BCD: !STORE_PATH!"
+    call :ReprobeBackupDirIfRam
+    exit /b 0
+)
+echo [ERROR] Invalid selection.
+pause
+goto :StartupWizardLoop
+
+:AutoMountEspAndPickBcd
+set "ESP_PICK_OK=0"
+call :ScanDiskpartVolumes
+if !DPV_COUNT! EQU 0 (
+    echo [WARN] No FAT/FAT16/FAT32 partitions detected via diskpart.
+    pause
+    exit /b 1
+)
+echo.
+echo  FAT/FAT16/FAT32 Partitions Found:
+for /l %%I in (1,1,!DPV_COUNT!) do (
+    set "M_TAG=[Unlettered]"
+    if defined DPV_LTR_%%I set "M_TAG=[Mounted !DPV_LTR_%%I!:]"
+    set "L_SHOW=!DPV_LBL_%%I!"
+    if "!L_SHOW!"=="" set "L_SHOW=(No Label)"
+    echo   [%%I] Volume !DPV_NUM_%%I!  !M_TAG!  Fs=!DPV_FS_%%I!  Label=!L_SHOW!
+)
+set "ESP_SEL="
+set /p "ESP_SEL= Select volume to mount/inspect [1-!DPV_COUNT!] (blank=cancel): "
+call :StripQuotes ESP_SEL
+if "!ESP_SEL!"=="" exit /b 1
+call :ValidateIndex "!ESP_SEL!" !DPV_COUNT! E_VIDX
+if not defined E_VIDX (
+    echo [ERROR] Invalid volume number.
+    pause
+    exit /b 1
+)
+for %%K in (!E_VIDX!) do (
+    set "PICK_VNUM=!DPV_NUM_%%K!"
+    set "PICK_VLTR=!DPV_LTR_%%K!"
+)
+if defined PICK_VLTR (
+    set "ESP_DRV=!PICK_VLTR!:"
+) else (
+    call :MountSessionEsp "!PICK_VNUM!" ESP_DRV
+    if not "!SESS_MNT_OK!"=="1" (
+        pause
+        exit /b 1
+    )
+)
+if exist "!ESP_DRV!\EFI\Microsoft\Boot\BCD" (
+    set "STORE_PATH=!ESP_DRV!\EFI\Microsoft\Boot\BCD"
+    set "IS_OFFLINE=1"
+    set "NVRAM_ONLY=0"
+    set "ESP_PICK_OK=1"
+    call :LogLine "[ESP] Loaded BCD from !STORE_PATH!"
+    call :ReprobeBackupDirIfRam
+    exit /b 0
+)
+if exist "!ESP_DRV!\Boot\BCD" (
+    set "STORE_PATH=!ESP_DRV!\Boot\BCD"
+    set "IS_OFFLINE=1"
+    set "NVRAM_ONLY=0"
+    set "ESP_PICK_OK=1"
+    call :LogLine "[ESP] Loaded BCD from !STORE_PATH!"
+    call :ReprobeBackupDirIfRam
+    exit /b 0
+)
+echo [WARN] Volume !PICK_VNUM! (!ESP_DRV!) was mounted, but no \EFI\Microsoft\Boot\BCD
+echo        or \Boot\BCD file exists on it.
+pause
+exit /b 1
+
+:PromptOpenOfflineBcd
+set "OFF_PICK_OK=0"
+set "CUSTOM_BCD="
+set /p "CUSTOM_BCD= Enter full path to BCD file (e.g. S:\EFI\Microsoft\Boot\BCD): "
+call :StripQuotes CUSTOM_BCD
+if "!CUSTOM_BCD!"=="" exit /b 1
+if not exist "!CUSTOM_BCD!" (
+    echo [ERROR] File not found: "!CUSTOM_BCD!"
+    pause
+    exit /b 1
+)
+if exist "!CUSTOM_BCD!\*" (
+    echo [ERROR] Path is a directory, not a file: "!CUSTOM_BCD!"
+    pause
+    exit /b 1
+)
+"!BCDEDIT!" /store "!CUSTOM_BCD!" /enum all /v >nul 2>&1
+if errorlevel 1 (
+    echo [ERROR] File is not a valid BCD store: "!CUSTOM_BCD!"
+    pause
+    exit /b 1
+)
+set "STORE_PATH=!CUSTOM_BCD!"
+set "IS_OFFLINE=1"
+set "NVRAM_ONLY=0"
+set "OFF_PICK_OK=1"
+call :LogLine "[Mode] Opened custom offline BCD: !STORE_PATH!"
+call :ReprobeBackupDirIfRam
+exit /b 0
+
+rem ============================================================================
+rem  HEADER & MAIN MENU
+rem ============================================================================
+:PrintHeader
+echo ================================================================================
+echo  BCD / UEFI Boot Menu Editor [WinPE Console Edition !APP_VER!]
+echo  Project: !REPO_URL!
+echo --------------------------------------------------------------------------------
+set "ENV_TAG=Windows Admin CMD"
+if "!IS_WINPE!"=="1" set "ENV_TAG=WinPE"
+echo  Env    : !ENV_TAG! [!FW_MODE_TXT!]   ^|   BitLocker : !BL_DETAIL!
+if "!NVRAM_ONLY!"=="1" (
+    echo  Store  : UEFI NVRAM ONLY ({fwbootmgr} - No Disk BCD Loaded)
+) else if "!IS_OFFLINE!"=="1" (
+    echo  Store  : OFFLINE -^> !STORE_PATH!
+) else (
+    echo  Store  : LIVE SYSTEM BCD
+)
+set "BAK_TAG="
+if "!BACKUP_IS_RAM!"=="1" set "BAK_TAG= [RAMDISK - LOST ON REBOOT^^!]"
+echo  Backup : !BACKUP_DIR!!BAK_TAG!
+echo  Counts : Menu=!MENU_COUNT! ^| UEFI=!FW_COUNT! ^| Total=!E_COUNT! ^| Orphan=!ORP_COUNT! ^| Warn=!WARN_COUNT!
+echo ================================================================================
+exit /b 0
+
+:MainMenu
+if "!TMP_MNT_ACTIVE!"=="1" call :TempUnmountVolume
+cls
+call :PrintHeader
+echo.
+echo  [ MAIN MENU ]
+echo   1. Boot Menu Order ^& Default ({bootmgr})
+echo   2. UEFI Firmware Boot Order ({fwbootmgr})      [!FW_MODE_TXT!]
+echo   3. All Entries, Smart Diagnosis, Clone ^& Delete
+echo   4. Advanced Boot Parameters (Timeout / Locale / SafeBoot / TestSign)
+echo   5. Backup, Restore ^& Diagnostic Report
+echo   6. WinPE Rescue Tools (Switch/Mount BCD, Disk Map, bcdboot Rebuild)
+echo   7. View / Export Session Command Log
+echo   8. Reboot / Shutdown (UEFI BIOS / Normal / Power Off)
+echo.
+echo   R. Reload BCD Data        0. Exit
+echo --------------------------------------------------------------------------------
+set "M_OPT="
+set /p "M_OPT= Select option: "
+call :StripQuotes M_OPT
+if "!M_OPT!"=="0" goto :CleanupAndExit
+if /i "!M_OPT!"=="R" (
+    call :LoadBcdData
+    goto :MainMenu
+)
+if "!M_OPT!"=="1" goto :Menu1_BootMenu
+if "!M_OPT!"=="2" goto :Menu2_UefiFw
+if "!M_OPT!"=="3" goto :Menu3_AllEntries
+if "!M_OPT!"=="4" goto :Menu4_AdvParams
+if "!M_OPT!"=="5" goto :Menu5_BackupRestore
+if "!M_OPT!"=="6" goto :Menu6_WinPeRescue
+if "!M_OPT!"=="7" goto :Menu7_ViewLog
+if "!M_OPT!"=="8" goto :Menu8_Reboot
+goto :MainMenu
+
+rem ============================================================================
+rem  MENU 1: BOOT MENU ORDER & DEFAULT ({bootmgr})
+rem ============================================================================
+:Menu1_BootMenu
+cls
+call :PrintHeader
+echo  [ 1. BOOT MENU ORDER ^& DEFAULT ({bootmgr}) ]
+echo --------------------------------------------------------------------------------
+if "!NVRAM_ONLY!"=="1" (
+    echo  [INFO] No disk BCD is loaded (NVRAM-only mode). Use Menu 6 to load a BCD.
+    echo --------------------------------------------------------------------------------
+    pause
+    goto :MainMenu
+)
+if !MENU_COUNT! EQU 0 (
+    echo  ^(No entries found in {bootmgr} displayorder.^)
+) else (
+    for /l %%I in (1,1,!MENU_COUNT!) do (
+        set "MID=!MENU_ID_%%I!"
+        call :FindEntryById "!MID!" EIX
+        set "MTAGS="
+        if /i "!MID!"=="!DEFAULT_ID!" set "MTAGS=!MTAGS![DEF] "
+        if "!IS_OFFLINE!"=="0" if /i "!MID!"=="!CURRENT_ID!" set "MTAGS=!MTAGS![CUR] "
+        if /i "!MID!"=="!BOOTSEQ_ID!" set "MTAGS=!MTAGS![NEXT] "
+        if !EIX! GTR 0 (
+            for %%K in (!EIX!) do (
+                set "MDESC=!E_DESC_%%K!"
+                set "MDIAG=!E_DIAG_%%K!"
+                set "MDEV=!E_DEV_%%K!"
+                set "MPTH=!E_PATH_%%K!"
+            )
+        ) else (
+            set "MDESC=(Orphaned / Missing Definition)"
+            set "MDIAG=ORPHAN"
+            set "MDEV="
+            set "MPTH="
+        )
+        call :PadRight "%%I" 3 PNUM
+        call :PadRight "!MDIAG!" 13 PDIAG
+        echo  !PNUM! !PDIAG! !MTAGS!!MDESC!
+        if defined MPTH (
+            echo                    ^> !MDEV! !MPTH!  ^|  !MID!
+        ) else (
+            echo                    ^> !MID!
+        )
+    )
+)
+echo --------------------------------------------------------------------------------
+echo  Actions:
+echo   [1] Move Top ^& Set Default          [5] Clear Next Boot Override
+echo   [2] Reorder Boot Menu               [6] Rename Entry
+echo   [3] Set as Default Boot Entry       [7] Hide from Boot Menu (Keep Entry)
+echo   [4] Set Next Boot Only              [V] View Raw Entry Details
+echo   [0] Back to Main Menu
+echo --------------------------------------------------------------------------------
+set "S_OPT="
+set /p "S_OPT= Select action: "
+call :StripQuotes S_OPT
+if "!S_OPT!"=="0" goto :MainMenu
+if /i "!S_OPT!"=="V" (
+    call :PromptSelectFromList MENU !MENU_COUNT! SEL_ID SEL_NAME
+    if defined SEL_ID call :ShowRawById "!SEL_ID!"
+    goto :Menu1_BootMenu
+)
+if "!S_OPT!"=="1" goto :M1_TopAndDefault
+if "!S_OPT!"=="2" goto :M1_Reorder
+if "!S_OPT!"=="3" goto :M1_SetDefault
+if "!S_OPT!"=="4" goto :M1_BootSeq
+if "!S_OPT!"=="5" goto :M1_ClearBootSeq
+if "!S_OPT!"=="6" goto :M1_Rename
+if "!S_OPT!"=="7" goto :M1_Hide
+goto :Menu1_BootMenu
+
+:M1_TopAndDefault
+call :PromptSelectFromList MENU !MENU_COUNT! TID TNAME
+if not defined TID goto :Menu1_BootMenu
+call :IsProtectedGuid "!TID!" IS_PROT
+if "!IS_PROT!"=="1" (
+    echo [WARN] System reserved containers cannot be set as default.
+    pause
+    goto :Menu1_BootMenu
+)
+call :CheckDefaultWarnings "!TID!" "!TNAME!" DEF_OK
+if not "!DEF_OK!"=="1" goto :Menu1_BootMenu
+call :RunBcd /displayorder !TID! /addfirst
+if not "!LAST_RC!"=="0" (
+    echo [ERROR] Failed to move entry to top:
+    type "!CMD_OUT!"
+    pause
+    goto :Menu1_BootMenu
+)
+call :RunBcd /default !TID!
+if "!LAST_RC!"=="0" (
+    echo [OK] Moved "!TNAME!" to #1 and set as default.
+) else (
+    echo [WARN] Moved to #1, but failed to set default:
+    type "!CMD_OUT!"
+)
+call :LoadBcdData
+pause
+goto :Menu1_BootMenu
+
+:M1_Reorder
+if !MENU_COUNT! LSS 2 (
+    echo [INFO] At least 2 entries are required to reorder.
+    pause
+    goto :Menu1_BootMenu
+)
+echo.
+echo  Enter new order as space-separated numbers (e.g. 2 1 3)
+echo  or type M to move a single entry (Top / Up / Down / Bottom):
+set "RO_IN="
+set /p "RO_IN= New order or M (blank=cancel): "
+call :StripQuotes RO_IN
+if "!RO_IN!"=="" goto :Menu1_BootMenu
+if /i "!RO_IN!"=="M" (
+    call :SingleMoveReorder MENU !MENU_COUNT!
+    goto :Menu1_BootMenu
+)
+call :ApplyCustomSequenceOrder MENU !MENU_COUNT! "!RO_IN!"
+goto :Menu1_BootMenu
+
+:M1_SetDefault
+call :PromptSelectFromList MENU !MENU_COUNT! TID TNAME
+if not defined TID goto :Menu1_BootMenu
+call :IsProtectedGuid "!TID!" IS_PROT
+if "!IS_PROT!"=="1" (
+    echo [WARN] System reserved containers cannot be set as default.
+    pause
+    goto :Menu1_BootMenu
+)
+call :CheckDefaultWarnings "!TID!" "!TNAME!" DEF_OK
+if not "!DEF_OK!"=="1" goto :Menu1_BootMenu
+call :RunBcd /default !TID!
+if "!LAST_RC!"=="0" (
+    echo [OK] Set "!TNAME!" as default boot entry.
+    call :LoadBcdData
+) else (
+    echo [ERROR] Failed to set default:
+    type "!CMD_OUT!"
+)
+pause
+goto :Menu1_BootMenu
+
+:M1_BootSeq
+call :PromptSelectFromList MENU !MENU_COUNT! TID TNAME
+if not defined TID goto :Menu1_BootMenu
+if defined BOOTSEQ_ID if /i not "!BOOTSEQ_ID!"=="!TID!" (
+    set "OV_ANS="
+    set /p "OV_ANS= Next-boot is already set to !BOOTSEQ_ID!. Overwrite with [!TNAME!]? [Y/N]: "
+    call :StripQuotes OV_ANS
+    if /i not "!OV_ANS!"=="Y" goto :Menu1_BootMenu
+)
+call :RunBcd /bootsequence !TID!
+if "!LAST_RC!"=="0" (
+    echo [OK] Scheduled "!TNAME!" for next boot only.
+    call :LoadBcdData
+) else (
+    echo [ERROR] Failed to set bootsequence:
+    type "!CMD_OUT!"
+)
+pause
+goto :Menu1_BootMenu
+
+:M1_ClearBootSeq
+if not defined BOOTSEQ_ID (
+    echo [INFO] No next-boot override is currently scheduled.
+    pause
+    goto :Menu1_BootMenu
+)
+call :RunBcd /deletevalue {bootmgr} bootsequence
+if "!LAST_RC!"=="0" (
+    echo [OK] Cleared next-boot override.
+    call :LoadBcdData
+) else (
+    echo [ERROR] Failed to clear bootsequence:
+    type "!CMD_OUT!"
+)
+pause
+goto :Menu1_BootMenu
+
+:M1_Rename
+call :PromptSelectFromList MENU !MENU_COUNT! TID TNAME
+if not defined TID goto :Menu1_BootMenu
+call :DoRenameEntry "!TID!" STORE
+goto :Menu1_BootMenu
+
+:M1_Hide
+if !MENU_COUNT! LEQ 1 (
+    echo [WARN] At least one entry must remain in the Boot Menu.
+    pause
+    goto :Menu1_BootMenu
+)
+call :PromptSelectFromList MENU !MENU_COUNT! TID TNAME
+if not defined TID goto :Menu1_BootMenu
+set "WAS_DEF=0"
+if /i "!TID!"=="!DEFAULT_ID!" set "WAS_DEF=1"
+
+call :CheckBootPathRisks "!TID!" HIDEMENU
+if !RISK_COUNT! GTR 0 (
+    call :ConfirmTripleDanger "Hide from Boot Menu (keep entry)" "!TNAME!" "!TID!" 0
+    if not "!TRIPLE_OK!"=="1" goto :Menu1_BootMenu
+    call :AutoBackup
+    if not "!BAK_OK!"=="1" (
+        set "HB_ANS="
+        set /p "HB_ANS= [WARN] Auto-backup failed before hiding^^! Continue anyway? [Y/N]: "
+        call :StripQuotes HB_ANS
+        if /i not "!HB_ANS!"=="Y" goto :Menu1_BootMenu
+    )
+) else (
+    set "HM_ANS="
+    set /p "HM_ANS= Hide [!TNAME!] from Boot Menu (entry kept in BCD)? [Y/N]: "
+    call :StripQuotes HM_ANS
+    if /i not "!HM_ANS!"=="Y" goto :Menu1_BootMenu
+)
+
+if /i "!BOOTSEQ_ID!"=="!TID!" call :RunBcd /deletevalue {bootmgr} bootsequence
+call :RunBcd /displayorder !TID! /remove
+if "!LAST_RC!"=="0" (
+    echo [OK] Hidden "!TNAME!" from Boot Menu.
+    call :LoadBcdData
+    if "!WAS_DEF!"=="1" if !MENU_COUNT! GTR 0 (
+        set "NEW_FIRST=!MENU_ID_1!"
+        call :FindEntryById "!NEW_FIRST!" NFIX
+        if !NFIX! GTR 0 (
+            for %%K in (!NFIX!) do set "NF_NAME=!E_DESC_%%K!"
+            set "SD_ANS="
+            set /p "SD_ANS= Hidden entry was default. Set new #1 [!NF_NAME!] as default? [Y/N]: "
+            call :StripQuotes SD_ANS
+            if /i "!SD_ANS!"=="Y" (
+                call :RunBcd /default !NEW_FIRST!
+                call :LoadBcdData
+            )
+        )
+    )
+) else (
+    echo [ERROR] Failed to hide entry:
+    type "!CMD_OUT!"
+)
+pause
+goto :Menu1_BootMenu
+
+rem ============================================================================
+rem  MENU 2: UEFI FIRMWARE BOOT ORDER ({fwbootmgr})
+rem ============================================================================
+:Menu2_UefiFw
+if "!TMP_MNT_ACTIVE!"=="1" call :TempUnmountVolume
+cls
+call :PrintHeader
+echo  [ 2. UEFI FIRMWARE BOOT ORDER ({fwbootmgr}) ]
+echo --------------------------------------------------------------------------------
+if not "!IS_UEFI!"=="1" (
+    echo  [INFO] System is booted in Legacy BIOS mode. UEFI NVRAM is unavailable.
+    echo --------------------------------------------------------------------------------
+    pause
+    goto :MainMenu
+)
+if !FW_COUNT! EQU 0 (
+    echo  ^(No entries found in {fwbootmgr} displayorder, or NVRAM is inaccessible.^)
+) else (
+    for /l %%I in (1,1,!FW_COUNT!) do (
+        set "FID=!FW_ID_%%I!"
+        call :FindEntryById "!FID!" EIX
+        set "FTAGS="
+        if %%I EQU 1 set "FTAGS=!FTAGS![1ST] "
+        if /i "!FID!"=="!BOOTMGR_ID!" set "FTAGS=!FTAGS![WINMGR] "
+        if /i "!FID!"=="!FWBOOTSEQ_ID!" set "FTAGS=!FTAGS![NEXT] "
+        if !EIX! GTR 0 (
+            for %%K in (!EIX!) do (
+                set "FDESC=!E_DESC_%%K!"
+                set "FDIAG=!E_DIAG_%%K!"
+                set "FDEV=!E_DEV_%%K!"
+                set "FPTH=!E_PATH_%%K!"
+            )
+            if defined LIVE_BOOTMGR_DEV if /i "!FDEV!"=="!LIVE_BOOTMGR_DEV!" if /i not "!FID!"=="!BOOTMGR_ID!" (
+                set "FTAGS=!FTAGS![SAME-ESP] "
+            )
+        ) else (
+            set "FDESC=(Orphaned / Unknown Firmware Entry)"
+            set "FDIAG=ORPHAN"
+            set "FDEV="
+            set "FPTH="
+        )
+        call :PadRight "%%I" 3 PNUM
+        call :PadRight "!FDIAG!" 13 PDIAG
+        echo  !PNUM! !PDIAG! !FTAGS!!FDESC!
+        if defined FPTH (
+            echo                    ^> !FDEV! !FPTH!  ^|  !FID!
+        ) else (
+            echo                    ^> !FID!
+        )
+    )
+)
+echo --------------------------------------------------------------------------------
+echo  NOTE: Modifies motherboard NVRAM boot order (cannot be restored via BCD).
+echo  Actions:
+echo   [1] Reorder UEFI Boot Order         [5] Hide from UEFI Boot Order
+echo   [2] Set Next UEFI Boot Only         [6] Add Ventoy / Custom UEFI Entry (.efi)
+echo   [3] Clear UEFI Next Boot            [7] Remove Ventoy / Custom UEFI Entry
+echo   [4] Rename UEFI Entry (ASCII)       [V] View Raw Entry Details
+echo   [0] Back to Main Menu
+echo --------------------------------------------------------------------------------
+set "S_OPT="
+set /p "S_OPT= Select action: "
+call :StripQuotes S_OPT
+if "!S_OPT!"=="0" goto :MainMenu
+if /i "!S_OPT!"=="V" (
+    call :PromptSelectFromList FW !FW_COUNT! SEL_ID SEL_NAME
+    if defined SEL_ID call :ShowRawById "!SEL_ID!"
+    goto :Menu2_UefiFw
+)
+if "!S_OPT!"=="1" goto :M2_Reorder
+if "!S_OPT!"=="2" goto :M2_FwSeq
+if "!S_OPT!"=="3" goto :M2_ClearFwSeq
+if "!S_OPT!"=="4" goto :M2_Rename
+if "!S_OPT!"=="5" goto :M2_Hide
+if "!S_OPT!"=="6" goto :M2_AddUefi
+if "!S_OPT!"=="7" goto :M2_RemoveCustomUefi
+goto :Menu2_UefiFw
+
+:M2_Reorder
+if !FW_COUNT! LSS 2 (
+    echo [INFO] At least 2 UEFI entries are required to reorder.
+    pause
+    goto :Menu2_UefiFw
+)
+echo.
+echo  Enter new UEFI order as space-separated numbers (e.g. 2 1 3)
+echo  or type M to move a single entry (Top / Up / Down / Bottom):
+set "RO_IN="
+set /p "RO_IN= New order or M (blank=cancel): "
+call :StripQuotes RO_IN
+if "!RO_IN!"=="" goto :Menu2_UefiFw
+if /i "!RO_IN!"=="M" (
+    call :SingleMoveReorder FW !FW_COUNT!
+    goto :Menu2_UefiFw
+)
+call :ApplyCustomSequenceOrder FW !FW_COUNT! "!RO_IN!"
+goto :Menu2_UefiFw
+
+:M2_FwSeq
+call :PromptSelectFromList FW !FW_COUNT! TID TNAME
+if not defined TID goto :Menu2_UefiFw
+if defined FWBOOTSEQ_ID if /i not "!FWBOOTSEQ_ID!"=="!TID!" (
+    set "OV_ANS="
+    set /p "OV_ANS= UEFI next-boot is already set to !FWBOOTSEQ_ID!. Overwrite with [!TNAME!]? [Y/N]: "
+    call :StripQuotes OV_ANS
+    if /i not "!OV_ANS!"=="Y" goto :Menu2_UefiFw
+)
+call :RunBcdLive /set {fwbootmgr} bootsequence !TID!
+if "!LAST_RC!"=="0" (
+    echo [OK] Scheduled "!TNAME!" for next UEFI boot only.
+    call :LoadBcdData
+) else (
+    echo [ERROR] Failed to set UEFI bootsequence:
+    type "!CMD_OUT!"
+)
+pause
+goto :Menu2_UefiFw
+
+:M2_ClearFwSeq
+if not defined FWBOOTSEQ_ID (
+    echo [INFO] No UEFI next-boot override is currently scheduled.
+    pause
+    goto :Menu2_UefiFw
+)
+call :RunBcdLive /deletevalue {fwbootmgr} bootsequence
+if "!LAST_RC!"=="0" (
+    echo [OK] Cleared UEFI next-boot override.
+    call :LoadBcdData
+) else (
+    echo [ERROR] Failed to clear UEFI bootsequence:
+    type "!CMD_OUT!"
+)
+pause
+goto :Menu2_UefiFw
+
+:M2_Rename
+call :PromptSelectFromList FW !FW_COUNT! TID TNAME
+if not defined TID goto :Menu2_UefiFw
+call :DoRenameEntry "!TID!" LIVEFW
+goto :Menu2_UefiFw
+
+:M2_Hide
+if !FW_COUNT! LEQ 1 (
+    echo [WARN] At least one entry must remain in UEFI boot order.
+    pause
+    goto :Menu2_UefiFw
+)
+call :PromptSelectFromList FW !FW_COUNT! TID TNAME
+if not defined TID goto :Menu2_UefiFw
+
+call :CheckBootPathRisks "!TID!" HIDEFW
+if !RISK_COUNT! GTR 0 (
+    call :ConfirmTripleDanger "Remove (hide) from UEFI boot order" "!TNAME!" "!TID!" 1
+    if not "!TRIPLE_OK!"=="1" goto :Menu2_UefiFw
+    call :ConfirmBitLockerRisk "Hide [!TNAME!] from UEFI boot order"
+    if not "!BL_OK!"=="1" goto :Menu2_UefiFw
+) else (
+    set "HF_ANS="
+    set /p "HF_ANS= Remove [!TNAME!] from UEFI boot order (entry kept)? [Y/N]: "
+    call :StripQuotes HF_ANS
+    if /i not "!HF_ANS!"=="Y" goto :Menu2_UefiFw
+)
+
+call :SnapshotFw
+if /i "!FWBOOTSEQ_ID!"=="!TID!" call :RunBcdLive /deletevalue {fwbootmgr} bootsequence
+call :RunBcdLive /set {fwbootmgr} displayorder !TID! /remove
+if "!LAST_RC!"=="0" (
+    echo [OK] Hidden "!TNAME!" from UEFI boot order.
+    call :LoadBcdData
+) else (
+    echo [ERROR] Failed to update UEFI boot order:
+    type "!CMD_OUT!"
+)
+pause
+goto :Menu2_UefiFw
+
+rem --- Menu 2 Extension: Add Ventoy / Custom UEFI Entry (.efi) ---
+:M2_AddUefi
+if "!TMP_MNT_ACTIVE!"=="1" call :TempUnmountVolume
+set "ADD_DIRTY=0"
+set "ADD_PAUSE=0"
+
+"!BCDEDIT!" /enum {fwbootmgr} >nul 2>&1
+if errorlevel 1 (
+    echo.
+    echo  [ERROR] Unable to access UEFI NVRAM ({fwbootmgr}) from this environment.
+    echo          Tip: Run from an installed Windows Admin CMD, UEFI Shell (bcfg),
+    echo               or Linux efibootmgr if this WinPE media blocks NVRAM writes.
+    pause
+    goto :Menu2_UefiFw
+)
+
+cls
+call :PrintHeader
+echo  [ ADD VENTOY / CUSTOM UEFI ENTRY (.efi) ]
+echo --------------------------------------------------------------------------------
+echo   [1] Auto-Detect Ventoy Partition (VTOYEFI)
+echo   [2] Browse / Select Custom .efi File (rEFInd, GRUB, UEFI Shell, OpenCore...)
+echo   [0] Cancel
+echo --------------------------------------------------------------------------------
+set "AU_OPT="
+set /p "AU_OPT= Select mode: "
+call :StripQuotes AU_OPT
+if "!AU_OPT!"=="1" goto :M2_AddVentoyAuto
+if "!AU_OPT!"=="2" goto :M2_AddCustomEfi
+goto :Menu2_UefiFw
+
+:M2_AddVentoyAuto
+echo.
+echo  Scanning FAT/FAT16/FAT32 volumes for Ventoy (VTOYEFI)...
+call :ScanDiskpartVolumes
+for /l %%I in (1,1,40) do set "VTY_DPIDX_%%I="
+set "VTY_CNT=0"
+for /l %%I in (1,1,!DPV_COUNT!) do (
+    if /i "!DPV_LBL_%%I!"=="VTOYEFI" (
+        set /a VTY_CNT+=1
+        set "VTY_DPIDX_!VTY_CNT!=%%I"
+        set "VTY_MNT_TAG=[Unlettered - Auto Temp Mount]"
+        if defined DPV_LTR_%%I set "VTY_MNT_TAG=[Mounted !DPV_LTR_%%I!:]"
+        echo   [!VTY_CNT!] Volume !DPV_NUM_%%I!  !VTY_MNT_TAG!  Label=!DPV_LBL_%%I!  Fs=!DPV_FS_%%I!
+    )
+)
+if !VTY_CNT! EQU 0 (
+    echo.
+    echo  [INFO] No VTOYEFI partition detected.
+    echo         Make sure your Ventoy USB/disk is connected.
+    set "FB_ANS="
+    set /p "FB_ANS= Browse a custom .efi file manually instead? [Y/N]: "
+    call :StripQuotes FB_ANS
+    if /i "!FB_ANS!"=="Y" goto :M2_AddCustomEfi
+    goto :Menu2_UefiFw
+)
+if !VTY_CNT! EQU 1 (
+    set "V_PICK_DP=!VTY_DPIDX_1!"
+    echo  Auto-selected VTOYEFI candidate #1.
+) else (
+    set "V_SEL="
+    set /p "V_SEL= Select VTOYEFI partition [1-!VTY_CNT!] (blank=cancel): "
+    call :StripQuotes V_SEL
+    if "!V_SEL!"=="" goto :Menu2_UefiFw
+    call :ValidateIndex "!V_SEL!" !VTY_CNT! V_IDX
+    if not defined V_IDX (
+        echo [ERROR] Invalid selection.
+        pause
+        goto :Menu2_UefiFw
+    )
+    for %%K in (!V_IDX!) do set "V_PICK_DP=!VTY_DPIDX_%%K!"
+)
+
+for %%K in (!V_PICK_DP!) do (
+    set "TGT_VOL=!DPV_NUM_%%K!"
+    set "TGT_LTR=!DPV_LTR_%%K!"
+)
+if defined TGT_LTR (
+    set "TGT_DRV=!TGT_LTR!:"
+) else (
+    call :TempMountVolume "!TGT_VOL!" TGT_DRV
+    if not "!TMP_MNT_OK!"=="1" (
+        set "ADD_PAUSE=1"
+        goto :M2_AddCleanup
+    )
+)
+if not exist "!TGT_DRV!\" (
+    echo [ERROR] Target drive !TGT_DRV! is not accessible.
+    set "ADD_PAUSE=1"
+    goto :M2_AddCleanup
+)
+
+rem Locate Ventoy EFI binary cleanly
+set "EFI_REL_PATH="
+if exist "!TGT_DRV!!ARCH_EFI!" (
+    set "EFI_REL_PATH=!ARCH_EFI!"
+) else if exist "!TGT_DRV!\EFI\BOOT\grubx64.efi" (
+    set "EFI_REL_PATH=\EFI\BOOT\grubx64.efi"
+) else if exist "!TGT_DRV!\EFI\BOOT\grubx64_real.efi" (
+    set "EFI_REL_PATH=\EFI\BOOT\grubx64_real.efi"
+) else (
+    call :ScanEfiFilesInDir "!TGT_DRV!\EFI\BOOT" 0
+    if !EFI_CNT! EQU 0 (
+        echo [ERROR] No Ventoy EFI bootloader found on !TGT_DRV!.
+        set "ADD_PAUSE=1"
+        goto :M2_AddCleanup
+    )
+    echo.
+    echo  Default !ARCH_EFI! not found; available .efi files in \EFI\BOOT:
+    call :PrintScannedEfiList
+    set "VB_SEL="
+    set /p "VB_SEL= Select .efi file [1-!EFI_CNT!] (blank=cancel): "
+    call :StripQuotes VB_SEL
+    if "!VB_SEL!"=="" goto :M2_AddCleanup
+    call :ValidateIndex "!VB_SEL!" !EFI_CNT! VB_IDX
+    if not defined VB_IDX (
+        echo [ERROR] Invalid selection.
+        set "ADD_PAUSE=1"
+        goto :M2_AddCleanup
+    )
+    call :GetScannedEfiLine !VB_IDX! EFI_REL_PATH
+)
+
+rem Verify Ventoy signature files
+set "VTY_SIG=0"
+if exist "!TGT_DRV!\ventoy\" set "VTY_SIG=1"
+if exist "!TGT_DRV!\grub\grub.cfg" set "VTY_SIG=1"
+if "!VTY_SIG!"=="0" (
+    echo [WARN] VTOYEFI volume lacks \ventoy\ or \grub\grub.cfg signature files.
+    set "VS_ANS="
+    set /p "VS_ANS= Continue using !TGT_DRV!!EFI_REL_PATH! anyway? [Y/N]: "
+    call :StripQuotes VS_ANS
+    if /i not "!VS_ANS!"=="Y" goto :M2_AddCleanup
+)
+
+echo.
+echo  Detected Ventoy Bootloader : !TGT_DRV!!EFI_REL_PATH!
+set "NEW_UEFI_NAME="
+set /p "NEW_UEFI_NAME= Display name in UEFI BIOS (Enter for 'Ventoy', C to cancel): "
+if not defined NEW_UEFI_NAME set "NEW_UEFI_NAME=Ventoy"
+call :SanitizeName NEW_UEFI_NAME NEW_UEFI_NAME
+if not "!SAN_OK!"=="1" (
+    set "ADD_PAUSE=1"
+    goto :M2_AddCleanup
+)
+if /i "!NEW_UEFI_NAME!"=="C" goto :M2_AddCleanup
+call :CheckAsciiOnly "!NEW_UEFI_NAME!" ASC_OK
+if not "!ASC_OK!"=="1" (
+    set "ASC_ANS="
+    set /p "ASC_ANS= [WARN] Non-ASCII characters may show as boxes in UEFI BIOS. Continue? [Y/N]: "
+    call :StripQuotes ASC_ANS
+    if /i not "!ASC_ANS!"=="Y" goto :M2_AddCleanup
+)
+goto :M2_CommitNewUefiEntry
+
+:M2_AddCustomEfi
+if "!TMP_MNT_ACTIVE!"=="1" call :TempUnmountVolume
+echo.
+echo  Scanning UEFI-compatible FAT/FAT16/FAT32 volumes...
+call :ScanDiskpartVolumes
+if !DPV_COUNT! EQU 0 (
+    echo  ^(No FAT/FAT16/FAT32 volumes detected via diskpart.^)
+) else (
+    for /l %%I in (1,1,!DPV_COUNT!) do (
+        set "M_TAG=[Unlettered - Auto Temp Mount]"
+        if defined DPV_LTR_%%I set "M_TAG=[Mounted !DPV_LTR_%%I!:]"
+        set "L_SHOW=!DPV_LBL_%%I!"
+        if "!L_SHOW!"=="" set "L_SHOW=(No Label)"
+        echo   [%%I] Volume !DPV_NUM_%%I!  !M_TAG!  Fs=!DPV_FS_%%I!  Label=!L_SHOW!
+    )
+)
+echo --------------------------------------------------------------------------------
+echo   [L] Manually enter a mounted drive letter (e.g. S)
+echo   [0] Cancel
+set "CV_SEL="
+if !DPV_COUNT! EQU 0 (
+    set /p "CV_SEL= Select L or 0: "
+) else (
+    set /p "CV_SEL= Select volume [1-!DPV_COUNT!], L, or 0: "
+)
+call :StripQuotes CV_SEL
+if "!CV_SEL!"=="" goto :Menu2_UefiFw
+if "!CV_SEL!"=="0" goto :Menu2_UefiFw
+
+set "TGT_DRV="
+if /i "!CV_SEL!"=="L" (
+    set "ML_IN="
+    set /p "ML_IN= Enter mounted drive letter (A-Z, excluding X; blank=cancel): "
+    call :StripQuotes ML_IN
+    if "!ML_IN!"=="" goto :Menu2_UefiFw
+    if "!ML_IN:~1,1!"==":" if "!ML_IN:~2,1!"=="" set "ML_IN=!ML_IN:~0,1!"
+    if not "!ML_IN:~1,1!"=="" (
+        echo [ERROR] Please enter a single drive letter only (e.g. S).
+        pause
+        goto :Menu2_UefiFw
+    )
+    if /i "!ML_IN!"=="X" (
+        echo [BLOCKED] Drive X: is the WinPE RAMDisk and cannot be registered in UEFI NVRAM.
+        pause
+        goto :Menu2_UefiFw
+    )
+    set "ML_VALID=0"
+    for %%A in (A B C D E F G H I J K L M N O P Q R S T U V W Y Z) do (
+        if /i "!ML_IN!"=="%%A" (
+            set "ML_VALID=1"
+            set "TGT_DRV=%%A:"
+        )
+    )
+    if not "!ML_VALID!"=="1" (
+        echo [ERROR] Invalid drive letter.
+        pause
+        goto :Menu2_UefiFw
+    )
+    if not exist "!TGT_DRV!\" (
+        echo [ERROR] Drive !TGT_DRV! is not mounted or accessible.
+        pause
+        goto :Menu2_UefiFw
+    )
+    set "IS_KNOWN_FAT=0"
+    for /l %%I in (1,1,!DPV_COUNT!) do (
+        if /i "!DPV_LTR_%%I!:"=="!TGT_DRV!" set "IS_KNOWN_FAT=1"
+    )
+    if "!IS_KNOWN_FAT!"=="0" (
+        set "NF_ANS="
+        set /p "NF_ANS= [WARN] !TGT_DRV! was not listed as FAT/FAT32. Most UEFI firmwares only boot FAT partitions. Continue? [Y/N]: "
+        call :StripQuotes NF_ANS
+        if /i not "!NF_ANS!"=="Y" goto :Menu2_UefiFw
+    )
+) else (
+    call :ValidateIndex "!CV_SEL!" !DPV_COUNT! CV_IDX
+    if not defined CV_IDX (
+        echo [ERROR] Invalid selection.
+        pause
+        goto :Menu2_UefiFw
+    )
+    for %%K in (!CV_IDX!) do (
+        set "TGT_VOL=!DPV_NUM_%%K!"
+        set "TGT_LTR=!DPV_LTR_%%K!"
+    )
+    if defined TGT_LTR (
+        set "TGT_DRV=!TGT_LTR!:"
+    ) else (
+        call :TempMountVolume "!TGT_VOL!" TGT_DRV
+        if not "!TMP_MNT_OK!"=="1" (
+            set "ADD_PAUSE=1"
+            goto :M2_AddCleanup
+        )
+    )
+)
+if not exist "!TGT_DRV!\" (
+    echo [ERROR] Drive !TGT_DRV! is not accessible.
+    set "ADD_PAUSE=1"
+    goto :M2_AddCleanup
+)
+
+rem Scan .efi files under \EFI and root (bang-safe via DisableDelayedExpansion file)
+echo.
+echo  Scanning .efi files on !TGT_DRV!...
+call :ScanEfiFilesOnDrive "!TGT_DRV!"
+if !EFI_CNT! EQU 0 (
+    echo  ^(No .efi files found automatically under !TGT_DRV!\EFI or root.^)
+) else (
+    call :PrintScannedEfiList
+    if "!EFI_MORE!"=="1" echo  [NOTE] More than 50 .efi files found; showing first 50. Use [M] for manual path.
+)
+echo --------------------------------------------------------------------------------
+echo   [M] Manually type relative .efi path (e.g. \EFI\refind\refind_x64.efi)
+echo   [0] Cancel
+set "EF_SEL="
+if !EFI_CNT! EQU 0 (
+    set /p "EF_SEL= Select M or 0: "
+) else (
+    set /p "EF_SEL= Select .efi file [1-!EFI_CNT!], M, or 0: "
+)
+call :StripQuotes EF_SEL
+if "!EF_SEL!"=="" goto :M2_AddCleanup
+if "!EF_SEL!"=="0" goto :M2_AddCleanup
+
+set "EFI_REL_PATH="
+if /i "!EF_SEL!"=="M" (
+    set "MAN_EFI="
+    set /p "MAN_EFI= Enter relative .efi path: "
+    call :ValidateEfiPath MAN_EFI "!TGT_DRV!" EFI_REL_PATH
+    if not "!VEFI_OK!"=="1" (
+        set "ADD_PAUSE=1"
+        goto :M2_AddCleanup
+    )
+) else (
+    call :ValidateIndex "!EF_SEL!" !EFI_CNT! EF_IDX
+    if not defined EF_IDX (
+        echo [ERROR] Invalid selection.
+        set "ADD_PAUSE=1"
+        goto :M2_AddCleanup
+    )
+    call :GetScannedEfiLine !EF_IDX! RAW_PICK
+    call :ValidateEfiPath RAW_PICK "!TGT_DRV!" EFI_REL_PATH
+    if not "!VEFI_OK!"=="1" (
+        set "ADD_PAUSE=1"
+        goto :M2_AddCleanup
+    )
+)
+
+if /i not "!EFI_REL_PATH!"=="!EFI_REL_PATH:bootmgfw.efi=!" (
+    echo.
+    echo  [NOTE] This file is Windows Boot Manager (bootmgfw.efi).
+    echo         For Windows repair, Menu 6 -^> [6] bcdboot Wizard is usually preferred.
+    set "WM_ANS="
+    set /p "WM_ANS= Register it as a manual UEFI entry anyway? [Y/N]: "
+    call :StripQuotes WM_ANS
+    if /i not "!WM_ANS!"=="Y" goto :M2_AddCleanup
+)
+if not "!EFI_REL_PATH!"=="!EFI_REL_PATH: =!" (
+    echo  [WARN] Path contains spaces; some UEFI firmwares may not boot paths with spaces.
+)
+
+call :SuggestEfiName "!EFI_REL_PATH!" SUG_NAME
+echo.
+echo  Selected Target : !TGT_DRV!!EFI_REL_PATH!
+set "NEW_UEFI_NAME="
+set /p "NEW_UEFI_NAME= Display name in UEFI BIOS (Enter for '!SUG_NAME!', C to cancel): "
+if not defined NEW_UEFI_NAME set "NEW_UEFI_NAME=!SUG_NAME!"
+call :SanitizeName NEW_UEFI_NAME NEW_UEFI_NAME
+if not "!SAN_OK!"=="1" (
+    set "ADD_PAUSE=1"
+    goto :M2_AddCleanup
+)
+if /i "!NEW_UEFI_NAME!"=="C" goto :M2_AddCleanup
+call :CheckAsciiOnly "!NEW_UEFI_NAME!" ASC_OK
+if not "!ASC_OK!"=="1" (
+    set "ASC_ANS="
+    set /p "ASC_ANS= [WARN] Non-ASCII characters may show as boxes in UEFI BIOS. Continue? [Y/N]: "
+    call :StripQuotes ASC_ANS
+    if /i not "!ASC_ANS!"=="Y" goto :M2_AddCleanup
+)
+goto :M2_CommitNewUefiEntry
+
+:M2_CommitNewUefiEntry
+rem --- Duplicate entry detection (LIVEFW only, showing Device info) ---
+set "DUP_ID="
+set "DUP_NAME="
+set "DUP_DEV="
+set "DUP_PATH="
+set "IS_STD_BOOT=0"
+if /i "!EFI_REL_PATH!"=="\EFI\BOOT\BOOTX64.EFI" set "IS_STD_BOOT=1"
+if /i "!EFI_REL_PATH!"=="\EFI\BOOT\BOOTAA64.EFI" set "IS_STD_BOOT=1"
+if /i "!EFI_REL_PATH!"=="\EFI\BOOT\BOOTIA32.EFI" set "IS_STD_BOOT=1"
+
+for /l %%I in (1,1,!E_COUNT!) do (
+    if not defined DUP_ID if "!E_IN_LIVEFW_%%I!"=="1" (
+        set "CHK_FW_ENT=0"
+        if "!E_ISFW_%%I!"=="1" set "CHK_FW_ENT=1"
+        call :IsInList FW !FW_COUNT! "!E_ID_%%I!" IN_F_DUP
+        if "!IN_F_DUP!"=="1" set "CHK_FW_ENT=1"
+        if "!CHK_FW_ENT!"=="1" (
+            if /i "!E_DESC_%%I!"=="!NEW_UEFI_NAME!" (
+                set "DUP_ID=!E_ID_%%I!"
+                set "DUP_NAME=!E_DESC_%%I!"
+                set "DUP_DEV=!E_DEV_%%I!"
+                set "DUP_PATH=!E_PATH_%%I!"
+            ) else if "!IS_STD_BOOT!"=="0" if /i "!E_PATH_%%I!"=="!EFI_REL_PATH!" (
+                set "DUP_ID=!E_ID_%%I!"
+                set "DUP_NAME=!E_DESC_%%I!"
+                set "DUP_DEV=!E_DEV_%%I!"
+                set "DUP_PATH=!E_PATH_%%I!"
+            )
+        )
+    )
+)
+
+set "DEL_DUP_ID="
+if defined DUP_ID (
+    call :IsProtectedGuid "!DUP_ID!" DUP_PROT
+    echo.
+    echo  [NOTICE] A matching UEFI entry already exists:
+    echo    Name   : !DUP_NAME!
+    echo    Device : !DUP_DEV!
+    echo    Path   : !DUP_PATH!
+    echo    ID     : !DUP_ID!
+    echo    ^(If this belongs to another disk/OS, choose [3] to keep both.^)
+    echo   [1] Keep existing entry ^& schedule for Next UEFI Boot only (bootsequence)
+    if "!DUP_PROT!"=="0" echo   [2] Create new entry first, then remove old entry
+    echo   [3] Keep old entry and create an additional new entry
+    echo   [0] Cancel
+    set "DP_OPT="
+    set /p "DP_OPT= Select action: "
+    call :StripQuotes DP_OPT
+    if "!DP_OPT!"=="1" (
+        call :RunBcdLive /set {fwbootmgr} bootsequence !DUP_ID!
+        if "!LAST_RC!"=="0" (
+            set "ADD_DIRTY=1"
+            set "ADD_PAUSE=1"
+            echo [OK] Scheduled existing "!DUP_NAME!" for next UEFI boot only.
+        ) else (
+            set "ADD_PAUSE=1"
+            echo [ERROR] Failed to set bootsequence:
+            type "!CMD_OUT!"
+        )
+        goto :M2_AddCleanup
+    ) else if "!DP_OPT!"=="2" (
+        if "!DUP_PROT!"=="1" (
+            set "ADD_PAUSE=1"
+            echo [BLOCKED] Existing entry is a protected core GUID and cannot be deleted.
+            goto :M2_AddCleanup
+        )
+        set "DEL_DUP_ID=!DUP_ID!"
+    ) else if not "!DP_OPT!"=="3" (
+        goto :M2_AddCleanup
+    )
+)
+
+echo.
+echo  Select Position in Motherboard UEFI Boot Order:
+echo   [1] Add to bottom of UEFI order          [Safest]
+echo   [2] Add to bottom + Next UEFI Boot only  [Recommended for Ventoy / Tools]
+echo   [3] Add to #1 top of UEFI order          [Boots this first every restart]
+echo   [0] Cancel
+set "POS_OPT="
+set /p "POS_OPT= Select [1-3, 0=cancel] (Enter for 2): "
+call :StripQuotes POS_OPT
+if "!POS_OPT!"=="" set "POS_OPT=2"
+if "!POS_OPT!"=="0" goto :M2_AddCleanup
+if not "!POS_OPT!"=="1" if not "!POS_OPT!"=="2" if not "!POS_OPT!"=="3" goto :M2_AddCleanup
+
+if "!POS_OPT!"=="3" (
+    set "TOP_ANS="
+    set /p "TOP_ANS= [WARN] Putting [!NEW_UEFI_NAME!] at UEFI #1 changes your primary boot target. Continue? [Y/N]: "
+    call :StripQuotes TOP_ANS
+    if /i not "!TOP_ANS!"=="Y" goto :M2_AddCleanup
+)
+
+call :ConfirmBitLockerRisk "Add UEFI NVRAM entry !NEW_UEFI_NAME!"
+if not "!BL_OK!"=="1" goto :M2_AddCleanup
+
+call :SnapshotFw
+
+rem --- Template priority: (1) LIVEFW 101fffff with path -> (2) {bootmgr} -> (3) LIVEFW 101fffff without path ---
+set "TPL_P1="
+set "TPL_P3="
+for /l %%I in (1,1,!E_COUNT!) do (
+    if "!E_IN_LIVEFW_%%I!"=="1" if "!E_ISFW_%%I!"=="1" (
+        if defined E_PATH_%%I (
+            if not defined TPL_P1 set "TPL_P1=!E_ID_%%I!"
+        ) else (
+            if not defined TPL_P3 set "TPL_P3=!E_ID_%%I!"
+        )
+    )
+)
+
+set "NEW_GUID="
+set "COMMIT_OK=0"
+
+if defined TPL_P1 (
+    call :TryCreateAndConfigureUefi "!TPL_P1!" 0 "!NEW_UEFI_NAME!" "!TGT_DRV!" "!EFI_REL_PATH!" NEW_GUID COMMIT_OK
+)
+if "!COMMIT_OK!"=="0" (
+    call :TryCreateAndConfigureUefi "{bootmgr}" 1 "!NEW_UEFI_NAME!" "!TGT_DRV!" "!EFI_REL_PATH!" NEW_GUID COMMIT_OK
+)
+if "!COMMIT_OK!"=="0" if defined TPL_P3 (
+    call :TryCreateAndConfigureUefi "!TPL_P3!" 0 "!NEW_UEFI_NAME!" "!TGT_DRV!" "!EFI_REL_PATH!" NEW_GUID COMMIT_OK
+)
+
+if "!COMMIT_OK!"=="0" (
+    echo [ERROR] Failed to create and configure new UEFI NVRAM entry:
+    type "!CMD_OUT!"
+    set "ADD_PAUSE=1"
+    goto :M2_AddCleanup
+)
+
+rem Unmount temp drive immediately once device and path are written
+call :TempUnmountVolume
+
+if "!POS_OPT!"=="3" (
+    call :RunBcdLive /set {fwbootmgr} displayorder !NEW_GUID! /addfirst
+) else (
+    call :RunBcdLive /set {fwbootmgr} displayorder !NEW_GUID! /addlast
+)
+if not "!LAST_RC!"=="0" (
+    echo [ERROR] Failed to add !NEW_GUID! to {fwbootmgr} displayorder. Rolling back...
+    type "!CMD_OUT!"
+    call :RunBcdLive /delete !NEW_GUID! /f
+    set "ADD_PAUSE=1"
+    goto :M2_AddCleanup
+)
+
+set "BSQ_OK=1"
+if "!POS_OPT!"=="2" (
+    call :RunBcdLive /set {fwbootmgr} bootsequence !NEW_GUID!
+    if not "!LAST_RC!"=="0" (
+        set "BSQ_OK=0"
+        echo [WARN] Entry added to UEFI order, but failed to schedule bootsequence:
+        type "!CMD_OUT!"
+    )
+)
+
+if defined DEL_DUP_ID (
+    if not "!POS_OPT!"=="2" if /i "!FWBOOTSEQ_ID!"=="!DEL_DUP_ID!" (
+        call :RunBcdLive /deletevalue {fwbootmgr} bootsequence
+    )
+    call :RunBcdLive /delete !DEL_DUP_ID! /f
+)
+
+set "ADD_DIRTY=1"
+set "ADD_PAUSE=1"
+echo.
+echo [OK] Added UEFI entry "!NEW_UEFI_NAME!" (!NEW_GUID!)
+echo      Target : !TGT_DRV!!EFI_REL_PATH!
+if "!POS_OPT!"=="2" if "!BSQ_OK!"=="1" echo      Mode   : Bottom of UEFI order + Scheduled for Next Boot only
+if "!POS_OPT!"=="3" echo      Mode   : #1 Top of UEFI order
+echo  NOTE: If this resides on a removable USB drive, some motherboards will hide
+echo        the entry when the USB is unplugged. If Secure Boot is enabled, Ventoy
+echo        uses the signed shim at \EFI\BOOT\BOOTX64.EFI.
+
+:M2_AddCleanup
+call :TempUnmountVolume
+if "!ADD_DIRTY!"=="1" call :LoadBcdData
+if "!ADD_PAUSE!"=="1" pause
+goto :Menu2_UefiFw
+
+:TryCreateAndConfigureUefi
+set "TCU_TPL=%~1"
+set "TCU_ISBM=%~2"
+set "TCU_NAME=%~3"
+set "TCU_DRV=%~4"
+set "TCU_PATH=%~5"
+set "%~6="
+set "%~7=0"
+call :LogLine "[Info] Trying UEFI template !TCU_TPL!"
+call :RunBcdLive /copy !TCU_TPL! /d "!TCU_NAME!"
+if not "!LAST_RC!"=="0" exit /b 1
+call :ExtractGuidFromCmdOut TCU_GUID
+if not defined TCU_GUID exit /b 1
+
+for %%P in (loadoptions locale inherit badmemoryaccess customactions) do (
+    "!BCDEDIT!" /deletevalue !TCU_GUID! %%P >nul 2>&1
+)
+if "!TCU_ISBM!"=="1" (
+    for %%P in (default displayorder timeout resumeobject toolsdisplayorder bootsequence displaybootmenu) do (
+        "!BCDEDIT!" /deletevalue !TCU_GUID! %%P >nul 2>&1
+    )
+)
+call :RunBcdLive /set !TCU_GUID! device partition=!TCU_DRV!
+if not "!LAST_RC!"=="0" (
+    call :RunBcdLive /delete !TCU_GUID! /f
+    exit /b 1
+)
+call :RunBcdLive /set !TCU_GUID! path "!TCU_PATH!"
+if not "!LAST_RC!"=="0" (
+    call :RunBcdLive /delete !TCU_GUID! /f
+    exit /b 1
+)
+set "%~6=!TCU_GUID!"
+set "%~7=1"
+exit /b 0
+
+rem --- Menu 2 Extension: Remove Ventoy / Custom UEFI Entry ---
+:M2_RemoveCustomUefi
+cls
+call :PrintHeader
+echo  [ REMOVE VENTOY / CUSTOM UEFI ENTRY ]
+echo --------------------------------------------------------------------------------
+echo  NOTE: This ONLY removes the UEFI NVRAM boot entry.
+echo        Your USB/disk partitions and ISO files will NOT be modified or deleted.
+echo --------------------------------------------------------------------------------
+for /l %%I in (1,1,100) do (
+    set "RMFW_ID_%%I="
+    set "RMFW_NAME_%%I="
+)
+set "RMFW_CNT=0"
+for /l %%I in (1,1,!E_COUNT!) do (
+    if "!E_IN_LIVEFW_%%I!"=="1" if "!E_ISPROT_%%I!"=="0" (
+        set "IS_CAND=0"
+        if "!E_ISFW_%%I!"=="1" set "IS_CAND=1"
+        call :IsInList FW !FW_COUNT! "!E_ID_%%I!" IN_F_RM
+        if "!IN_F_RM!"=="1" set "IS_CAND=1"
+
+        if "!IS_CAND!"=="1" if !RMFW_CNT! LSS 100 (
+            set "IS_WINMGR_EFI=0"
+            if "!E_ISWINEFI_%%I!"=="1" set "IS_WINMGR_EFI=1"
+            if "!IS_WINMGR_EFI!"=="0" (
+                set "IS_VTY=0"
+                if defined E_DESC_%%I (
+                    if /i not "!E_DESC_%%I!"=="!E_DESC_%%I:ventoy=!" set "IS_VTY=1"
+                )
+                set "HAS_PTH=0"
+                if defined E_PATH_%%I set "HAS_PTH=1"
+                set "ALLOW_RM=0"
+                if "!IS_VTY!"=="1" set "ALLOW_RM=1"
+                if "!HAS_PTH!"=="1" set "ALLOW_RM=1"
+                if "!ALLOW_RM!"=="1" (
+                    set /a RMFW_CNT+=1
+                    set "RMFW_ID_!RMFW_CNT!=!E_ID_%%I!"
+                    set "RMFW_NAME_!RMFW_CNT!=!E_DESC_%%I!"
+                    set "RM_TAG=[CUSTOM-EFI]"
+                    if "!IS_VTY!"=="1" set "RM_TAG=[VENTOY]"
+                    call :PadRight "!RMFW_CNT!" 3 PNUM
+                    call :PadRight "!RM_TAG!" 13 PTAG
+                    echo  !PNUM! !PTAG! !E_DESC_%%I!
+                    if defined E_PATH_%%I echo                    ^> !E_DEV_%%I! !E_PATH_%%I!
+                    echo                    ^> !E_ID_%%I!
+                )
+            )
+        )
+    )
+)
+if !RMFW_CNT! EQU 0 (
+    echo  ^(No Ventoy or custom .efi UEFI entries found. Core Windows/hardware entries are protected.^)
+    echo --------------------------------------------------------------------------------
+    pause
+    goto :Menu2_UefiFw
+)
+echo --------------------------------------------------------------------------------
+set "RM_SEL="
+set /p "RM_SEL= Select entry number to remove [1-!RMFW_CNT!] (blank=cancel): "
+call :StripQuotes RM_SEL
+if "!RM_SEL!"=="" goto :Menu2_UefiFw
+call :ValidateIndex "!RM_SEL!" !RMFW_CNT! RM_IDX
+if not defined RM_IDX (
+    echo [ERROR] Invalid selection.
+    pause
+    goto :Menu2_UefiFw
+)
+for %%K in (!RM_IDX!) do (
+    set "TID=!RMFW_ID_%%K!"
+    set "TNAME=!RMFW_NAME_%%K!"
+)
+
+call :CheckBootPathRisks "!TID!" DELETE
+if !RISK_COUNT! GTR 0 (
+    call :ConfirmTripleDanger "Remove UEFI NVRAM entry" "!TNAME!" "!TID!" 1
+    if not "!TRIPLE_OK!"=="1" goto :Menu2_UefiFw
+) else (
+    set "RM_ANS="
+    set /p "RM_ANS= Remove UEFI NVRAM entry [!TNAME!] (!TID!)? [Y/N]: "
+    call :StripQuotes RM_ANS
+    if /i not "!RM_ANS!"=="Y" goto :Menu2_UefiFw
+)
+
+call :ConfirmBitLockerRisk "Remove UEFI entry !TNAME!"
+if not "!BL_OK!"=="1" goto :Menu2_UefiFw
+
+call :SnapshotFw
+if /i "!FWBOOTSEQ_ID!"=="!TID!" call :RunBcdLive /deletevalue {fwbootmgr} bootsequence
+call :RunBcdLive /delete !TID! /f
+if "!LAST_RC!"=="0" (
+    echo [OK] Removed UEFI entry "!TNAME!" (!TID!).
+    call :LoadBcdData
+) else (
+    echo [ERROR] Failed to delete NVRAM entry:
+    type "!CMD_OUT!"
+    call :IsInList FW !FW_COUNT! "!TID!" IN_FW_FALLBACK
+    if "!IN_FW_FALLBACK!"=="1" if !FW_COUNT! GTR 1 (
+        echo.
+        set "HF_ANS="
+        set /p "HF_ANS= Motherboard may write-protect this entry. Hide it from UEFI boot order instead? [Y/N]: "
+        call :StripQuotes HF_ANS
+        if /i "!HF_ANS!"=="Y" (
+            call :RunBcdLive /set {fwbootmgr} displayorder !TID! /remove
+            if "!LAST_RC!"=="0" (
+                echo [OK] Hidden "!TNAME!" from UEFI boot order.
+                call :LoadBcdData
+            ) else (
+                type "!CMD_OUT!"
+            )
+        )
+    )
+)
+pause
+goto :Menu2_UefiFw
+
+rem ============================================================================
+rem  MENU 3: ALL ENTRIES, SMART DIAGNOSIS, CLONE & DELETE (WITH PAGINATION)
+rem ============================================================================
+:Menu3_AllEntries
+set "ALL_FLT=1"
+set "ALL_KW="
+set "ALL_PAGE=1"
+set "ALL_PERPAGE=8"
+:Menu3_Loop
+for /l %%I in (1,1,200) do (
+    set "ALL_ID_%%I="
+    set "ALL_NAME_%%I="
+    set "ALL_LINE1_%%I="
+    set "ALL_LINE2_%%I="
+)
+set "ALL_CNT=0"
+
+for /l %%I in (1,1,!E_COUNT!) do (
+    set "EID=!E_ID_%%I!"
+    set "EDESC=!E_DESC_%%I!"
+    set "ETYPE=!E_TYPE_%%I!"
+    set "EDIAG=!E_DIAG_%%I!"
+    set "EDEV=!E_DEV_%%I!"
+    set "EPTH=!E_PATH_%%I!"
+    set "EISOS=!E_ISOS_%%I!"
+    set "EISFW=!E_ISFW_%%I!"
+    set "EISPROT=!E_ISPROT_%%I!"
+    set "EISWINRE=!E_ISWINRE_%%I!"
+    set "EISHIB=!E_ISHIB_%%I!"
+
+    call :FindIndexInList MENU !MENU_COUNT! "!EID!" M_POS
+    call :FindIndexInList FW !FW_COUNT! "!EID!" F_POS
+
+    set "PASS_FLT=1"
+    if "!ALL_FLT!"=="2" if /i "!EDIAG!"=="OK" set "PASS_FLT=0"
+    if "!ALL_FLT!"=="3" (
+        if !M_POS! GTR 0 set "PASS_FLT=0"
+        if !F_POS! GTR 0 set "PASS_FLT=0"
+        if "!EISPROT!"=="1" set "PASS_FLT=0"
+        if "!EISWINRE!"=="1" set "PASS_FLT=0"
+        if "!EISHIB!"=="1" set "PASS_FLT=0"
+    )
+    if "!ALL_FLT!"=="4" if not "!EISOS!"=="1" set "PASS_FLT=0"
+    if "!ALL_FLT!"=="5" (
+        set "IS_ANY_FW=0"
+        if "!EISFW!"=="1" set "IS_ANY_FW=1"
+        if !F_POS! GTR 0 set "IS_ANY_FW=1"
+        if "!IS_ANY_FW!"=="0" set "PASS_FLT=0"
+    )
+
+    if "!PASS_FLT!"=="1" if defined ALL_KW (
+        set "HAY=!EDESC! !ETYPE! !EDEV! !EPTH! !EID! !EDIAG!"
+        call :CheckSubstringInsensitive HAY ALL_KW KW_HIT
+        if not "!KW_HIT!"=="1" set "PASS_FLT=0"
+    )
+
+    if "!PASS_FLT!"=="1" if !ALL_CNT! LSS 200 (
+        set /a ALL_CNT+=1
+        set "ALL_ID_!ALL_CNT!=!EID!"
+        set "ALL_NAME_!ALL_CNT!=!EDESC!"
+
+        set "ST_TAG="
+        if !M_POS! GTR 0 set "ST_TAG=!ST_TAG!Menu#!M_POS! "
+        if !F_POS! GTR 0 set "ST_TAG=!ST_TAG!UEFI#!F_POS! "
+        if not defined ST_TAG (
+            if "!EISPROT!"=="1" (
+                set "ST_TAG=[SYS-PROT]"
+            ) else if "!EISWINRE!"=="1" (
+                set "ST_TAG=[WinRE]"
+            ) else if "!EISHIB!"=="1" (
+                set "ST_TAG=[HIBER]"
+            ) else (
+                set "ST_TAG=[HIDDEN]"
+            )
+        )
+        call :PadRight "!ALL_CNT!" 3 PNUM
+        call :PadRight "!ST_TAG!" 12 PST
+        call :PadRight "!EDIAG!" 13 PDIAG
+        set "ALL_LINE1_!ALL_CNT!= !PNUM! !PST! !PDIAG! !EDESC!"
+        if defined EPTH (
+            set "ALL_LINE2_!ALL_CNT!=                               ^> !EDEV! !EPTH!  ^|  !EID!"
+        ) else (
+            set "ALL_LINE2_!ALL_CNT!=                               ^> !EID!"
+        )
+    )
+)
+
+set "SHOW_ORP=0"
+if "!ALL_FLT!"=="1" set "SHOW_ORP=1"
+if "!ALL_FLT!"=="2" set "SHOW_ORP=1"
+if "!SHOW_ORP!"=="1" if !ORP_COUNT! GTR 0 (
+    for /l %%I in (1,1,!ORP_COUNT!) do (
+        set "OID=!ORP_ID_%%I!"
+        set "PASS_O=1"
+        if defined ALL_KW (
+            set "HAY=(Orphaned) !OID!"
+            call :CheckSubstringInsensitive HAY ALL_KW KW_HIT
+            if not "!KW_HIT!"=="1" set "PASS_O=0"
+        )
+        if "!PASS_O!"=="1" if !ALL_CNT! LSS 200 (
+            set /a ALL_CNT+=1
+            set "ALL_ID_!ALL_CNT!=!OID!"
+            set "ALL_NAME_!ALL_CNT!=(Orphaned Reference)"
+            call :PadRight "!ALL_CNT!" 3 PNUM
+            call :PadRight "[ORPHAN]" 12 PST
+            call :PadRight "MISSING-DEF" 13 PDIAG
+            set "ALL_LINE1_!ALL_CNT!= !PNUM! !PST! !PDIAG! (Orphaned Reference - Missing BCD Definition)"
+            set "ALL_LINE2_!ALL_CNT!=                               ^> !OID!"
+        )
+    )
+)
+
+set /a ALL_MAXP=(!ALL_CNT! + !ALL_PERPAGE! - 1) / !ALL_PERPAGE!
+if !ALL_MAXP! LSS 1 set "ALL_MAXP=1"
+if !ALL_PAGE! GTR !ALL_MAXP! set "ALL_PAGE=!ALL_MAXP!"
+if !ALL_PAGE! LSS 1 set "ALL_PAGE=1"
+set /a PG_START=(!ALL_PAGE! - 1) * !ALL_PERPAGE! + 1
+set /a PG_END=!PG_START! + !ALL_PERPAGE! - 1
+if !PG_END! GTR !ALL_CNT! set "PG_END=!ALL_CNT!"
+
+cls
+call :PrintHeader
+set "FLT_LBL=All Entries"
+if "!ALL_FLT!"=="2" set "FLT_LBL=Warnings / Orphaned Only"
+if "!ALL_FLT!"=="3" set "FLT_LBL=Not in Menu Only"
+if "!ALL_FLT!"=="4" set "FLT_LBL=Windows OS Loaders Only"
+if "!ALL_FLT!"=="5" set "FLT_LBL=UEFI Firmware Entries Only"
+set "KW_LBL=(None)"
+if defined ALL_KW set "KW_LBL=!ALL_KW!"
+echo  [ 3. ALL ENTRIES, SMART DIAGNOSIS, CLONE ^& DELETE ]  Page !ALL_PAGE!/!ALL_MAXP! (!ALL_CNT! total)
+echo  Filter: [!FLT_LBL!]   ^|   Search: [!KW_LBL!]
+echo --------------------------------------------------------------------------------
+if !ALL_CNT! EQU 0 (
+    echo  ^(No entries match the current filter/search.^)
+) else (
+    for /l %%I in (!PG_START!,1,!PG_END!) do (
+        echo(!ALL_LINE1_%%I!
+        echo(!ALL_LINE2_%%I!
+    )
+)
+echo --------------------------------------------------------------------------------
+echo  View   : [N] Next Page   [P] Prev Page   [F] Category   [S] Search   [C] Clear
+echo  Actions:
+echo   [1] Add to Boot Menu (Bottom)       [4] Rename Entry
+echo   [2] Add to UEFI Order (Bottom)      [5] Delete Entry (/delete /f) / Clear Orphan
+echo   [3] Clone OS Entry (/copy)          [V] View Raw Entry Details
+echo   [0] Back to Main Menu
+echo --------------------------------------------------------------------------------
+set "S_OPT="
+set /p "S_OPT= Select action: "
+call :StripQuotes S_OPT
+if "!S_OPT!"=="0" goto :MainMenu
+if /i "!S_OPT!"=="N" (
+    if !ALL_PAGE! LSS !ALL_MAXP! set /a ALL_PAGE+=1
+    goto :Menu3_Loop
+)
+if /i "!S_OPT!"=="P" (
+    if !ALL_PAGE! GTR 1 set /a ALL_PAGE-=1
+    goto :Menu3_Loop
+)
+if /i "!S_OPT!"=="F" (
+    echo   1=All  2=Warnings/Orphan  3=Not in Menu  4=OS Loaders  5=UEFI Firmware
+    set "NF_OPT="
+    set /p "NF_OPT= Category [1-5]: "
+    call :StripQuotes NF_OPT
+    call :ValidateIndex "!NF_OPT!" 5 NF_IDX
+    if defined NF_IDX (
+        set "ALL_FLT=!NF_IDX!"
+        set "ALL_PAGE=1"
+    )
+    goto :Menu3_Loop
+)
+if /i "!S_OPT!"=="S" (
+    set "NKW="
+    set /p "NKW= Enter search keyword (blank=clear): "
+    if not defined NKW (
+        set "ALL_KW="
+        set "ALL_PAGE=1"
+        goto :Menu3_Loop
+    )
+    call :SanitizeSearchKw NKW SAFE_KW
+    if "!SKW_OK!"=="1" (
+        set "ALL_KW=!SAFE_KW!"
+        set "ALL_PAGE=1"
+    ) else (
+        pause
+    )
+    goto :Menu3_Loop
+)
+if /i "!S_OPT!"=="C" (
+    set "ALL_FLT=1"
+    set "ALL_KW="
+    set "ALL_PAGE=1"
+    goto :Menu3_Loop
+)
+if /i "!S_OPT!"=="V" (
+    call :PromptSelectFromList ALL !ALL_CNT! SEL_ID SEL_NAME
+    if defined SEL_ID call :ShowRawById "!SEL_ID!"
+    goto :Menu3_Loop
+)
+if "!S_OPT!"=="1" goto :M3_AddToMenu
+if "!S_OPT!"=="2" goto :M3_AddToFw
+if "!S_OPT!"=="3" goto :M3_CopyEntry
+if "!S_OPT!"=="4" goto :M3_Rename
+if "!S_OPT!"=="5" goto :M3_Delete
+goto :Menu3_Loop
+
+:M3_AddToMenu
+if "!NVRAM_ONLY!"=="1" (
+    echo [INFO] No disk BCD is loaded (NVRAM-only mode).
+    pause
+    goto :Menu3_Loop
+)
+call :PromptSelectFromList ALL !ALL_CNT! TID TNAME
+if not defined TID goto :Menu3_Loop
+call :FindEntryById "!TID!" EIX
+if !EIX! EQU 0 (
+    echo [WARN] Orphaned entries with no definition cannot be added.
+    pause
+    goto :Menu3_Loop
+)
+for %%K in (!EIX!) do (
+    set "IN_ST=!E_IN_STORE_%%K!"
+    set "E_WINRE=!E_ISWINRE_%%K!"
+    set "E_HIB=!E_ISHIB_%%K!"
+    set "E_DEVOPT=!E_ISDEVOPT_%%K!"
+    set "E_OS=!E_ISOS_%%K!"
+)
+if "!IS_OFFLINE!"=="1" if not "!IN_ST!"=="1" (
+    echo [BLOCKED] This entry belongs to live motherboard NVRAM and does not exist in
+    echo           the open offline disk BCD store.
+    pause
+    goto :Menu3_Loop
+)
+call :IsProtectedGuid "!TID!" IS_PROT
+if "!IS_PROT!"=="1" (
+    echo [WARN] System reserved containers/managers cannot be added to Boot Menu.
+    pause
+    goto :Menu3_Loop
+)
+call :IsInList MENU !MENU_COUNT! "!TID!" IN_M
+if "!IN_M!"=="1" (
+    echo [INFO] This entry is already in the Boot Menu.
+    pause
+    goto :Menu3_Loop
+)
+if "!E_WINRE!"=="1" (
+    echo [BLOCKED] WinRE recovery entries cannot be added to Boot Menu.
+    pause
+    goto :Menu3_Loop
+)
+if "!E_HIB!"=="1" (
+    echo [BLOCKED] Hibernate resume entries cannot be added to Boot Menu.
+    pause
+    goto :Menu3_Loop
+)
+if "!E_DEVOPT!"=="1" (
+    echo [BLOCKED] Device Options containers cannot be added to Boot Menu.
+    pause
+    goto :Menu3_Loop
+)
+if not "!E_OS!"=="1" (
+    set "AO_ANS="
+    set /p "AO_ANS= [!TNAME!] is not a standard Windows OS loader. Add anyway? [Y/N]: "
+    call :StripQuotes AO_ANS
+    if /i not "!AO_ANS!"=="Y" goto :Menu3_Loop
+)
+call :RunBcd /displayorder !TID! /addlast
+if "!LAST_RC!"=="0" (
+    echo [OK] Added "!TNAME!" to the bottom of the Boot Menu.
+    call :LoadBcdData
+) else (
+    echo [ERROR] Failed to add entry:
+    type "!CMD_OUT!"
+)
+pause
+goto :Menu3_Loop
+
+:M3_AddToFw
+if not "!IS_UEFI!"=="1" (
+    echo [INFO] UEFI firmware order is unavailable in Legacy BIOS mode.
+    pause
+    goto :Menu3_Loop
+)
+call :PromptSelectFromList ALL !ALL_CNT! TID TNAME
+if not defined TID goto :Menu3_Loop
+if /i "!TID!"=="!FWBOOTMGR_ID!" (
+    echo [WARN] Cannot add {fwbootmgr} to its own order.
+    pause
+    goto :Menu3_Loop
+)
+call :FindEntryById "!TID!" EIX
+if !EIX! EQU 0 (
+    echo [WARN] Orphaned entries with no definition cannot be added.
+    pause
+    goto :Menu3_Loop
+)
+for %%K in (!EIX!) do (
+    set "IN_LFW=!E_IN_LIVEFW_%%K!"
+    set "E_WINRE=!E_ISWINRE_%%K!"
+    set "E_HIB=!E_ISHIB_%%K!"
+    set "E_DEVOPT=!E_ISDEVOPT_%%K!"
+    set "E_OS=!E_ISOS_%%K!"
+)
+if "!IS_OFFLINE!"=="1" if not "!IN_LFW!"=="1" if /i not "!TID!"=="!BOOTMGR_ID!" (
+    echo [BLOCKED] This entry belongs to the offline disk BCD store and cannot be added
+    echo           directly to live motherboard UEFI NVRAM.
+    pause
+    goto :Menu3_Loop
+)
+call :IsInList FW !FW_COUNT! "!TID!" IN_F
+if "!IN_F!"=="1" (
+    echo [INFO] This entry is already in the UEFI boot order.
+    pause
+    goto :Menu3_Loop
+)
+if "!E_WINRE!"=="1" (
+    echo [BLOCKED] WinRE recovery entries cannot be added to UEFI order.
+    pause
+    goto :Menu3_Loop
+)
+if "!E_HIB!"=="1" (
+    echo [BLOCKED] Hibernate resume entries cannot be added to UEFI order.
+    pause
+    goto :Menu3_Loop
+)
+if "!E_DEVOPT!"=="1" (
+    echo [BLOCKED] Device Options containers cannot be added to UEFI order.
+    pause
+    goto :Menu3_Loop
+)
+if "!E_OS!"=="1" (
+    set "AF_ANS="
+    set /p "AF_ANS= [!TNAME!] is an internal BCD OS loader, not a UEFI app. Add anyway? [Y/N]: "
+    call :StripQuotes AF_ANS
+    if /i not "!AF_ANS!"=="Y" goto :Menu3_Loop
+)
+call :SnapshotFw
+call :RunBcdLive /set {fwbootmgr} displayorder !TID! /addlast
+if "!LAST_RC!"=="0" (
+    echo [OK] Added "!TNAME!" to the bottom of UEFI boot order.
+    call :LoadBcdData
+) else (
+    echo [ERROR] Failed to add to UEFI order:
+    type "!CMD_OUT!"
+)
+pause
+goto :Menu3_Loop
+
+:M3_CopyEntry
+if "!NVRAM_ONLY!"=="1" (
+    echo [INFO] No disk BCD is loaded (NVRAM-only mode).
+    pause
+    goto :Menu3_Loop
+)
+call :PromptSelectFromList ALL !ALL_CNT! TID TNAME
+if not defined TID goto :Menu3_Loop
+call :FindEntryById "!TID!" EIX
+if !EIX! EQU 0 (
+    echo [WARN] Orphaned entries cannot be cloned.
+    pause
+    goto :Menu3_Loop
+)
+for %%K in (!EIX!) do set "E_OS=!E_ISOS_%%K!"
+if not "!E_OS!"=="1" (
+    echo [INFO] Only Windows OS Loader entries can be cloned with /copy.
+    pause
+    goto :Menu3_Loop
+)
+set "CP_NAME="
+set /p "CP_NAME= Enter display name for test clone (Enter for '!TNAME! (Test)', C to cancel): "
+if not defined CP_NAME set "CP_NAME=!TNAME! (Test)"
+call :SanitizeName CP_NAME SAFE_CP
+if not "!SAN_OK!"=="1" (
+    pause
+    goto :Menu3_Loop
+)
+if /i "!SAFE_CP!"=="C" goto :Menu3_Loop
+call :RunBcd /copy !TID! /d "!SAFE_CP!"
+if "!LAST_RC!"=="0" (
+    call :ExtractGuidFromCmdOut NEW_CP_GUID
+    if defined NEW_CP_GUID (
+        call :RunBcd /displayorder !NEW_CP_GUID! /addlast
+    )
+    echo [OK] Cloned "!SAFE_CP!" and added to the bottom of Boot Menu.
+    call :LoadBcdData
+) else (
+    echo [ERROR] Clone failed:
+    type "!CMD_OUT!"
+)
+pause
+goto :Menu3_Loop
+
+:M3_Rename
+call :PromptSelectFromList ALL !ALL_CNT! TID TNAME
+if not defined TID goto :Menu3_Loop
+call :DoRenameEntry "!TID!" AUTO
+goto :Menu3_Loop
+
+:M3_Delete
+call :PromptSelectFromList ALL !ALL_CNT! TID TNAME
+if not defined TID goto :Menu3_Loop
+call :IsProtectedGuid "!TID!" IS_PROT
+if "!IS_PROT!"=="1" (
+    echo [BLOCKED] "!TNAME!" (!TID!) is a core protected BCD structure and cannot be deleted.
+    pause
+    goto :Menu3_Loop
+)
+call :FindEntryById "!TID!" EIX
+if !EIX! EQU 0 (
+    call :IsInList MENU !MENU_COUNT! "!TID!" IN_M_ORP
+    call :IsInList FW !FW_COUNT! "!TID!" IN_F_ORP
+    if "!IN_F_ORP!"=="1" if !FW_COUNT! LEQ 1 (
+        echo [WARN] At least one entry must remain in UEFI boot order.
+        pause
+        goto :Menu3_Loop
+    )
+    set "ORP_ANS="
+    set /p "ORP_ANS= !TID! has no BCD definition (orphaned). Remove from displayorder? [Y/N]: "
+    call :StripQuotes ORP_ANS
+    if /i not "!ORP_ANS!"=="Y" goto :Menu3_Loop
+    if "!IN_F_ORP!"=="1" (
+        call :ConfirmBitLockerRisk "Remove orphaned UEFI reference !TID!"
+        if not "!BL_OK!"=="1" goto :Menu3_Loop
+    )
+    if "!NVRAM_ONLY!"=="0" call :AutoBackup
+    set "ORP_ERR=0"
+    if "!IN_M_ORP!"=="1" (
+        call :RunBcd /displayorder !TID! /remove
+        if not "!LAST_RC!"=="0" (
+            set "ORP_ERR=1"
+            type "!CMD_OUT!"
+        )
+    )
+    if "!IN_F_ORP!"=="1" (
+        call :SnapshotFw
+        call :RunBcdLive /set {fwbootmgr} displayorder !TID! /remove
+        if not "!LAST_RC!"=="0" (
+            set "ORP_ERR=1"
+            type "!CMD_OUT!"
+        )
+    )
+    if "!ORP_ERR!"=="0" (
+        echo [OK] Orphaned reference !TID! cleared.
+    ) else (
+        echo [ERROR] Failed to remove orphaned reference !TID!.
+    )
+    call :LoadBcdData
+    pause
+    goto :Menu3_Loop
+)
+
+for %%K in (!EIX!) do (
+    set "E_WINRE=!E_ISWINRE_%%K!"
+    set "E_HIB=!E_ISHIB_%%K!"
+    set "IN_ST=!E_IN_STORE_%%K!"
+    set "IN_LFW=!E_IN_LIVEFW_%%K!"
+)
+if "!E_WINRE!"=="1" (
+    set "WR_ANS="
+    set /p "WR_ANS= [WARN] [!TNAME!] is a WinRE Recovery entry. Deleting breaks Windows Recovery^^! Continue? [Y/N]: "
+    call :StripQuotes WR_ANS
+    if /i not "!WR_ANS!"=="Y" goto :Menu3_Loop
+) else if "!E_HIB!"=="1" (
+    set "HB_ANS="
+    set /p "HB_ANS= [WARN] [!TNAME!] is a Hibernate Resume entry. Deleting breaks hibernation resume^^! Continue? [Y/N]: "
+    call :StripQuotes HB_ANS
+    if /i not "!HB_ANS!"=="Y" goto :Menu3_Loop
+)
+
+set "DEL_IS_FW=0"
+if "!IN_LFW!"=="1" set "DEL_IS_FW=1"
+call :IsInList FW !FW_COUNT! "!TID!" IN_F_DEL
+if "!IN_F_DEL!"=="1" set "DEL_IS_FW=1"
+
+set "WAS_DEF_DEL=0"
+if /i "!TID!"=="!DEFAULT_ID!" set "WAS_DEF_DEL=1"
+
+call :CheckBootPathRisks "!TID!" DELETE
+if !RISK_COUNT! GTR 0 (
+    call :ConfirmTripleDanger "Permanently delete entry (/delete /f)" "!TNAME!" "!TID!" !DEL_IS_FW!
+    if not "!TRIPLE_OK!"=="1" goto :Menu3_Loop
+) else (
+    set "DL_ANS="
+    set /p "DL_ANS= Permanently delete [!TNAME!] (!TID!)? This cannot be undone. [Y/N]: "
+    call :StripQuotes DL_ANS
+    if /i not "!DL_ANS!"=="Y" goto :Menu3_Loop
+)
+
+if "!DEL_IS_FW!"=="1" (
+    call :ConfirmBitLockerRisk "Delete UEFI entry [!TNAME!]"
+    if not "!BL_OK!"=="1" goto :Menu3_Loop
+)
+
+set "USE_LIVE=0"
+if "!IS_OFFLINE!"=="1" (
+    if not "!IN_ST!"=="1" if "!IN_LFW!"=="1" set "USE_LIVE=1"
+)
+
+if "!USE_LIVE!"=="0" if "!NVRAM_ONLY!"=="0" (
+    call :AutoBackup
+    if not "!BAK_OK!"=="1" (
+        set "DB_ANS="
+        set /p "DB_ANS= [WARN] Auto-backup failed before deletion^^! Proceed without backup? [Y/N]: "
+        call :StripQuotes DB_ANS
+        if /i not "!DB_ANS!"=="Y" goto :Menu3_Loop
+    )
+)
+if "!DEL_IS_FW!"=="1" if "!IS_UEFI!"=="1" call :SnapshotFw
+
+if "!USE_LIVE!"=="1" (
+    if /i "!FWBOOTSEQ_ID!"=="!TID!" call :RunBcdLive /deletevalue {fwbootmgr} bootsequence
+    call :RunBcdLive /delete !TID! /f
+) else (
+    if /i "!BOOTSEQ_ID!"=="!TID!" call :RunBcd /deletevalue {bootmgr} bootsequence
+    if "!IS_OFFLINE!"=="0" if /i "!FWBOOTSEQ_ID!"=="!TID!" call :RunBcdLive /deletevalue {fwbootmgr} bootsequence
+    call :RunBcd /delete !TID! /f
+)
+if "!LAST_RC!"=="0" (
+    echo [OK] Permanently deleted "!TNAME!" (!TID!).
+    call :LoadBcdData
+    if "!WAS_DEF_DEL!"=="1" if "!NVRAM_ONLY!"=="0" if !MENU_COUNT! GTR 0 (
+        set "NEW_FIRST=!MENU_ID_1!"
+        call :FindEntryById "!NEW_FIRST!" NFIX
+        if !NFIX! GTR 0 (
+            for %%K in (!NFIX!) do set "NF_NAME=!E_DESC_%%K!"
+            set "SD_ANS="
+            set /p "SD_ANS= Deleted entry was default. Set new #1 [!NF_NAME!] as default? [Y/N]: "
+            call :StripQuotes SD_ANS
+            if /i "!SD_ANS!"=="Y" (
+                call :RunBcd /default !NEW_FIRST!
+                call :LoadBcdData
+            )
+        )
+    )
+) else (
+    echo [ERROR] Delete failed:
+    type "!CMD_OUT!"
+)
+pause
+goto :Menu3_Loop
+
+rem ============================================================================
+rem  MENU 4: ADVANCED BOOT PARAMETERS
+rem ============================================================================
+:Menu4_AdvParams
+cls
+call :PrintHeader
+echo  [ 4. ADVANCED BOOT PARAMETERS ]
+echo --------------------------------------------------------------------------------
+if "!NVRAM_ONLY!"=="1" (
+    echo  [INFO] No disk BCD is loaded (NVRAM-only mode). Use Menu 6 to load a BCD.
+    echo --------------------------------------------------------------------------------
+    pause
+    goto :MainMenu
+)
+set "TO_DISP=!TIMEOUT_SEC! sec"
+if "!TIMEOUT_INF!"=="1" set "TO_DISP=Infinite (timeout property removed)"
+set "LOC_DISP=(Not Set)"
+if defined BOOTMGR_LOCALE set "LOC_DISP=!BOOTMGR_LOCALE!"
+set "DBM_DISP=No"
+if "!DISP_BOOT_MENU!"=="1" set "DBM_DISP=Yes"
+
+echo  Global {bootmgr} Settings:
+echo    Timeout           : !TO_DISP!
+echo    Boot Menu Locale  : !LOC_DISP!
+echo    Always Show Menu  : !DBM_DISP!
+echo --------------------------------------------------------------------------------
+echo  Windows OS Loaders:
+set "OS_CNT=0"
+for /l %%I in (1,1,50) do set "OS_EIX_%%I="
+for /l %%I in (1,1,!E_COUNT!) do (
+    if "!E_ISOS_%%I!"=="1" if !OS_CNT! LSS 50 (
+        set /a OS_CNT+=1
+        set "OS_EIX_!OS_CNT!=%%I"
+        set "OTAG="
+        if /i "!E_ID_%%I!"=="!DEFAULT_ID!" set "OTAG=!OTAG![DEF] "
+        set "POL_V=Standard"
+        if /i "!E_POLICY_%%I!"=="Legacy" set "POL_V=Legacy"
+        set "SB_V=Off"
+        if defined E_SAFEBOOT_%%I set "SB_V=!E_SAFEBOOT_%%I!"
+        set "TS_V=Off"
+        if /i "!E_TESTSIGN_%%I!"=="Yes" set "TS_V=On"
+        if /i "!E_TESTSIGN_%%I!"=="On" set "TS_V=On"
+        echo   [!OS_CNT!] !OTAG!!E_DESC_%%I!
+        echo       Policy=!POL_V! ^| SafeBoot=!SB_V! ^| TestSign=!TS_V! ^| !E_ID_%%I!
+    )
+)
+if !OS_CNT! EQU 0 echo   ^(No Windows OS Loader entries found.^)
+echo --------------------------------------------------------------------------------
+echo  Actions:
+echo   [1] Set Boot Menu Timeout (sec)     [5] Set OS Menu Style (Standard / Legacy)
+echo   [2] Set Infinite Wait (No Timeout)  [6] Set OS Safe Mode (Minimal / Net / Cmd)
+echo   [3] Set Boot Menu Locale            [7] Toggle OS Driver Test Signing
+echo   [4] Toggle Always Show Boot Menu    [0] Back to Main Menu
+echo --------------------------------------------------------------------------------
+set "S_OPT="
+set /p "S_OPT= Select action: "
+call :StripQuotes S_OPT
+if "!S_OPT!"=="0" goto :MainMenu
+if "!S_OPT!"=="1" goto :M4_SetTimeout
+if "!S_OPT!"=="2" goto :M4_InfTimeout
+if "!S_OPT!"=="3" goto :M4_SetLocale
+if "!S_OPT!"=="4" goto :M4_ToggleDispMenu
+if "!S_OPT!"=="5" goto :M4_SetPolicy
+if "!S_OPT!"=="6" goto :M4_SetSafeBoot
+if "!S_OPT!"=="7" goto :M4_ToggleTestSign
+goto :Menu4_AdvParams
+
+:M4_SetTimeout
+set "NEW_TO="
+set /p "NEW_TO= Enter timeout in seconds (0-999999, recommended >= 3): "
+call :StripQuotes NEW_TO
+if "!NEW_TO!"=="" goto :Menu4_AdvParams
+call :IsAllDigits "!NEW_TO!" DIG_OK
+if not "!DIG_OK!"=="1" (
+    echo [ERROR] Timeout must be a non-negative integer.
+    pause
+    goto :Menu4_AdvParams
+)
+call :StripLeadingZeros NEW_TO
+if not "!NEW_TO:~6,1!"=="" (
+    echo [ERROR] Timeout must be 999999 or less.
+    pause
+    goto :Menu4_AdvParams
+)
+if "!NEW_TO!"=="0" (
+    set "T0_ANS="
+    set /p "T0_ANS= [WARN] 0 sec skips the boot menu at startup. Set timeout to 0 anyway? [Y/N]: "
+    call :StripQuotes T0_ANS
+    if /i not "!T0_ANS!"=="Y" goto :Menu4_AdvParams
+)
+call :RunBcd /timeout !NEW_TO!
+if "!LAST_RC!"=="0" (
+    echo [OK] Timeout updated to !NEW_TO! seconds.
+    call :LoadBcdData
+) else (
+    echo [ERROR] Failed to set timeout:
+    type "!CMD_OUT!"
+)
+pause
+goto :Menu4_AdvParams
+
+:M4_InfTimeout
+call :RunBcd /deletevalue {bootmgr} timeout
+if "!LAST_RC!"=="0" (
+    echo [OK] Removed timeout (menu will wait indefinitely).
+    call :LoadBcdData
+) else (
+    echo [INFO] Timeout already unset or command returned:
+    type "!CMD_OUT!"
+)
+pause
+goto :Menu4_AdvParams
+
+:M4_SetLocale
+echo   [1] en-US   [2] zh-TW   [3] zh-HK   [4] zh-CN   [5] Custom   [C] Clear
+set "LC_OPT="
+set /p "LC_OPT= Select preset [1-5, C] (blank=cancel): "
+call :StripQuotes LC_OPT
+if "!LC_OPT!"=="" goto :Menu4_AdvParams
+if /i "!LC_OPT!"=="C" (
+    call :RunBcd /deletevalue {bootmgr} locale
+    call :LoadBcdData
+    pause
+    goto :Menu4_AdvParams
+)
+set "NEW_LOC="
+if "!LC_OPT!"=="1" set "NEW_LOC=en-US"
+if "!LC_OPT!"=="2" set "NEW_LOC=zh-TW"
+if "!LC_OPT!"=="3" set "NEW_LOC=zh-HK"
+if "!LC_OPT!"=="4" set "NEW_LOC=zh-CN"
+if "!LC_OPT!"=="5" (
+    set /p "NEW_LOC= Enter custom locale code (e.g. ja-JP): "
+)
+if not defined NEW_LOC goto :Menu4_AdvParams
+call :SanitizeName NEW_LOC SAFE_LOC
+if not "!SAN_OK!"=="1" (
+    pause
+    goto :Menu4_AdvParams
+)
+call :RunBcd /set {bootmgr} locale "!SAFE_LOC!"
+if "!LAST_RC!"=="0" (
+    echo [OK] Boot menu locale set to !SAFE_LOC!.
+    call :LoadBcdData
+) else (
+    echo [ERROR] Failed to set locale:
+    type "!CMD_OUT!"
+)
+pause
+goto :Menu4_AdvParams
+
+:M4_ToggleDispMenu
+if "!DISP_BOOT_MENU!"=="1" (
+    call :RunBcd /deletevalue {bootmgr} displaybootmenu
+) else (
+    call :RunBcd /set {bootmgr} displaybootmenu yes
+)
+if "!LAST_RC!"=="0" (
+    echo [OK] Updated displaybootmenu setting.
+    call :LoadBcdData
+) else (
+    echo [ERROR] Failed to update displaybootmenu:
+    type "!CMD_OUT!"
+)
+pause
+goto :Menu4_AdvParams
+
+:M4_SetPolicy
+call :PromptSelectOsEntry OS_IDX
+if not defined OS_IDX goto :Menu4_AdvParams
+for %%K in (!OS_IDX!) do set "EIX=!OS_EIX_%%K!"
+for %%K in (!EIX!) do set "TID=!E_ID_%%K!"
+echo   [1] Standard (Windows Blue Graphical Menu)
+echo   [2] Legacy   (Classic Black Text Menu, Fastest)
+set "P_OPT="
+set /p "P_OPT= Select policy [1-2]: "
+call :StripQuotes P_OPT
+set "P_VAL="
+if "!P_OPT!"=="1" set "P_VAL=Standard"
+if "!P_OPT!"=="2" set "P_VAL=Legacy"
+if not defined P_VAL goto :Menu4_AdvParams
+call :RunBcd /set !TID! bootmenupolicy !P_VAL!
+if "!LAST_RC!"=="0" (
+    echo [OK] Set bootmenupolicy=!P_VAL!.
+    if defined DEFAULT_ID if /i not "!TID!"=="!DEFAULT_ID!" (
+        echo [NOTE] Boot menu UI style follows the [DEF] OS entry. Update [DEF] if needed.
+    )
+    call :LoadBcdData
+) else (
+    echo [ERROR] Failed:
+    type "!CMD_OUT!"
+)
+pause
+goto :Menu4_AdvParams
+
+:M4_SetSafeBoot
+call :PromptSelectOsEntry OS_IDX
+if not defined OS_IDX goto :Menu4_AdvParams
+for %%K in (!OS_IDX!) do set "EIX=!OS_EIX_%%K!"
+for %%K in (!EIX!) do (
+    set "TID=!E_ID_%%K!"
+    set "CUR_SB=!E_SAFEBOOT_%%K!"
+    set "CUR_SBA=!E_SBALT_%%K!"
+)
+echo   [1] Off (Normal Boot)
+echo   [2] Minimal (Basic Safe Mode)
+echo   [3] Network (Safe Mode with Networking)
+echo   [4] AlternateShell (Safe Mode with Command Prompt)
+set "SB_OPT="
+set /p "SB_OPT= Select Safe Mode [1-4]: "
+call :StripQuotes SB_OPT
+set "SB_ERR=0"
+if "!SB_OPT!"=="1" (
+    if defined CUR_SB (
+        call :RunBcd /deletevalue !TID! safeboot
+        if not "!LAST_RC!"=="0" set "SB_ERR=1"
+    )
+    if defined CUR_SBA (
+        call :RunBcd /deletevalue !TID! safebootalternateshell
+        if not "!LAST_RC!"=="0" set "SB_ERR=1"
+    )
+    if "!SB_ERR!"=="0" (
+        echo [OK] Safe Mode disabled.
+    ) else (
+        echo [ERROR] Failed to disable Safe Mode:
+        type "!CMD_OUT!"
+    )
+    call :LoadBcdData
+    pause
+    goto :Menu4_AdvParams
+)
+if not "!SB_OPT!"=="2" if not "!SB_OPT!"=="3" if not "!SB_OPT!"=="4" goto :Menu4_AdvParams
+call :ConfirmBitLockerRisk "Enable Safe Mode (safeboot)"
+if not "!BL_OK!"=="1" goto :Menu4_AdvParams
+if "!SB_OPT!"=="2" (
+    call :RunBcd /set !TID! safeboot Minimal
+    if not "!LAST_RC!"=="0" set "SB_ERR=1"
+    call :RunBcd /deletevalue !TID! safebootalternateshell
+)
+if "!SB_OPT!"=="3" (
+    call :RunBcd /set !TID! safeboot Network
+    if not "!LAST_RC!"=="0" set "SB_ERR=1"
+    call :RunBcd /deletevalue !TID! safebootalternateshell
+)
+if "!SB_OPT!"=="4" (
+    call :RunBcd /set !TID! safeboot Minimal
+    if not "!LAST_RC!"=="0" set "SB_ERR=1"
+    call :RunBcd /set !TID! safebootalternateshell Yes
+    if not "!LAST_RC!"=="0" set "SB_ERR=1"
+)
+if "!SB_ERR!"=="0" (
+    echo [OK] Safe Mode updated (remains active until switched back to Off).
+) else (
+    echo [ERROR] Failed to update Safe Mode:
+    type "!CMD_OUT!"
+)
+call :LoadBcdData
+pause
+goto :Menu4_AdvParams
+
+:M4_ToggleTestSign
+call :PromptSelectOsEntry OS_IDX
+if not defined OS_IDX goto :Menu4_AdvParams
+for %%K in (!OS_IDX!) do set "EIX=!OS_EIX_%%K!"
+for %%K in (!EIX!) do (
+    set "TID=!E_ID_%%K!"
+    set "CUR_TS=!E_TESTSIGN_%%K!"
+)
+set "IS_TS_ON=0"
+if /i "!CUR_TS!"=="Yes" set "IS_TS_ON=1"
+if /i "!CUR_TS!"=="On" set "IS_TS_ON=1"
+if "!IS_TS_ON!"=="1" (
+    call :RunBcd /deletevalue !TID! testsigning
+) else (
+    call :ConfirmBitLockerRisk "Enable Driver Test Signing (testsigning)"
+    if not "!BL_OK!"=="1" goto :Menu4_AdvParams
+    call :RunBcd /set !TID! testsigning on
+)
+if "!LAST_RC!"=="0" (
+    echo [OK] Updated testsigning setting.
+    call :LoadBcdData
+) else (
+    echo [ERROR] Failed (ensure Secure Boot is disabled in BIOS):
+    type "!CMD_OUT!"
+)
+pause
+goto :Menu4_AdvParams
+
+:PromptSelectOsEntry
+set "%~1="
+if !OS_CNT! EQU 0 (
+    echo [INFO] No Windows OS entries available.
+    pause
+    exit /b 1
+)
+set "OS_SEL="
+set /p "OS_SEL= Select target Windows OS [1-!OS_CNT!] (blank=cancel): "
+call :StripQuotes OS_SEL
+if "!OS_SEL!"=="" exit /b 1
+call :ValidateIndex "!OS_SEL!" !OS_CNT! O_IDX
+if not defined O_IDX (
+    echo [ERROR] Invalid selection.
+    pause
+    exit /b 1
+)
+set "%~1=!O_IDX!"
+exit /b 0
+
+rem ============================================================================
+rem  MENU 5: BACKUP, RESTORE & DIAGNOSTIC REPORT
+rem ============================================================================
+:Menu5_BackupRestore
+cls
+call :PrintHeader
+echo  [ 5. BACKUP, RESTORE ^& DIAGNOSTIC REPORT ]
+echo --------------------------------------------------------------------------------
+echo   [1] Manual Backup BCD to File
+echo   [2] Restore BCD from Custom File
+echo   [3] Restore BCD from Auto-Backup Folder (!BACKUP_DIR!)
+echo   [4] Export Full Diagnostic Report (.txt)
+echo   [0] Back to Main Menu
+echo --------------------------------------------------------------------------------
+set "S_OPT="
+set /p "S_OPT= Select action: "
+call :StripQuotes S_OPT
+if "!S_OPT!"=="0" goto :MainMenu
+if "!S_OPT!"=="1" goto :M5_ManualBackup
+if "!S_OPT!"=="2" goto :M5_RestoreCustom
+if "!S_OPT!"=="3" goto :M5_RestoreAuto
+if "!S_OPT!"=="4" goto :M5_ExportReport
+goto :Menu5_BackupRestore
+
+:M5_ManualBackup
+if "!NVRAM_ONLY!"=="1" (
+    echo [INFO] No disk BCD is loaded (NVRAM-only mode). Use [4] Export Report for NVRAM.
+    pause
+    goto :Menu5_BackupRestore
+)
+call :GetTimestampStamp TS_M
+set "DEF_BAK=!BACKUP_DIR!\bcd_manual_!TS_M!.bcd"
+set "DST="
+set /p "DST= Enter backup file path (Enter for '!DEF_BAK!', C to cancel): "
+if not defined DST set "DST=!DEF_BAK!"
+call :ValidateOutputFilePath DST VOF_OK
+if not "!VOF_OK!"=="1" (
+    pause
+    goto :Menu5_BackupRestore
+)
+if /i "!DST!"=="C" goto :Menu5_BackupRestore
+
+if "!IS_OFFLINE!"=="1" (
+    for %%A in ("!STORE_PATH!") do set "NORM_SRC=%%~fA"
+    for %%B in ("!DST!") do set "NORM_DST=%%~fB"
+    if /i "!NORM_SRC!"=="!NORM_DST!" (
+        echo [BLOCKED] Backup destination cannot be the same as the open offline BCD file^^!
+        pause
+        goto :Menu5_BackupRestore
+    )
+    copy /y "!STORE_PATH!" "!DST!" >nul 2>&1
+    if not errorlevel 1 (
+        echo [OK] Offline BCD backed up to: !DST!
+        call :LogLine "[ManualBackup] Offline copy !STORE_PATH! -> !DST!"
+    ) else (
+        echo [ERROR] Failed to copy offline BCD to: !DST!
+    )
+) else (
+    set "TMP_DST=!DST!.tmp_!RANDOM!"
+    call :RunBcdLive /export "!TMP_DST!"
+    set "EXP_OK=0"
+    if "!LAST_RC!"=="0" if exist "!TMP_DST!" set "EXP_OK=1"
+    if "!EXP_OK!"=="1" (
+        move /y "!TMP_DST!" "!DST!" >nul 2>&1
+        echo [OK] Live BCD exported to: !DST!
+    ) else (
+        if exist "!TMP_DST!" del /f /q "!TMP_DST!" >nul 2>&1
+        echo [ERROR] Export failed:
+        type "!CMD_OUT!"
+    )
+)
+pause
+goto :Menu5_BackupRestore
+
+:M5_RestoreCustom
+if "!NVRAM_ONLY!"=="1" (
+    echo [INFO] No disk BCD is loaded (NVRAM-only mode).
+    pause
+    goto :Menu5_BackupRestore
+)
+set "SRC_BAK="
+set /p "SRC_BAK= Enter path to .bcd backup file to restore: "
+call :StripQuotes SRC_BAK
+if "!SRC_BAK!"=="" goto :Menu5_BackupRestore
+call :ExecuteBcdRestore "!SRC_BAK!"
+goto :Menu5_BackupRestore
+
+:M5_RestoreAuto
+if "!NVRAM_ONLY!"=="1" (
+    echo [INFO] No disk BCD is loaded (NVRAM-only mode).
+    pause
+    goto :Menu5_BackupRestore
+)
+for /l %%I in (1,1,30) do set "AB_FILE_%%I="
+set "AB_CNT=0"
+if exist "!BACKUP_DIR!" (
+    for /f usebackq^ delims^=^ eol^= %%F in (`dir /a-d /b /o-d "!BACKUP_DIR!\*.bcd" 2^>nul`) do (
+        if !AB_CNT! LSS 30 (
+            set /a AB_CNT+=1
+            set "AB_FILE_!AB_CNT!=!BACKUP_DIR!\%%F"
+            for %%M in ("!BACKUP_DIR!\%%F") do (
+                echo   [!AB_CNT!] %%F   ^(%%~tM, %%~zM bytes^)
+            )
+        )
+    )
+)
+if !AB_CNT! EQU 0 (
+    echo [INFO] No .bcd files found in !BACKUP_DIR!.
+    pause
+    goto :Menu5_BackupRestore
+)
+set "AB_SEL="
+set /p "AB_SEL= Select auto-backup [1-!AB_CNT!] (blank=cancel): "
+call :StripQuotes AB_SEL
+if "!AB_SEL!"=="" goto :Menu5_BackupRestore
+call :ValidateIndex "!AB_SEL!" !AB_CNT! AB_IDX
+if not defined AB_IDX (
+    echo [ERROR] Invalid selection.
+    pause
+    goto :Menu5_BackupRestore
+)
+for %%K in (!AB_IDX!) do set "PICK_AB=!AB_FILE_%%K!"
+call :ExecuteBcdRestore "!PICK_AB!"
+goto :Menu5_BackupRestore
+
+:ExecuteBcdRestore
+set "R_SRC=%~1"
+if not exist "!R_SRC!" (
+    echo [ERROR] Backup file not found: "!R_SRC!"
+    pause
+    exit /b 1
+)
+if exist "!R_SRC!\*" (
+    echo [ERROR] Path is a directory, not a file: "!R_SRC!"
+    pause
+    exit /b 1
+)
+set "R_TGT_LBL=LIVE SYSTEM BCD"
+if "!IS_OFFLINE!"=="1" (
+    if not defined STORE_PATH (
+        echo [ERROR] Offline BCD store path is not defined.
+        pause
+        exit /b 1
+    )
+    set "R_TGT_LBL=!STORE_PATH!"
+    for %%A in ("!STORE_PATH!") do set "NORM_CUR=%%~fA"
+    for %%B in ("!R_SRC!") do set "NORM_BAK=%%~fB"
+    if /i "!NORM_CUR!"=="!NORM_BAK!" (
+        echo [WARN] Selected backup is the exact same file as the open offline BCD^^!
+        pause
+        exit /b 1
+    )
+)
+
+"!BCDEDIT!" /store "!R_SRC!" /enum all /v >"!WORKDIR!\bak_chk.txt" 2>&1
+if errorlevel 1 (
+    echo [ERROR] Selected file is NOT a valid BCD store^^! Restore aborted.
+    type "!WORKDIR!\bak_chk.txt"
+    pause
+    exit /b 1
+)
+
+set "BAK_HAS_MGR=0"
+set "BAK_HAS_OS=0"
+set "BAK_HAS_CUR=1"
+"!FINDSTR!" /i "{9dea862c-5cdd-4e70-acc1-f32b344d4795}" "!WORKDIR!\bak_chk.txt" >nul 2>&1
+if not errorlevel 1 set "BAK_HAS_MGR=1"
+"!FINDSTR!" /i "winload" "!WORKDIR!\bak_chk.txt" >nul 2>&1
+if not errorlevel 1 set "BAK_HAS_OS=1"
+if "!IS_OFFLINE!"=="0" if defined CURRENT_ID (
+    set "BAK_HAS_CUR=0"
+    "!FINDSTR!" /i "!CURRENT_ID!" "!WORKDIR!\bak_chk.txt" >nul 2>&1
+    if not errorlevel 1 set "BAK_HAS_CUR=1"
+)
+
+set "RISK_COUNT=0"
+if "!BAK_HAS_MGR!"=="0" (
+    set /a RISK_COUNT+=1
+    set "RISK_TXT_!RISK_COUNT!=Backup file is missing Windows Boot Manager ({bootmgr}) settings"
+)
+if "!BAK_HAS_OS!"=="0" (
+    set /a RISK_COUNT+=1
+    set "RISK_TXT_!RISK_COUNT!=No Windows OS loader (winload) was found in this backup file"
+)
+if "!BAK_HAS_CUR!"=="0" (
+    set /a RISK_COUNT+=1
+    set "RISK_TXT_!RISK_COUNT!=Backup does not contain currently running OS identifier (!CURRENT_ID!)"
+)
+
+if !RISK_COUNT! GTR 0 (
+    call :ConfirmTripleDanger "Overwrite BCD with incomplete backup" "!R_SRC!" "!R_TGT_LBL!" 0
+    if not "!TRIPLE_OK!"=="1" exit /b 1
+) else (
+    set "RS_ANS="
+    set /p "RS_ANS= Overwrite [!R_TGT_LBL!] with [!R_SRC!]? (Current BCD will be backed up first) [Y/N]: "
+    call :StripQuotes RS_ANS
+    if /i not "!RS_ANS!"=="Y" exit /b 1
+)
+
+call :AutoBackup
+if not "!BAK_OK!"=="1" (
+    echo [FATAL ABORT] Mandatory auto-backup failed before restore^^!
+    echo               Target BCD was NOT modified to prevent unrecoverable boot loss.
+    pause
+    exit /b 1
+)
+
+if "!IS_OFFLINE!"=="1" (
+    copy /y "!R_SRC!" "!STORE_PATH!" >nul 2>&1
+    if not errorlevel 1 (
+        echo [OK] Offline BCD restored from: !R_SRC!
+        call :LogLine "[Restore] Offline copy !R_SRC! -> !STORE_PATH!"
+        call :LoadBcdData
+    ) else (
+        echo [ERROR] Failed to overwrite offline BCD: !STORE_PATH!
+    )
+) else (
+    call :RunBcdLive /import "!R_SRC!"
+    if "!LAST_RC!"=="0" (
+        echo [OK] Live system BCD restored from: !R_SRC!
+        call :LoadBcdData
+    ) else (
+        echo [ERROR] BCD /import failed:
+        type "!CMD_OUT!"
+    )
+)
+pause
+exit /b 0
+
+:M5_ExportReport
+call :GetTimestampStamp TS_R
+set "DEF_RPT=!BACKUP_DIR!\bcd_report_!TS_R!.txt"
+set "RPT_DST="
+set /p "RPT_DST= Enter report output path (Enter for '!DEF_RPT!', C to cancel): "
+if not defined RPT_DST set "RPT_DST=!DEF_RPT!"
+call :ValidateOutputFilePath RPT_DST VOF_OK
+if not "!VOF_OK!"=="1" (
+    pause
+    goto :Menu5_BackupRestore
+)
+if /i "!RPT_DST!"=="C" goto :Menu5_BackupRestore
+(
+    echo ==================================================
+    echo BCD / UEFI Diagnostic Report [WinPE Console !APP_VER!]
+    echo Project : !REPO_URL!
+    echo Env     : WinPE=!IS_WINPE! / Firmware=!FW_MODE_TXT! / BitLocker=!BL_DETAIL!
+    echo Offline : !IS_OFFLINE! / Store=!STORE_PATH!
+    echo ==================================================
+    echo.
+) >"!RPT_DST!" 2>nul
+if not exist "!RPT_DST!" (
+    echo [ERROR] Failed to write report file: !RPT_DST!
+    pause
+    goto :Menu5_BackupRestore
+)
+if "!NVRAM_ONLY!"=="0" (
+    >>"!RPT_DST!" echo --- [bcdedit /enum all /v] ---
+    if "!IS_OFFLINE!"=="1" (
+        "!BCDEDIT!" /store "!STORE_PATH!" /enum all /v >>"!RPT_DST!" 2>&1
+    ) else (
+        "!BCDEDIT!" /enum all /v >>"!RPT_DST!" 2>&1
+    )
+)
+if "!IS_UEFI!"=="1" (
+    >>"!RPT_DST!" echo.
+    >>"!RPT_DST!" echo --- [bcdedit /enum firmware /v] ---
+    "!BCDEDIT!" /enum firmware /v >>"!RPT_DST!" 2>&1
+)
+echo [OK] Diagnostic report saved to: !RPT_DST!
+call :LogLine "[Report] Exported to !RPT_DST!"
+pause
+goto :Menu5_BackupRestore
+
+rem ============================================================================
+rem  MENU 6: WINPE RESCUE TOOLS (MOUNT ESP, SWITCH STORE, BCDBOOT REBUILD)
+rem ============================================================================
+:Menu6_WinPeRescue
+cls
+call :PrintHeader
+echo  [ 6. WINPE RESCUE TOOLS ]
+echo --------------------------------------------------------------------------------
+echo   [1] Scan ^& Switch Target Disk BCD Store
+echo   [2] Auto-Mount Hidden EFI System Partition (ESP)
+echo   [3] Unmount Session Auto-Mounted ESP Drive Letters (!AUTO_MOUNT_LIST!)
+echo   [4] Open Custom Offline BCD File by Path
+echo   [5] Switch to Live System BCD
+echo   [6] bcdboot Boot Rebuild Wizard (Rebuild UEFI / BIOS Boot Files)
+echo   [7] View DiskPart Volume Map
+echo   [0] Back to Main Menu
+echo --------------------------------------------------------------------------------
+set "S_OPT="
+set /p "S_OPT= Select action: "
+call :StripQuotes S_OPT
+if "!S_OPT!"=="0" goto :MainMenu
+if "!S_OPT!"=="1" (
+    call :StartupTargetWizard
+    if "!WIZ_EXIT!"=="1" goto :CleanupAndExit
+    call :LoadBcdData
+    goto :Menu6_WinPeRescue
+)
+if "!S_OPT!"=="2" (
+    call :AutoMountEspAndPickBcd
+    if "!ESP_PICK_OK!"=="1" call :LoadBcdData
+    goto :Menu6_WinPeRescue
+)
+if "!S_OPT!"=="3" (
+    call :SilentUnmountAllEsp
+    echo [OK] Unmounted all session-mounted ESP drive letters.
+    if not exist "!BACKUP_DIR!\*" call :InitBackupDir
+    if "!IS_OFFLINE!"=="1" if defined STORE_PATH if not exist "!STORE_PATH!" (
+        echo [INFO] Previously open offline BCD [!STORE_PATH!] was on an unmounted ESP.
+        set "STORE_PATH="
+        set "NVRAM_ONLY=1"
+        call :LoadBcdData
+    )
+    pause
+    goto :Menu6_WinPeRescue
+)
+if "!S_OPT!"=="4" (
+    call :PromptOpenOfflineBcd
+    if "!OFF_PICK_OK!"=="1" call :LoadBcdData
+    goto :Menu6_WinPeRescue
+)
+if "!S_OPT!"=="5" (
+    if "!IS_WINPE!"=="1" (
+        set "LV_ANS="
+        set /p "LV_ANS= [WARN] In WinPE, Live BCD is the X: RAMDisk^^! Switch anyway? [Y/N]: "
+        call :StripQuotes LV_ANS
+        if /i not "!LV_ANS!"=="Y" goto :Menu6_WinPeRescue
+    )
+    set "IS_OFFLINE=0"
+    set "NVRAM_ONLY=0"
+    set "STORE_PATH="
+    call :LoadBcdData
+    goto :Menu6_WinPeRescue
+)
+if "!S_OPT!"=="6" (
+    call :BcdbootRebuildWizard
+    if "!BB_OK!"=="1" call :LoadBcdData
+    goto :Menu6_WinPeRescue
+)
+if "!S_OPT!"=="7" (
+    call :ScanDiskpartVolumes
+    echo.
+    call :PageFile "!WORKDIR!\dp_vout.txt"
+    pause
+    goto :Menu6_WinPeRescue
+)
+goto :Menu6_WinPeRescue
+
+:BcdbootRebuildWizard
+set "BB_OK=0"
+cls
+call :PrintHeader
+echo  [ BCDBOOT BOOT REBUILD WIZARD ]
+echo --------------------------------------------------------------------------------
+if not exist "!BCDBOOT!" (
+    echo  [ERROR] bcdboot.exe was not found on this system.
+    pause
+    exit /b 1
+)
+echo  Scanning drives (excluding X: RAMDisk) for Windows installations...
+for /l %%I in (1,1,26) do set "WIN_DIR_%%I="
+set "WIN_CNT=0"
+for %%D in (A B C D E F G H I J K L M N O P Q R S T U V W Y Z) do (
+    if exist "%%D:\Windows\System32\winload.efi" (
+        set /a WIN_CNT+=1
+        set "WIN_DIR_!WIN_CNT!=%%D:\Windows"
+        echo   [!WIN_CNT!] %%D:\Windows
+    ) else if exist "%%D:\Windows\System32\winload.exe" (
+        set /a WIN_CNT+=1
+        set "WIN_DIR_!WIN_CNT!=%%D:\Windows"
+        echo   [!WIN_CNT!] %%D:\Windows
+    )
+)
+if !WIN_CNT! EQU 0 (
+    echo  ^(No Windows installations found on mounted drives.^)
+    echo --------------------------------------------------------------------------------
+    pause
+    exit /b 1
+)
+set "W_SEL="
+set /p "W_SEL= Select Windows directory [1-!WIN_CNT!] (blank=cancel): "
+call :StripQuotes W_SEL
+if "!W_SEL!"=="" exit /b 1
+call :ValidateIndex "!W_SEL!" !WIN_CNT! W_IDX
+if not defined W_IDX (
+    echo [ERROR] Invalid selection.
+    pause
+    exit /b 1
+)
+for %%K in (!W_IDX!) do set "TGT_WIN=!WIN_DIR_%%K!"
+
+echo.
+echo  Select Target System / EFI Partition (unlettered ESP will be auto-mounted):
+call :ScanDiskpartVolumes
+if !DPV_COUNT! EQU 0 (
+    echo  ^(No FAT/FAT16/FAT32 volumes detected via diskpart.^)
+) else (
+    for /l %%I in (1,1,!DPV_COUNT!) do (
+        set "M_TAG=[Unlettered - Auto Mount]"
+        if defined DPV_LTR_%%I set "M_TAG=[Mounted !DPV_LTR_%%I!:]"
+        set "L_SHOW=!DPV_LBL_%%I!"
+        if "!L_SHOW!"=="" set "L_SHOW=(No Label)"
+        echo   [%%I] Volume !DPV_NUM_%%I!  !M_TAG!  Fs=!DPV_FS_%%I!  Label=!L_SHOW!
+    )
+)
+echo   [L] Manually enter a mounted drive letter (e.g. S or C)
+set "BB_TGT_SEL="
+if !DPV_COUNT! EQU 0 (
+    set /p "BB_TGT_SEL= Select L (blank=cancel): "
+) else (
+    set /p "BB_TGT_SEL= Select volume [1-!DPV_COUNT!] or L (blank=cancel): "
+)
+call :StripQuotes BB_TGT_SEL
+if "!BB_TGT_SEL!"=="" exit /b 1
+
+set "ESP_TGT="
+set "TGT_IS_FAT=0"
+if /i "!BB_TGT_SEL!"=="L" (
+    set "S_DRV="
+    set /p "S_DRV= Enter target drive letter (A-Z, excluding X): "
+    call :StripQuotes S_DRV
+    if "!S_DRV!"=="" exit /b 1
+    if "!S_DRV:~1,1!"==":" if "!S_DRV:~2,1!"=="" set "S_DRV=!S_DRV:~0,1!"
+    if not "!S_DRV:~1,1!"=="" (
+        echo [ERROR] Enter a single drive letter only.
+        pause
+        exit /b 1
+    )
+    set "S_VALID=0"
+    for %%A in (A B C D E F G H I J K L M N O P Q R S T U V W Y Z) do (
+        if /i "!S_DRV!"=="%%A" (
+            set "S_VALID=1"
+            set "ESP_TGT=%%A:"
+        )
+    )
+    if not "!S_VALID!"=="1" (
+        echo [ERROR] Invalid or forbidden drive letter.
+        pause
+        exit /b 1
+    )
+    if not exist "!ESP_TGT!\" (
+        echo [ERROR] Drive !ESP_TGT! is not mounted.
+        pause
+        exit /b 1
+    )
+    for /l %%I in (1,1,!DPV_COUNT!) do (
+        if /i "!DPV_LTR_%%I!:"=="!ESP_TGT!" set "TGT_IS_FAT=1"
+    )
+) else (
+    call :ValidateIndex "!BB_TGT_SEL!" !DPV_COUNT! BB_VIDX
+    if not defined BB_VIDX (
+        echo [ERROR] Invalid volume selection.
+        pause
+        exit /b 1
+    )
+    for %%K in (!BB_VIDX!) do (
+        set "BB_VNUM=!DPV_NUM_%%K!"
+        set "BB_VLTR=!DPV_LTR_%%K!"
+    )
+    set "TGT_IS_FAT=1"
+    if defined BB_VLTR (
+        set "ESP_TGT=!BB_VLTR!:"
+    ) else (
+        call :MountSessionEsp "!BB_VNUM!" ESP_TGT
+        if not "!SESS_MNT_OK!"=="1" (
+            pause
+            exit /b 1
+        )
+    )
+)
+
+echo.
+echo  Select Firmware Boot Architecture:
+echo   [1] UEFI (/f UEFI)       [Recommended for GPT / Modern PCs]
+echo   [2] Legacy BIOS (/f BIOS) [For MBR / Legacy PCs]
+echo   [3] Dual (/f ALL)        [Both UEFI + BIOS boot files]
+set "F_OPT="
+set /p "F_OPT= Select mode [1-3] (Enter for 1): "
+call :StripQuotes F_OPT
+if "!F_OPT!"=="" set "F_OPT=1"
+if not "!F_OPT!"=="1" if not "!F_OPT!"=="2" if not "!F_OPT!"=="3" (
+    echo [ERROR] Invalid firmware mode selection.
+    pause
+    exit /b 1
+)
+set "F_ARG=UEFI"
+if "!F_OPT!"=="2" set "F_ARG=BIOS"
+if "!F_OPT!"=="3" set "F_ARG=ALL"
+
+if /i "!F_ARG!"=="UEFI" if "!TGT_IS_FAT!"=="0" (
+    set "NFB_ANS="
+    set /p "NFB_ANS= [WARN] !ESP_TGT! is not listed as FAT/FAT32. UEFI requires a FAT32 ESP. Continue? [Y/N]: "
+    call :StripQuotes NFB_ANS
+    if /i not "!NFB_ANS!"=="Y" exit /b 1
+)
+if "!IS_UEFI!"=="0" if /i "!F_ARG!"=="UEFI" (
+    echo  [NOTE] WinPE was booted in Legacy BIOS mode; bcdboot will copy EFI files
+    echo         but cannot register NVRAM variables until booted in UEFI mode.
+)
+
+set "BB_ANS="
+set /p "BB_ANS= Run: bcdboot !TGT_WIN! /s !ESP_TGT! /f !F_ARG! ? [Y/N]: "
+call :StripQuotes BB_ANS
+if /i not "!BB_ANS!"=="Y" exit /b 1
+
+"!BCDBOOT!" "!TGT_WIN!" /s "!ESP_TGT!" /f !F_ARG! >"!CMD_OUT!" 2>&1
+if not errorlevel 1 (
+    set "BB_OK=1"
+    echo [OK] Boot files rebuilt successfully^^!
+    type "!CMD_OUT!"
+    call :LogLine "[bcdboot] !TGT_WIN! /s !ESP_TGT! /f !F_ARG! -> OK"
+    if exist "!ESP_TGT!\EFI\Microsoft\Boot\BCD" (
+        set "STORE_PATH=!ESP_TGT!\EFI\Microsoft\Boot\BCD"
+        set "IS_OFFLINE=1"
+        set "NVRAM_ONLY=0"
+    ) else if exist "!ESP_TGT!\Boot\BCD" (
+        set "STORE_PATH=!ESP_TGT!\Boot\BCD"
+        set "IS_OFFLINE=1"
+        set "NVRAM_ONLY=0"
+    )
+    call :ReprobeBackupDirIfRam
+) else (
+    echo [ERROR] bcdboot failed:
+    type "!CMD_OUT!"
+    call :LogLine "[bcdboot] Failed."
+)
+pause
+exit /b 0
+
+rem ============================================================================
+rem  MENU 7: VIEW / EXPORT SESSION COMMAND LOG
+rem ============================================================================
+:Menu7_ViewLog
+cls
+call :PrintHeader
+echo  [ 7. SESSION COMMAND LOG ]
+echo --------------------------------------------------------------------------------
+if exist "!LOGFILE!" (
+    call :PageFile "!LOGFILE!"
+) else (
+    echo  ^(Log is empty.^)
+)
+echo --------------------------------------------------------------------------------
+echo   [1] Export Log to File        [2] Clear Session Log        [0] Back
+set "L_OPT="
+set /p "L_OPT= Select action: "
+call :StripQuotes L_OPT
+if "!L_OPT!"=="1" (
+    call :GetTimestampStamp TS_L
+    set "DEF_LG=!BACKUP_DIR!\bcd_pe_log_!TS_L!.txt"
+    set "LG_DST="
+    set /p "LG_DST= Enter log output path (Enter for '!DEF_LG!', C to cancel): "
+    if not defined LG_DST set "LG_DST=!DEF_LG!"
+    call :ValidateOutputFilePath LG_DST VOF_OK
+    if "!VOF_OK!"=="1" (
+        if /i not "!LG_DST!"=="C" (
+            copy /y "!LOGFILE!" "!LG_DST!" >nul 2>&1
+            if not errorlevel 1 (
+                echo [OK] Log saved to: !LG_DST!
+            ) else (
+                echo [ERROR] Failed to save log.
+            )
+            pause
+        )
+    ) else (
+        pause
+    )
+)
+if "!L_OPT!"=="2" (
+    > "!LOGFILE!" echo [Log cleared]
+)
+goto :MainMenu
+
+rem ============================================================================
+rem  MENU 8: REBOOT / SHUTDOWN
+rem ============================================================================
+:Menu8_Reboot
+cls
+call :PrintHeader
+echo  [ 8. REBOOT / SHUTDOWN ]
+echo --------------------------------------------------------------------------------
+echo   [1] Reboot Directly to UEFI BIOS Setup (shutdown /r /fw /t 0)
+echo   [2] Reboot Now (Normal)
+echo   [3] Shutdown Now (Power Off)
+echo   [0] Back to Main Menu
+echo --------------------------------------------------------------------------------
+set "S_OPT="
+set /p "S_OPT= Select action: "
+call :StripQuotes S_OPT
+if "!S_OPT!"=="0" goto :MainMenu
+if "!S_OPT!"=="1" (
+    if not exist "!SHUTDOWN!" (
+        echo [INFO] shutdown.exe is not available in this WinPE. Reboot normally and press
+        echo        your motherboard BIOS key (Del / F2 / F12) during POST.
+        pause
+        goto :Menu8_Reboot
+    )
+    set "RB_ANS="
+    set /p "RB_ANS= Reboot IMMEDIATELY into UEFI BIOS Setup? [Y/N]: "
+    call :StripQuotes RB_ANS
+    if /i not "!RB_ANS!"=="Y" goto :Menu8_Reboot
+    call :TempUnmountVolume
+    call :SilentUnmountAllEsp
+    if exist "!WORKDIR!" rmdir /s /q "!WORKDIR!" >nul 2>&1
+    "!SHUTDOWN!" /r /fw /t 0
+    pause
+    goto :Menu8_Reboot
+)
+if "!S_OPT!"=="2" (
+    set "RB_ANS="
+    set /p "RB_ANS= Reboot IMMEDIATELY? [Y/N]: "
+    call :StripQuotes RB_ANS
+    if /i not "!RB_ANS!"=="Y" goto :Menu8_Reboot
+    call :TempUnmountVolume
+    call :SilentUnmountAllEsp
+    if exist "!WORKDIR!" rmdir /s /q "!WORKDIR!" >nul 2>&1
+    if "!IS_WINPE!"=="1" if exist "!WPEUTIL!" (
+        "!WPEUTIL!" reboot
+        exit /b 0
+    )
+    if exist "!SHUTDOWN!" (
+        "!SHUTDOWN!" /r /t 0
+        exit /b 0
+    )
+    echo [WARN] Neither wpeutil.exe nor shutdown.exe is available to reboot.
+    pause
+    goto :Menu8_Reboot
+)
+if "!S_OPT!"=="3" (
+    set "RB_ANS="
+    set /p "RB_ANS= Shutdown PC IMMEDIATELY? [Y/N]: "
+    call :StripQuotes RB_ANS
+    if /i not "!RB_ANS!"=="Y" goto :Menu8_Reboot
+    call :TempUnmountVolume
+    call :SilentUnmountAllEsp
+    if exist "!WORKDIR!" rmdir /s /q "!WORKDIR!" >nul 2>&1
+    if "!IS_WINPE!"=="1" if exist "!WPEUTIL!" (
+        "!WPEUTIL!" shutdown
+        exit /b 0
+    )
+    if exist "!SHUTDOWN!" (
+        "!SHUTDOWN!" /s /t 0
+        exit /b 0
+    )
+    echo [WARN] Neither wpeutil.exe nor shutdown.exe is available to shut down.
+    pause
+    goto :Menu8_Reboot
+)
+goto :Menu8_Reboot
+
+rem ============================================================================
+rem  CORE BCD EXECUTION, LOOKBEHIND PARSER & DIAGNOSTIC ENGINE
+rem ============================================================================
+:RunBcd
+if not "!IS_OFFLINE!"=="1" goto :RunBcdLive
+if not defined STORE_PATH goto :RunBcdLive
+"!BCDEDIT!" /store "!STORE_PATH!" %* >"!CMD_OUT!" 2>&1
+set "LAST_RC=0"
+if errorlevel 1 set "LAST_RC=1"
+call :BuildSafeLogArgs %*
+set "RB_LOG=[ExecStore] bcdedit /store !STORE_PATH!!BSA_OUT! => RC=!LAST_RC!"
+call :LogVar RB_LOG
+exit /b !LAST_RC!
+
+:RunBcdLive
+"!BCDEDIT!" %* >"!CMD_OUT!" 2>&1
+set "LAST_RC=0"
+if errorlevel 1 set "LAST_RC=1"
+call :BuildSafeLogArgs %*
+set "RB_LOG=[ExecLive] bcdedit!BSA_OUT! => RC=!LAST_RC!"
+call :LogVar RB_LOG
+exit /b !LAST_RC!
+
+:BuildSafeLogArgs
+set "BSA_OUT="
+:BsaLoop
+if "%~1"=="" exit /b 0
+set "BSA_ONE=%~1"
+set "BSA_ONE=!BSA_ONE:"='!"
+set "BSA_OUT=!BSA_OUT! !BSA_ONE!"
+shift
+goto :BsaLoop
+
+:LogVar
+>>"!LOGFILE!" echo([!TIME:~0,8!] !%~1!
+exit /b 0
+
+:LogLine
+set "LL_MSG=%~1"
+>>"!LOGFILE!" echo([!TIME:~0,8!] !LL_MSG!
+exit /b 0
+
+:LoadBcdData
+set "OLD_E_CNT=!E_COUNT!"
+set "OLD_M_CNT=!MENU_COUNT!"
+set "OLD_F_CNT=!FW_COUNT!"
+set "OLD_O_CNT=!ORP_COUNT!"
+set "E_COUNT=0"
+set "MENU_COUNT=0"
+set "FW_COUNT=0"
+set "ORP_COUNT=0"
+
+for /l %%I in (1,1,!OLD_E_CNT!) do (
+    set "E_ID_%%I="
+    set "E_TYPE_%%I="
+    set "E_DESC_%%I="
+    set "E_DEV_%%I="
+    set "E_OSDEV_%%I="
+    set "E_SYSROOT_%%I="
+    set "E_PATH_%%I="
+    set "E_LOCALE_%%I="
+    set "E_DEF_%%I="
+    set "E_TO_%%I="
+    set "E_POLICY_%%I="
+    set "E_SAFEBOOT_%%I="
+    set "E_SBALT_%%I="
+    set "E_TESTSIGN_%%I="
+    set "E_DISPBM_%%I="
+    set "E_RECSEQ_%%I="
+    set "E_RESOBJ_%%I="
+    set "E_IN_STORE_%%I="
+    set "E_IN_LIVEFW_%%I="
+    set "E_ISOS_%%I="
+    set "E_ISFW_%%I="
+    set "E_ISWINRE_%%I="
+    set "E_ISHIB_%%I="
+    set "E_ISDEVOPT_%%I="
+    set "E_ISWINEFI_%%I="
+    set "E_ISPROT_%%I="
+    set "E_DIAG_%%I="
+)
+for /l %%I in (1,1,!OLD_M_CNT!) do set "MENU_ID_%%I="
+for /l %%I in (1,1,!OLD_F_CNT!) do set "FW_ID_%%I="
+for /l %%I in (1,1,!OLD_O_CNT!) do set "ORP_ID_%%I="
+
+set "WARN_COUNT=0"
+set "FW_MGR_PARSED=0"
+set "CURRENT_ID="
+set "DEFAULT_ID="
+set "BOOTSEQ_ID="
+set "FWBOOTSEQ_ID="
+set "BOOTMGR_DEV="
+set "LIVE_BOOTMGR_DEV="
+set "BOOTMGR_LOCALE="
+set "TIMEOUT_SEC=30"
+set "TIMEOUT_INF=1"
+set "DISP_BOOT_MENU=0"
+set "WINRE_REFS="
+set "HIBER_REFS="
+
+del /f /q "!WORKDIR!\raw_*.txt" >nul 2>&1
+
+if "!NVRAM_ONLY!"=="0" (
+    if "!IS_OFFLINE!"=="0" (
+        "!BCDEDIT!" /enum {current} /v >"!WORKDIR!\bcd_cur.txt" 2>&1
+        if not errorlevel 1 (
+            call :ExtractFirstGuidFromFile "!WORKDIR!\bcd_cur.txt" CURRENT_ID
+        )
+    )
+    if "!IS_OFFLINE!"=="1" (
+        "!BCDEDIT!" /store "!STORE_PATH!" /enum all /v >"!WORKDIR!\bcd_all.txt" 2>&1
+    ) else (
+        "!BCDEDIT!" /enum all /v >"!WORKDIR!\bcd_all.txt" 2>&1
+    )
+    if not errorlevel 1 (
+        call :ParseBcdStore "!WORKDIR!\bcd_all.txt" STORE
+        "!FINDSTR!" /c:"identifier" "!WORKDIR!\bcd_all.txt" >nul 2>&1
+        if errorlevel 1 (
+            echo [WARN] bcdedit labels appear non-English; descriptions/order may not parse.
+            echo        Run from an English WinPE/Windows for full parser compatibility.
+            call :LogLine "[Warning] bcdedit output lacks English 'identifier' label."
+            pause
+        )
+    )
+)
+
+if "!IS_UEFI!"=="1" (
+    "!BCDEDIT!" /enum {fwbootmgr} /v >"!WORKDIR!\bcd_fwmgr.txt" 2>&1
+    if not errorlevel 1 (
+        call :ParseBcdStore "!WORKDIR!\bcd_fwmgr.txt" LIVEFW
+    )
+    "!BCDEDIT!" /enum firmware /v >"!WORKDIR!\bcd_fw.txt" 2>&1
+    if not errorlevel 1 (
+        call :ParseBcdStore "!WORKDIR!\bcd_fw.txt" LIVEFW
+    )
+)
+
+if not defined LIVE_BOOTMGR_DEV if "!IS_OFFLINE!"=="0" set "LIVE_BOOTMGR_DEV=!BOOTMGR_DEV!"
+
+call :DiagnoseEntries
+exit /b 0
+
+:ExtractFirstGuidFromFile
+set "EFG_FILE=%~1"
+set "%~2="
+for /f usebackq^ delims^=^ eol^= %%L in ("!EFG_FILE!") do (
+    set "EFG_LN=%%L"
+    call :ExtractGuidFromText EFG_LN EFG_GOT
+    if defined EFG_GOT (
+        set "%~2=!EFG_GOT!"
+        exit /b 0
+    )
+)
+exit /b 0
+
+:ParseBcdStore
+set "PBS_FILE=%~1"
+set "PBS_SRC=%~2"
+set "BLK_ACTIVE=0"
+set "HAVE_PENDING=0"
+set "PEND_LINE="
+set "BLK_TYPE="
+set "BLK_ID="
+set "BLK_DESC="
+set "BLK_DEV="
+set "BLK_OSDEV="
+set "BLK_SYSROOT="
+set "BLK_PATH="
+set "BLK_LOCALE="
+set "BLK_DEF="
+set "BLK_TO="
+set "BLK_POLICY="
+set "BLK_SAFEBOOT="
+set "BLK_SBALT="
+set "BLK_TESTSIGN="
+set "BLK_DISPBM="
+set "BLK_RECSEQ="
+set "BLK_RESOBJ="
+set "BLK_ORD_LIST="
+set "BLK_SEQ_LIST="
+set "CUR_MULTI_KEY="
+set "NEXT_IS_ID=0"
+set "BLK_RAW=!WORKDIR!\cur_blk.txt"
+if exist "!BLK_RAW!" del /f /q "!BLK_RAW!" >nul 2>&1
+
+for /f usebackq^ delims^=^ eol^= %%L in ("!PBS_FILE!") do (
+    set "LN=%%L"
+    call :ProcessBcdLine
+)
+if "!HAVE_PENDING!"=="1" if "!BLK_ACTIVE!"=="1" (
+    call :ParseBcdBodyLine
+)
+if "!BLK_ACTIVE!"=="1" call :FlushBcdBlock
+exit /b 0
+
+:ProcessBcdLine
+if not defined LN exit /b 0
+
+rem 1-line lookbehind state machine: divider "----" commits previous block & starts new block with PEND_LINE
+set "CHK_DASH=!LN: =!"
+if "!CHK_DASH:~0,4!"=="----" (
+    if "!BLK_ACTIVE!"=="1" call :FlushBcdBlock
+    set "BLK_ACTIVE=1"
+    set "BLK_TYPE=!PEND_LINE!"
+    set "HAVE_PENDING=0"
+    set "PEND_LINE="
+    set "BLK_ID="
+    set "BLK_DESC="
+    set "BLK_DEV="
+    set "BLK_OSDEV="
+    set "BLK_SYSROOT="
+    set "BLK_PATH="
+    set "BLK_LOCALE="
+    set "BLK_DEF="
+    set "BLK_TO="
+    set "BLK_POLICY="
+    set "BLK_SAFEBOOT="
+    set "BLK_SBALT="
+    set "BLK_TESTSIGN="
+    set "BLK_DISPBM="
+    set "BLK_RECSEQ="
+    set "BLK_RESOBJ="
+    set "BLK_ORD_LIST="
+    set "BLK_SEQ_LIST="
+    set "CUR_MULTI_KEY="
+    set "NEXT_IS_ID=1"
+    > "!BLK_RAW!" echo(!BLK_TYPE!
+    >>"!BLK_RAW!" echo(!LN!
+    exit /b 0
+)
+
+if "!HAVE_PENDING!"=="1" if "!BLK_ACTIVE!"=="1" (
+    call :ParseBcdBodyLine
+)
+set "PEND_LINE=!LN!"
+set "HAVE_PENDING=1"
+exit /b 0
+
+:ParseBcdBodyLine
+set "BLN=!PEND_LINE!"
+if not defined BLN exit /b 0
+>>"!BLK_RAW!" echo(!BLN!
+
+if "!BLN:~0,1!"==" " (
+    if /i "!CUR_MULTI_KEY!"=="DISPLAYORDER" (
+        call :ExtractGuidFromText BLN C_GUID
+        if defined C_GUID set "BLK_ORD_LIST=!BLK_ORD_LIST! !C_GUID!"
+    ) else if /i "!CUR_MULTI_KEY!"=="BOOTSEQUENCE" (
+        call :ExtractGuidFromText BLN C_GUID
+        if defined C_GUID set "BLK_SEQ_LIST=!BLK_SEQ_LIST! !C_GUID!"
+    )
+    exit /b 0
+)
+
+set "CUR_MULTI_KEY="
+set "K_NAME="
+set "K_VAL="
+for /f "tokens=1*" %%A in ("!BLN!") do (
+    set "K_NAME=%%A"
+    set "K_VAL=%%B"
+)
+
+if "!NEXT_IS_ID!"=="1" (
+    set "NEXT_IS_ID=0"
+    call :ExtractGuidFromText K_VAL FIRST_G
+    if defined FIRST_G set "BLK_ID=!FIRST_G!"
+)
+
+if /i "!K_NAME!"=="identifier" (
+    call :ExtractGuidFromText K_VAL G_TMP
+    if defined G_TMP set "BLK_ID=!G_TMP!"
+) else if /i "!K_NAME!"=="description" (
+    set "BLK_DESC=!K_VAL!"
+) else if /i "!K_NAME!"=="device" (
+    set "BLK_DEV=!K_VAL!"
+) else if /i "!K_NAME!"=="osdevice" (
+    set "BLK_OSDEV=!K_VAL!"
+) else if /i "!K_NAME!"=="systemroot" (
+    set "BLK_SYSROOT=!K_VAL!"
+) else if /i "!K_NAME!"=="path" (
+    set "BLK_PATH=!K_VAL!"
+) else if /i "!K_NAME!"=="locale" (
+    set "BLK_LOCALE=!K_VAL!"
+) else if /i "!K_NAME!"=="default" (
+    call :ExtractGuidFromText K_VAL G_TMP
+    if defined G_TMP set "BLK_DEF=!G_TMP!"
+) else if /i "!K_NAME!"=="timeout" (
+    set "BLK_TO=!K_VAL!"
+) else if /i "!K_NAME!"=="bootmenupolicy" (
+    set "BLK_POLICY=!K_VAL!"
+) else if /i "!K_NAME!"=="safeboot" (
+    set "BLK_SAFEBOOT=!K_VAL!"
+) else if /i "!K_NAME!"=="safebootalternateshell" (
+    set "BLK_SBALT=!K_VAL!"
+) else if /i "!K_NAME!"=="testsigning" (
+    set "BLK_TESTSIGN=!K_VAL!"
+) else if /i "!K_NAME!"=="displaybootmenu" (
+    set "BLK_DISPBM=!K_VAL!"
+) else if /i "!K_NAME!"=="recoverysequence" (
+    call :ExtractGuidFromText K_VAL G_TMP
+    if defined G_TMP set "BLK_RECSEQ=!G_TMP!"
+) else if /i "!K_NAME!"=="resumeobject" (
+    call :ExtractGuidFromText K_VAL G_TMP
+    if defined G_TMP set "BLK_RESOBJ=!G_TMP!"
+) else if /i "!K_NAME!"=="displayorder" (
+    set "CUR_MULTI_KEY=DISPLAYORDER"
+    call :ExtractGuidFromText K_VAL G_TMP
+    if defined G_TMP set "BLK_ORD_LIST=!BLK_ORD_LIST! !G_TMP!"
+) else if /i "!K_NAME!"=="bootsequence" (
+    set "CUR_MULTI_KEY=BOOTSEQUENCE"
+    call :ExtractGuidFromText K_VAL G_TMP
+    if defined G_TMP set "BLK_SEQ_LIST=!BLK_SEQ_LIST! !G_TMP!"
+)
+exit /b 0
+
+:FlushBcdBlock
+set "BLK_ACTIVE=0"
+if not defined BLK_ID exit /b 0
+call :ValidateGuid "!BLK_ID!" V_BLK
+if not "!V_BLK!"=="1" exit /b 0
+
+rem Sanitize parsed string values before further processing
+if defined BLK_TO (
+    set "BLK_TO=!BLK_TO:"=!"
+    set "BLK_TO=!BLK_TO:%%=!"
+)
+if defined BLK_DEV (
+    set "BLK_DEV=!BLK_DEV:"=!"
+    set "BLK_DEV=!BLK_DEV:%%=!"
+)
+if defined BLK_OSDEV (
+    set "BLK_OSDEV=!BLK_OSDEV:"=!"
+    set "BLK_OSDEV=!BLK_OSDEV:%%=!"
+)
+if defined BLK_PATH (
+    set "BLK_PATH=!BLK_PATH:"=!"
+    set "BLK_PATH=!BLK_PATH:%%=!"
+)
+if defined BLK_SYSROOT (
+    set "BLK_SYSROOT=!BLK_SYSROOT:"=!"
+    set "BLK_SYSROOT=!BLK_SYSROOT:%%=!"
+)
+if defined BLK_TYPE (
+    set "BLK_TYPE=!BLK_TYPE:"=!"
+    set "BLK_TYPE=!BLK_TYPE:%%=!"
+)
+if defined BLK_LOCALE (
+    set "BLK_LOCALE=!BLK_LOCALE:"=!"
+    set "BLK_LOCALE=!BLK_LOCALE:%%=!"
+)
+
+rem Extract global {bootmgr} ONLY from STORE (never let live X: overwrite offline disk BCD)
+if /i "!BLK_ID!"=="!BOOTMGR_ID!" (
+    if /i "!PBS_SRC!"=="STORE" (
+        set "BOOTMGR_DEV=!BLK_DEV!"
+        set "BOOTMGR_LOCALE=!BLK_LOCALE!"
+        if defined BLK_DEF set "DEFAULT_ID=!BLK_DEF!"
+        if defined BLK_TO (
+            call :IsAllDigits "!BLK_TO!" TO_DIG
+            if "!TO_DIG!"=="1" (
+                call :StripLeadingZeros BLK_TO
+                set "TIMEOUT_INF=0"
+                set "TIMEOUT_SEC=!BLK_TO!"
+            ) else (
+                call :LogLine "[Warning] Invalid non-numeric timeout '!BLK_TO!' on {bootmgr}."
+            )
+        )
+        if /i "!BLK_DISPBM!"=="Yes" set "DISP_BOOT_MENU=1"
+        for %%G in (!BLK_ORD_LIST!) do (
+            set /a MENU_COUNT+=1
+            set "MENU_ID_!MENU_COUNT!=%%G"
+        )
+        for %%G in (!BLK_SEQ_LIST!) do (
+            if not defined BOOTSEQ_ID set "BOOTSEQ_ID=%%G"
+        )
+    ) else if /i "!PBS_SRC!"=="LIVEFW" (
+        if defined BLK_DEV set "LIVE_BOOTMGR_DEV=!BLK_DEV!"
+    )
+)
+
+rem Parse {fwbootmgr} displayorder ONLY from LIVEFW to prevent offline BCD hijacking & duplicates
+if /i "!PBS_SRC!"=="LIVEFW" if /i "!BLK_ID!"=="!FWBOOTMGR_ID!" if "!FW_MGR_PARSED!"=="0" (
+    set "FW_MGR_PARSED=1"
+    for %%G in (!BLK_ORD_LIST!) do (
+        set /a FW_COUNT+=1
+        set "FW_ID_!FW_COUNT!=%%G"
+    )
+    for %%G in (!BLK_SEQ_LIST!) do (
+        if not defined FWBOOTSEQ_ID set "FWBOOTSEQ_ID=%%G"
+    )
+)
+
+call :FindEntryById "!BLK_ID!" DUP_EIX
+if !DUP_EIX! GTR 0 (
+    if /i "!PBS_SRC!"=="STORE" set "E_IN_STORE_!DUP_EIX!=1"
+    if /i "!PBS_SRC!"=="LIVEFW" set "E_IN_LIVEFW_!DUP_EIX!=1"
+    exit /b 0
+)
+
+if defined BLK_DESC (
+    set "BLK_DESC=!BLK_DESC:"=!"
+    set "BLK_DESC=!BLK_DESC:%%=!"
+)
+if not defined BLK_DESC set "BLK_DESC=(Unnamed)"
+
+set /a E_COUNT+=1
+set "E_ID_!E_COUNT!=!BLK_ID!"
+set "E_TYPE_!E_COUNT!=!BLK_TYPE!"
+set "E_DESC_!E_COUNT!=!BLK_DESC!"
+set "E_DEV_!E_COUNT!=!BLK_DEV!"
+set "E_OSDEV_!E_COUNT!=!BLK_OSDEV!"
+set "E_SYSROOT_!E_COUNT!=!BLK_SYSROOT!"
+set "E_PATH_!E_COUNT!=!BLK_PATH!"
+set "E_LOCALE_!E_COUNT!=!BLK_LOCALE!"
+set "E_DEF_!E_COUNT!=!BLK_DEF!"
+set "E_TO_!E_COUNT!=!BLK_TO!"
+set "E_POLICY_!E_COUNT!=!BLK_POLICY!"
+set "E_SAFEBOOT_!E_COUNT!=!BLK_SAFEBOOT!"
+set "E_SBALT_!E_COUNT!=!BLK_SBALT!"
+set "E_TESTSIGN_!E_COUNT!=!BLK_TESTSIGN!"
+set "E_DISPBM_!E_COUNT!=!BLK_DISPBM!"
+set "E_RECSEQ_!E_COUNT!=!BLK_RECSEQ!"
+set "E_RESOBJ_!E_COUNT!=!BLK_RESOBJ!"
+set "E_IN_STORE_!E_COUNT!=0"
+set "E_IN_LIVEFW_!E_COUNT!=0"
+if /i "!PBS_SRC!"=="STORE" set "E_IN_STORE_!E_COUNT!=1"
+if /i "!PBS_SRC!"=="LIVEFW" set "E_IN_LIVEFW_!E_COUNT!=1"
+
+if defined BLK_RECSEQ set "WINRE_REFS=!WINRE_REFS! !BLK_RECSEQ!"
+if defined BLK_RESOBJ set "HIBER_REFS=!HIBER_REFS! !BLK_RESOBJ!"
+
+call :IsProtectedGuid "!BLK_ID!" P_CHK
+set "E_ISPROT_!E_COUNT!=!P_CHK!"
+
+set "IS_FW=0"
+if defined BLK_TYPE (
+    if /i not "!BLK_TYPE!"=="!BLK_TYPE:Firmware=!" set "IS_FW=1"
+    if /i not "!BLK_TYPE!"=="!BLK_TYPE:101fffff=!" set "IS_FW=1"
+)
+set "E_ISFW_!E_COUNT!=!IS_FW!"
+
+set "IS_DEVOPT=0"
+if defined BLK_TYPE (
+    if /i not "!BLK_TYPE!"=="!BLK_TYPE:Device Options=!" set "IS_DEVOPT=1"
+)
+set "E_ISDEVOPT_!E_COUNT!=!IS_DEVOPT!"
+
+set "IS_WINRE=0"
+if defined BLK_DEV if /i "!BLK_DEV:~0,8!"=="ramdisk=" set "IS_WINRE=1"
+if defined BLK_OSDEV if /i "!BLK_OSDEV:~0,8!"=="ramdisk=" set "IS_WINRE=1"
+set "E_ISWINRE_!E_COUNT!=!IS_WINRE!"
+
+set "IS_HIB=0"
+if defined BLK_PATH if /i not "!BLK_PATH!"=="!BLK_PATH:winresume=!" set "IS_HIB=1"
+if defined BLK_TYPE (
+    if /i not "!BLK_TYPE!"=="!BLK_TYPE:Resume=!" set "IS_HIB=1"
+)
+set "E_ISHIB_!E_COUNT!=!IS_HIB!"
+
+set "IS_OS=0"
+if "!IS_FW!"=="0" if "!IS_DEVOPT!"=="0" if "!IS_WINRE!"=="0" if "!IS_HIB!"=="0" (
+    if defined BLK_OSDEV set "IS_OS=1"
+    if defined BLK_SYSROOT set "IS_OS=1"
+)
+set "E_ISOS_!E_COUNT!=!IS_OS!"
+
+set "E_ISWINEFI_!E_COUNT!=0"
+if exist "!BLK_RAW!" copy /y "!BLK_RAW!" "!WORKDIR!\raw_!E_COUNT!.txt" >nul 2>&1
+exit /b 0
+
+:DiagnoseEntries
+set "WARN_COUNT=0"
+set "ORP_COUNT=0"
+
+for /l %%I in (1,1,!E_COUNT!) do (
+    set "CHK_ID=!E_ID_%%I!"
+    if defined WINRE_REFS (
+        for %%R in (!WINRE_REFS!) do (
+            if /i "%%R"=="!CHK_ID!" (
+                set "E_ISWINRE_%%I=1"
+                set "E_ISOS_%%I=0"
+            )
+        )
+    )
+    if defined HIBER_REFS (
+        for %%H in (!HIBER_REFS!) do (
+            if /i "%%H"=="!CHK_ID!" (
+                set "E_ISHIB_%%I=1"
+                set "E_ISOS_%%I=0"
+            )
+        )
+    )
+
+    rem Accurate Windows UEFI detection (excludes unknown devices and Ventoy BOOTX64.EFI)
+    set "IS_WEFI=0"
+    set "D_DEV=!E_DEV_%%I!"
+    set "D_OS=!E_OSDEV_%%I!"
+    set "D_PTH=!E_PATH_%%I!"
+    set "D_SYS=!E_SYSROOT_%%I!"
+    set "D_DSC=!E_DESC_%%I!"
+    set "DEV_UNK=0"
+    if defined D_DEV if /i not "!D_DEV!"=="!D_DEV:unknown=!" set "DEV_UNK=1"
+
+    if "!DEV_UNK!"=="0" if defined D_PTH (
+        if /i not "!D_PTH!"=="!D_PTH:\efi\microsoft\boot\bootmgfw.efi=!" (
+            set "IS_WEFI=1"
+        ) else (
+            set "IS_FALLBACK_BOOT=0"
+            if /i "!D_PTH!"=="\EFI\Boot\bootx64.efi" set "IS_FALLBACK_BOOT=1"
+            if /i "!D_PTH!"=="\EFI\Boot\bootaa64.efi" set "IS_FALLBACK_BOOT=1"
+            if /i "!D_PTH!"=="\EFI\Boot\bootia32.efi" set "IS_FALLBACK_BOOT=1"
+            if "!IS_FALLBACK_BOOT!"=="1" (
+                set "IS_VTY_DESC=0"
+                if defined D_DSC if /i not "!D_DSC!"=="!D_DSC:ventoy=!" set "IS_VTY_DESC=1"
+                if "!IS_VTY_DESC!"=="0" if defined LIVE_BOOTMGR_DEV if /i "!D_DEV!"=="!LIVE_BOOTMGR_DEV!" (
+                    set "IS_WEFI=1"
+                )
+            )
+        )
+    )
+    set "E_ISWINEFI_%%I=!IS_WEFI!"
+
+    set "DG=OK"
+    if "!E_ISPROT_%%I!"=="0" (
+        if "!DEV_UNK!"=="1" set "DG=UNKNOWN-DEV"
+        if "!DG!"=="OK" if defined D_OS (
+            if /i not "!D_OS!"=="!D_OS:unknown=!" set "DG=UNKNOWN-DEV"
+        )
+
+        if "!DG!"=="OK" if defined D_DEV (
+            call :TrimSpaces D_DEV D_DEV_T
+            if /i "!D_DEV_T:~0,10!"=="partition=" (
+                set "P_VAL=!D_DEV_T:~10!"
+                if "!P_VAL:~1,2!"==":" (
+                    set "P_DRV=!P_VAL:~0,2!"
+                    if not exist "!P_DRV!\" (
+                        set "DG=UNMOUNTED"
+                    ) else if defined D_PTH if "!D_PTH:~0,1!"=="\" (
+                        if not exist "!P_DRV!!D_PTH!" (
+                            vol !P_DRV! >nul 2>&1
+                            if errorlevel 1 (
+                                set "DG=LOCKED/UNREAD"
+                            ) else (
+                                set "DG=FILE-MISS"
+                            )
+                        )
+                    )
+                )
+            )
+        )
+        if "!DG!"=="OK" if defined D_OS (
+            call :TrimSpaces D_OS D_OS_T
+            if /i "!D_OS_T:~0,10!"=="partition=" (
+                set "O_VAL=!D_OS_T:~10!"
+                if "!O_VAL:~1,2!"==":" (
+                    set "O_DRV=!O_VAL:~0,2!"
+                    if not exist "!O_DRV!\" (
+                        set "DG=UNMOUNTED"
+                    ) else if defined D_SYS if "!D_SYS:~0,1!"=="\" (
+                        if not exist "!O_DRV!!D_SYS!" (
+                            vol !O_DRV! >nul 2>&1
+                            if errorlevel 1 (
+                                set "DG=LOCKED/UNREAD"
+                            ) else (
+                                set "DG=SYS-MISS"
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+    set "E_DIAG_%%I=!DG!"
+    if /i not "!DG!"=="OK" set /a WARN_COUNT+=1
+)
+
+for /l %%I in (1,1,!MENU_COUNT!) do (
+    set "OID=!MENU_ID_%%I!"
+    call :FindEntryById "!OID!" F_EIX
+    if !F_EIX! EQU 0 (
+        call :IsInList ORP !ORP_COUNT! "!OID!" IN_ORP
+        if "!IN_ORP!"=="0" (
+            set /a ORP_COUNT+=1
+            set "ORP_ID_!ORP_COUNT!=!OID!"
+            set /a WARN_COUNT+=1
+        )
+    )
+)
+for /l %%I in (1,1,!FW_COUNT!) do (
+    set "OID=!FW_ID_%%I!"
+    call :FindEntryById "!OID!" F_EIX
+    if !F_EIX! EQU 0 (
+        call :IsInList ORP !ORP_COUNT! "!OID!" IN_ORP
+        if "!IN_ORP!"=="0" (
+            set /a ORP_COUNT+=1
+            set "ORP_ID_!ORP_COUNT!=!OID!"
+            set /a WARN_COUNT+=1
+        )
+    )
+)
+exit /b 0
+
+rem ============================================================================
+rem  SAFETY CHECKS, TRIPLE CONFIRMATION & AUTO-BACKUP
+rem ============================================================================
+:CheckBootPathRisks
+set "CBR_ID=%~1"
+set "CBR_ACT=%~2"
+for /l %%I in (1,1,15) do set "RISK_TXT_%%I="
+set "RISK_COUNT=0"
+
+call :FindEntryById "!CBR_ID!" CBR_EIX
+
+if "!IS_OFFLINE!"=="0" if defined CURRENT_ID (
+    if /i "!CBR_ID!"=="!CURRENT_ID!" (
+        set /a RISK_COUNT+=1
+        set "RISK_TXT_!RISK_COUNT!=This entry is the currently running Windows OS ({current})"
+    ) else if !CBR_EIX! GTR 0 (
+        call :FindEntryById "!CURRENT_ID!" CUR_EIX
+        if !CUR_EIX! GTR 0 (
+            for %%K in (!CBR_EIX!) do (
+                set "T_OS=!E_ISOS_%%K!"
+                set "T_OD=!E_OSDEV_%%K!"
+                set "T_SR=!E_SYSROOT_%%K!"
+            )
+            for %%K in (!CUR_EIX!) do (
+                set "C_OD=!E_OSDEV_%%K!"
+                set "C_SR=!E_SYSROOT_%%K!"
+            )
+            if "!T_OS!"=="1" if defined T_OD if /i "!T_OD!"=="!C_OD!" if defined T_SR if /i "!T_SR!"=="!C_SR!" (
+                set /a RISK_COUNT+=1
+                set "RISK_TXT_!RISK_COUNT!=This entry points to the same Windows directory as current OS (!T_OD!!T_SR!)"
+            )
+        )
+    )
+)
+if defined DEFAULT_ID if /i "!CBR_ID!"=="!DEFAULT_ID!" (
+    set /a RISK_COUNT+=1
+    set "RISK_TXT_!RISK_COUNT!=This entry is the current default boot OS ({default})"
+)
+if /i "!CBR_ID!"=="!BOOTMGR_ID!" (
+    set /a RISK_COUNT+=1
+    set "RISK_TXT_!RISK_COUNT!=This entry is Windows Boot Manager ({bootmgr}); removing may prevent booting"
+)
+
+set "CHK_FW_RISK=0"
+if /i "!CBR_ACT!"=="DELETE" set "CHK_FW_RISK=1"
+if /i "!CBR_ACT!"=="HIDEFW" set "CHK_FW_RISK=1"
+if "!CHK_FW_RISK!"=="1" if "!IS_UEFI!"=="1" (
+    if !FW_COUNT! GTR 0 if /i "!FW_ID_1!"=="!CBR_ID!" (
+        set /a RISK_COUNT+=1
+        set "RISK_TXT_!RISK_COUNT!=This entry is currently #1 in motherboard UEFI firmware boot order"
+    )
+    if !CBR_EIX! GTR 0 (
+        for %%K in (!CBR_EIX!) do (
+            set "C_WEFI=!E_ISWINEFI_%%K!"
+            set "C_PTH=!E_PATH_%%K!"
+        )
+        if "!C_WEFI!"=="1" (
+            set /a RISK_COUNT+=1
+            set "RISK_TXT_!RISK_COUNT!=This entry points to a Windows UEFI bootloader (!C_PTH!)"
+        )
+    )
+    call :IsInList FW !FW_COUNT! "!CBR_ID!" IN_FW_R
+    if "!IN_FW_R!"=="1" (
+        set "REM_WINFW=0"
+        for /l %%I in (1,1,!FW_COUNT!) do (
+            set "FID_R=!FW_ID_%%I!"
+            if /i not "!FID_R!"=="!CBR_ID!" (
+                if /i "!FID_R!"=="!BOOTMGR_ID!" (
+                    set /a REM_WINFW+=1
+                ) else (
+                    call :FindEntryById "!FID_R!" FE_R
+                    if !FE_R! GTR 0 (
+                        for %%K in (!FE_R!) do set "FE_WE=!E_ISWINEFI_%%K!"
+                        if "!FE_WE!"=="1" set /a REM_WINFW+=1
+                    )
+                )
+            )
+        )
+        if !REM_WINFW! EQU 0 (
+            set /a RISK_COUNT+=1
+            set "RISK_TXT_!RISK_COUNT!=No valid Windows Boot Manager entry will remain in UEFI boot order"
+        )
+    )
+)
+
+set "CHK_MENU_RISK=0"
+if /i "!CBR_ACT!"=="DELETE" set "CHK_MENU_RISK=1"
+if /i "!CBR_ACT!"=="HIDEMENU" set "CHK_MENU_RISK=1"
+if "!CHK_MENU_RISK!"=="1" (
+    call :IsInList MENU !MENU_COUNT! "!CBR_ID!" IN_MN_R
+    if "!IN_MN_R!"=="1" (
+        set "REM_OS=0"
+        for /l %%I in (1,1,!MENU_COUNT!) do (
+            set "MID_R=!MENU_ID_%%I!"
+            if /i not "!MID_R!"=="!CBR_ID!" (
+                call :FindEntryById "!MID_R!" ME_R
+                if !ME_R! GTR 0 (
+                    for %%K in (!ME_R!) do set "ME_OS=!E_ISOS_%%K!"
+                    if "!ME_OS!"=="1" set /a REM_OS+=1
+                )
+            )
+        )
+        if !REM_OS! EQU 0 (
+            set /a RISK_COUNT+=1
+            set "RISK_TXT_!RISK_COUNT!=No Windows OS loaders will remain in the Boot Menu"
+        )
+    )
+)
+exit /b 0
+
+:ConfirmTripleDanger
+set "TD_ACT=%~1"
+set "TD_NAME=%~2"
+set "TD_ID=%~3"
+set "TD_ISFW=%~4"
+set "TRIPLE_OK=0"
+
+echo.
+echo ================================================================================
+echo  [CONFIRMATION 1 / 3] HIGH-RISK BOOT PATH WARNING
+echo ================================================================================
+echo  Action : !TD_ACT!
+echo  Target : !TD_NAME!
+echo  ID     : !TD_ID!
+echo.
+echo  Detected risks:
+for /l %%I in (1,1,!RISK_COUNT!) do echo    * !RISK_TXT_%%I!
+echo --------------------------------------------------------------------------------
+set "A1="
+set /p "A1= Do you want to continue? [Y/N]: "
+call :StripQuotes A1
+if /i not "!A1!"=="Y" (
+    call :LogLine "[Blocked 1/3] !TD_ACT! (!TD_ID!)"
+    exit /b 1
+)
+
+echo.
+echo ================================================================================
+echo  [CONFIRMATION 2 / 3] CONFIRM CONSEQUENCES
+echo ================================================================================
+echo  If you remove your only valid boot path, your PC will NOT boot into Windows^^!
+if "!TD_ISFW!"=="1" (
+    echo  NOTE: Motherboard NVRAM entries/order CANNOT be restored from BCD backups.
+) else (
+    echo  An automatic BCD backup will be attempted before execution.
+)
+echo --------------------------------------------------------------------------------
+set "A2="
+set /p "A2= Are you sure you have backups or another valid boot path? [Y/N]: "
+call :StripQuotes A2
+if /i not "!A2!"=="Y" (
+    call :LogLine "[Blocked 2/3] !TD_ACT! (!TD_ID!)"
+    exit /b 1
+)
+
+echo.
+echo ================================================================================
+echo  [FINAL CONFIRMATION 3 / 3] TYPE 'YES' TO UNLOCK EXECUTION
+echo ================================================================================
+set "A3="
+set /p "A3= Type YES in full to execute (anything else cancels): "
+call :StripQuotes A3
+if /i not "!A3!"=="YES" (
+    call :LogLine "[Blocked 3/3] !TD_ACT! (!TD_ID!)"
+    exit /b 1
+)
+
+set "TRIPLE_OK=1"
+call :LogLine "[Approved 3/3] !TD_ACT! (!TD_ID!)"
+exit /b 0
+
+:ConfirmBitLockerRisk
+set "BL_ACT=%~1"
+set "BL_OK=1"
+if not "!BITLOCKER_ON!"=="1" exit /b 0
+set "BL_OK=0"
+echo.
+echo  [BITLOCKER WARNING] BitLocker is ACTIVE or LOCKED (!BL_DETAIL!).
+echo  Performing [!BL_ACT!] may require your 48-digit recovery key on next boot.
+set "BL_ANS="
+set /p "BL_ANS= Confirm you have your 48-digit BitLocker recovery key and continue? [Y/N]: "
+call :StripQuotes BL_ANS
+if /i "!BL_ANS!"=="Y" set "BL_OK=1"
+exit /b 0
+
+:GetTimestampStamp
+set "GTS_D="
+set "RAW_D=%DATE%"
+set "GTS_I=0"
+:GtsDateLoop
+set "GTS_C=!RAW_D:~%GTS_I%,1!"
+if defined GTS_C (
+    for %%N in (0 1 2 3 4 5 6 7 8 9) do (
+        if "!GTS_C!"=="%%N" set "GTS_D=!GTS_D!%%N"
+    )
+    set /a GTS_I+=1
+    if !GTS_I! LSS 32 goto :GtsDateLoop
+)
+if not defined GTS_D set "GTS_D=00000000"
+set "GTS_T=!TIME:~0,2!!TIME:~3,2!!TIME:~6,2!"
+set "GTS_T=!GTS_T: =0!"
+set "%~1=!GTS_D!_!GTS_T!_!RANDOM!"
+exit /b 0
+
+:AutoBackup
+set "BAK_OK=0"
+if "!NVRAM_ONLY!"=="1" exit /b 0
+if not exist "!BACKUP_DIR!" mkdir "!BACKUP_DIR!" >nul 2>&1
+call :GetTimestampStamp TS_B
+if "!IS_OFFLINE!"=="1" (
+    if not defined STORE_PATH exit /b 1
+    if not exist "!STORE_PATH!" exit /b 1
+    set "BF=!BACKUP_DIR!\bcd_offline_!TS_B!.bcd"
+    copy /y "!STORE_PATH!" "!BF!" >nul 2>&1
+    if not errorlevel 1 if exist "!BF!" (
+        set "BAK_OK=1"
+        call :LogLine "[AutoBackup] Offline BCD saved: !BF!"
+        call :PruneOldFiles "!BACKUP_DIR!" "bcd_offline_*.bcd" 15
+    )
+    exit /b 0
+)
+set "BF=!BACKUP_DIR!\bcd_auto_!TS_B!.bcd"
+"!BCDEDIT!" /export "!BF!" >nul 2>&1
+if not errorlevel 1 if exist "!BF!" (
+    set "BAK_OK=1"
+    call :LogLine "[AutoBackup] Live BCD saved: !BF!"
+    call :PruneOldFiles "!BACKUP_DIR!" "bcd_auto_*.bcd" 15
+) else (
+    if exist "!BF!" del /f /q "!BF!" >nul 2>&1
+    call :LogLine "[AutoBackup] Live export failed."
+)
+exit /b 0
+
+:SnapshotFw
+if not "!IS_UEFI!"=="1" exit /b 0
+if not exist "!BACKUP_DIR!" mkdir "!BACKUP_DIR!" >nul 2>&1
+call :GetTimestampStamp TS_F
+set "SF=!BACKUP_DIR!\fw_state_!TS_F!.txt"
+"!BCDEDIT!" /enum firmware /v >"!SF!" 2>&1
+if not errorlevel 1 (
+    call :LogLine "[AutoBackup] UEFI NVRAM text snapshot saved: !SF!"
+    call :PruneOldFiles "!BACKUP_DIR!" "fw_state_*.txt" 15
+)
+exit /b 0
+
+:PruneOldFiles
+set "PR_DIR=%~1"
+set "PR_PAT=%~2"
+set "PR_KEEP=%~3"
+set "PR_CNT=0"
+for /f usebackq^ delims^=^ eol^= %%F in (`dir /a-d /b /o-d "!PR_DIR!\!PR_PAT!" 2^>nul`) do (
+    set /a PR_CNT+=1
+    if !PR_CNT! GTR !PR_KEEP! (
+        del /f /q "!PR_DIR!\%%F" >nul 2>&1
+    )
+)
+exit /b 0
+
+:CheckDefaultWarnings
+set "CD_ID=%~1"
+set "CD_NAME=%~2"
+set "%~3=1"
+call :FindEntryById "!CD_ID!" CD_EIX
+if !CD_EIX! GTR 0 (
+    for %%K in (!CD_EIX!) do (
+        set "CD_DG=!E_DIAG_%%K!"
+        set "CD_OS=!E_ISOS_%%K!"
+    )
+    if /i not "!CD_DG!"=="OK" (
+        set "WD_ANS="
+        set /p "WD_ANS= [WARN] [!CD_NAME!] has status [!CD_DG!]. Set as default anyway? [Y/N]: "
+        call :StripQuotes WD_ANS
+        if /i not "!WD_ANS!"=="Y" (
+            set "%~3=0"
+            exit /b 1
+        )
+    ) else if not "!CD_OS!"=="1" (
+        set "NO_ANS="
+        set /p "NO_ANS= [NOTE] [!CD_NAME!] is not a standard Windows OS loader. Set as default? [Y/N]: "
+        call :StripQuotes NO_ANS
+        if /i not "!NO_ANS!"=="Y" (
+            set "%~3=0"
+            exit /b 1
+        )
+    )
+)
+if "!TIMEOUT_INF!"=="0" if "!TIMEOUT_SEC!"=="0" (
+    set "WARN_T0=0"
+    if "!IS_OFFLINE!"=="1" set "WARN_T0=1"
+    if "!IS_OFFLINE!"=="0" if defined CURRENT_ID if /i not "!CD_ID!"=="!CURRENT_ID!" set "WARN_T0=1"
+    if "!WARN_T0!"=="1" (
+        set "Z0_ANS="
+        set /p "Z0_ANS= [WARN] Timeout is 0 sec^^! Boot menu will be skipped on next boot^^! Continue? [Y/N]: "
+        call :StripQuotes Z0_ANS
+        if /i not "!Z0_ANS!"=="Y" (
+            set "%~3=0"
+            exit /b 1
+        )
+    )
+)
+exit /b 0
+
+rem ============================================================================
+rem  SHARED LIST, REORDER, RENAME & DISKPART HELPERS
+rem ============================================================================
+:PageFile
+set "PF_TGT=%~1"
+if not exist "!PF_TGT!" exit /b 0
+if exist "!MORECOM!" (
+    "!MORECOM!" < "!PF_TGT!"
+) else (
+    type "!PF_TGT!"
+)
+exit /b 0
+
+:PromptSelectFromList
+set "PSL_KIND=%~1"
+set "PSL_MAX=%~2"
+set "%~3="
+set "%~4="
+if !PSL_MAX! EQU 0 (
+    echo [INFO] List is empty.
+    pause
+    exit /b 1
+)
+set "PSL_IN="
+set /p "PSL_IN= Select entry number [1-!PSL_MAX!] (blank=cancel): "
+call :StripQuotes PSL_IN
+if "!PSL_IN!"=="" exit /b 1
+call :ValidateIndex "!PSL_IN!" !PSL_MAX! PSL_IDX
+if not defined PSL_IDX (
+    echo [ERROR] Invalid selection.
+    pause
+    exit /b 1
+)
+if /i "!PSL_KIND!"=="MENU" (
+    for %%K in (!PSL_IDX!) do set "%~3=!MENU_ID_%%K!"
+    call :FindEntryById "!%~3!" FEI
+    if !FEI! GTR 0 (
+        for %%K in (!FEI!) do set "%~4=!E_DESC_%%K!"
+    ) else (
+        set "%~4=(Orphaned)"
+    )
+) else if /i "!PSL_KIND!"=="FW" (
+    for %%K in (!PSL_IDX!) do set "%~3=!FW_ID_%%K!"
+    call :FindEntryById "!%~3!" FEI
+    if !FEI! GTR 0 (
+        for %%K in (!FEI!) do set "%~4=!E_DESC_%%K!"
+    ) else (
+        set "%~4=(Orphaned)"
+    )
+) else if /i "!PSL_KIND!"=="ALL" (
+    for %%K in (!PSL_IDX!) do (
+        set "%~3=!ALL_ID_%%K!"
+        set "%~4=!ALL_NAME_%%K!"
+    )
+)
+exit /b 0
+
+:ShowRawById
+set "SR_ID=%~1"
+call :FindEntryById "!SR_ID!" SR_EIX
+echo.
+echo ================================================================================
+if !SR_EIX! GTR 0 if exist "!WORKDIR!\raw_!SR_EIX!.txt" (
+    call :PageFile "!WORKDIR!\raw_!SR_EIX!.txt"
+) else (
+    echo  Identifier: !SR_ID!
+    echo  ^(Definition not found in current BCD store - orphaned reference.^)
+)
+echo ================================================================================
+pause
+exit /b 0
+
+:DoRenameEntry
+set "RN_ID=%~1"
+set "RN_MODE=%~2"
+call :IsNonRenameableGuid "!RN_ID!" IS_NR
+if "!IS_NR!"=="1" (
+    echo [WARN] System settings containers cannot be renamed.
+    pause
+    exit /b 1
+)
+call :FindEntryById "!RN_ID!" RN_EIX
+if !RN_EIX! EQU 0 (
+    echo [WARN] Orphaned entries have no definition and cannot be renamed.
+    pause
+    exit /b 1
+)
+for %%K in (!RN_EIX!) do (
+    set "CUR_DESC=!E_DESC_%%K!"
+    set "IN_ST=!E_IN_STORE_%%K!"
+    set "IN_LFW=!E_IN_LIVEFW_%%K!"
+)
+set "USE_LIVE=0"
+if /i "!RN_MODE!"=="LIVEFW" (
+    set "USE_LIVE=1"
+) else if /i "!RN_MODE!"=="STORE" (
+    set "USE_LIVE=0"
+) else (
+    if "!IS_OFFLINE!"=="1" (
+        if not "!IN_ST!"=="1" if "!IN_LFW!"=="1" set "USE_LIVE=1"
+    )
+)
+
+set "RN_FW=0"
+if "!USE_LIVE!"=="1" set "RN_FW=1"
+if "!IN_LFW!"=="1" set "RN_FW=1"
+call :IsInList FW !FW_COUNT! "!RN_ID!" IN_FW_RN
+if "!IN_FW_RN!"=="1" set "RN_FW=1"
+
+echo.
+echo  Current Name : !CUR_DESC!
+set "NEW_DESC="
+set /p "NEW_DESC= Enter new display name (blank=cancel): "
+if not defined NEW_DESC exit /b 0
+call :SanitizeName NEW_DESC SAFE_DESC
+if not "!SAN_OK!"=="1" (
+    pause
+    exit /b 1
+)
+if "!RN_FW!"=="1" (
+    call :CheckAsciiOnly "!SAFE_DESC!" ASC_OK
+    if not "!ASC_OK!"=="1" (
+        set "ASC_ANS="
+        set /p "ASC_ANS= [WARN] Non-ASCII characters may show as boxes in UEFI BIOS. Continue? [Y/N]: "
+        call :StripQuotes ASC_ANS
+        if /i not "!ASC_ANS!"=="Y" exit /b 0
+    )
+)
+if "!USE_LIVE!"=="1" (
+    call :RunBcdLive /set !RN_ID! description "!SAFE_DESC!"
+) else (
+    call :RunBcd /set !RN_ID! description "!SAFE_DESC!"
+)
+if "!LAST_RC!"=="0" (
+    echo [OK] Renamed to "!SAFE_DESC!".
+    call :LoadBcdData
+) else (
+    echo [ERROR] Rename failed:
+    type "!CMD_OUT!"
+)
+pause
+exit /b 0
+
+:ApplyCustomSequenceOrder
+set "ACS_KIND=%~1"
+set "ACS_MAX=%~2"
+set "ACS_STR=%~3"
+
+for /l %%I in (1,1,!ACS_MAX!) do set "SEEN_%%I=0"
+set "TOK_CNT=0"
+set "NEW_ORD_IDS="
+
+for %%T in (!ACS_STR!) do (
+    call :ValidateIndex "%%T" !ACS_MAX! V_T
+    if not defined V_T (
+        echo [ERROR] Invalid item number "%%T" (must be 1-!ACS_MAX!).
+        pause
+        exit /b 1
+    )
+    for %%K in (!V_T!) do set "ALREADY=!SEEN_%%K!"
+    if "!ALREADY!"=="1" (
+        echo [ERROR] Duplicate number "!V_T!" in sequence. Every entry must appear once.
+        pause
+        exit /b 1
+    )
+    set "SEEN_!V_T!=1"
+    set /a TOK_CNT+=1
+    if /i "!ACS_KIND!"=="MENU" (
+        for %%K in (!V_T!) do set "ADD_ID=!MENU_ID_%%K!"
+    ) else (
+        for %%K in (!V_T!) do set "ADD_ID=!FW_ID_%%K!"
+    )
+    set "NEW_ORD_IDS=!NEW_ORD_IDS! !ADD_ID!"
+)
+
+if !TOK_CNT! NEQ !ACS_MAX! (
+    echo [ERROR] You entered !TOK_CNT! item(s), but the list has !ACS_MAX! item(s).
+    echo         Include all numbers 1 through !ACS_MAX! to avoid dropping entries.
+    pause
+    exit /b 1
+)
+
+call :CommitSequenceOrder "!ACS_KIND!" "!NEW_ORD_IDS!"
+exit /b 0
+
+:SingleMoveReorder
+set "SMR_KIND=%~1"
+set "SMR_MAX=%~2"
+call :PromptSelectFromList "!SMR_KIND!" !SMR_MAX! M_ID M_NAME
+if not defined M_ID exit /b 1
+echo   [1] Move to Top (#1)   [2] Move Up   [3] Move Down   [4] Move to Bottom
+set "MV_DIR="
+set /p "MV_DIR= Select direction [1-4]: "
+call :StripQuotes MV_DIR
+if not "!MV_DIR!"=="1" if not "!MV_DIR!"=="2" if not "!MV_DIR!"=="3" if not "!MV_DIR!"=="4" exit /b 1
+
+set "CUR_POS="
+for /l %%I in (1,1,!SMR_MAX!) do (
+    if /i "!SMR_KIND!"=="MENU" (
+        set "TMP_ARR_%%I=!MENU_ID_%%I!"
+    ) else (
+        set "TMP_ARR_%%I=!FW_ID_%%I!"
+    )
+    if /i "!TMP_ARR_%%I!"=="!M_ID!" set "CUR_POS=%%I"
+)
+if not defined CUR_POS exit /b 1
+
+if "!MV_DIR!"=="1" (
+    if !CUR_POS! EQU 1 (
+        echo [INFO] Entry is already at the top (#1).
+        pause
+        exit /b 0
+    )
+    set "NEW_ORD_IDS=!M_ID!"
+    for /l %%I in (1,1,!SMR_MAX!) do (
+        if %%I NEQ !CUR_POS! set "NEW_ORD_IDS=!NEW_ORD_IDS! !TMP_ARR_%%I!"
+    )
+) else if "!MV_DIR!"=="4" (
+    if !CUR_POS! EQU !SMR_MAX! (
+        echo [INFO] Entry is already at the bottom.
+        pause
+        exit /b 0
+    )
+    set "NEW_ORD_IDS="
+    for /l %%I in (1,1,!SMR_MAX!) do (
+        if %%I NEQ !CUR_POS! set "NEW_ORD_IDS=!NEW_ORD_IDS! !TMP_ARR_%%I!"
+    )
+    set "NEW_ORD_IDS=!NEW_ORD_IDS! !M_ID!"
+) else if "!MV_DIR!"=="2" (
+    if !CUR_POS! EQU 1 (
+        echo [INFO] Entry is already at the top (#1).
+        pause
+        exit /b 0
+    )
+    set /a PREV_POS=!CUR_POS!-1
+    for %%K in (!PREV_POS!) do set "SWP=!TMP_ARR_%%K!"
+    set "TMP_ARR_!PREV_POS!=!M_ID!"
+    set "TMP_ARR_!CUR_POS!=!SWP!"
+    set "NEW_ORD_IDS="
+    for /l %%I in (1,1,!SMR_MAX!) do set "NEW_ORD_IDS=!NEW_ORD_IDS! !TMP_ARR_%%I!"
+) else if "!MV_DIR!"=="3" (
+    if !CUR_POS! EQU !SMR_MAX! (
+        echo [INFO] Entry is already at the bottom.
+        pause
+        exit /b 0
+    )
+    set /a NEXT_POS=!CUR_POS!+1
+    for %%K in (!NEXT_POS!) do set "SWP=!TMP_ARR_%%K!"
+    set "TMP_ARR_!NEXT_POS!=!M_ID!"
+    set "TMP_ARR_!CUR_POS!=!SWP!"
+    set "NEW_ORD_IDS="
+    for /l %%I in (1,1,!SMR_MAX!) do set "NEW_ORD_IDS=!NEW_ORD_IDS! !TMP_ARR_%%I!"
+)
+
+call :CommitSequenceOrder "!SMR_KIND!" "!NEW_ORD_IDS!"
+exit /b 0
+
+:CommitSequenceOrder
+set "CSO_KIND=%~1"
+set "CSO_IDS=%~2"
+
+rem Check for orphaned GUIDs in order list and offer to skip them before writing
+set "CSO_ORP_CNT=0"
+set "CSO_CLEAN_IDS="
+set "CSO_KEEP_CNT=0"
+for %%G in (!CSO_IDS!) do (
+    call :FindEntryById "%%G" C_FEI
+    if !C_FEI! EQU 0 (
+        set /a CSO_ORP_CNT+=1
+    ) else (
+        set "CSO_CLEAN_IDS=!CSO_CLEAN_IDS! %%G"
+        set /a CSO_KEEP_CNT+=1
+    )
+)
+if !CSO_ORP_CNT! GTR 0 (
+    set "CL_ANS="
+    set /p "CL_ANS= [WARN] Order contains !CSO_ORP_CNT! orphaned GUID(s) which may cause write failure. Skip them? [Y/N]: "
+    call :StripQuotes CL_ANS
+    if /i "!CL_ANS!"=="Y" (
+        if !CSO_KEEP_CNT! EQU 0 (
+            echo [WARN] All items in the order list are orphaned. Apply cancelled.
+            pause
+            exit /b 1
+        )
+        set "CSO_IDS=!CSO_CLEAN_IDS!"
+    )
+)
+
+set "FIRST_NEW="
+for %%G in (!CSO_IDS!) do (
+    if not defined FIRST_NEW set "FIRST_NEW=%%G"
+)
+
+if /i "!CSO_KIND!"=="MENU" (
+    call :RunBcd /displayorder !CSO_IDS!
+    if "!LAST_RC!"=="0" (
+        echo [OK] Boot Menu order updated.
+        call :LoadBcdData
+        if defined FIRST_NEW if /i not "!FIRST_NEW!"=="!DEFAULT_ID!" (
+            call :FindEntryById "!FIRST_NEW!" F1_EIX
+            if !F1_EIX! GTR 0 (
+                for %%K in (!F1_EIX!) do (
+                    set "F1_OS=!E_ISOS_%%K!"
+                    set "F1_NM=!E_DESC_%%K!"
+                )
+                if "!F1_OS!"=="1" (
+                    set "SD_ANS="
+                    set /p "SD_ANS= Set new #1 [!F1_NM!] as default boot OS too? [Y/N]: "
+                    call :StripQuotes SD_ANS
+                    if /i "!SD_ANS!"=="Y" (
+                        call :RunBcd /default !FIRST_NEW!
+                        call :LoadBcdData
+                    )
+                )
+            )
+        )
+    ) else (
+        echo [ERROR] Failed to update Boot Menu order:
+        type "!CMD_OUT!"
+    )
+    pause
+    exit /b 0
+)
+
+set "IS_WIN_1ST=0"
+if /i "!FIRST_NEW!"=="!BOOTMGR_ID!" set "IS_WIN_1ST=1"
+call :FindEntryById "!FIRST_NEW!" FW1_EIX
+if !FW1_EIX! GTR 0 (
+    for %%K in (!FW1_EIX!) do (
+        set "FW1_WE=!E_ISWINEFI_%%K!"
+        set "FW1_NM=!E_DESC_%%K!"
+    )
+    if "!FW1_WE!"=="1" set "IS_WIN_1ST=1"
+) else (
+    set "FW1_NM=!FIRST_NEW!"
+)
+if "!IS_WIN_1ST!"=="0" (
+    set "NW_ANS="
+    set /p "NW_ANS= [WARN] New UEFI #1 is [!FW1_NM!], not Windows Boot Manager. Apply? [Y/N]: "
+    call :StripQuotes NW_ANS
+    if /i not "!NW_ANS!"=="Y" exit /b 1
+)
+call :ConfirmBitLockerRisk "Modify motherboard UEFI boot order"
+if not "!BL_OK!"=="1" exit /b 1
+if "!NVRAM_ONLY!"=="0" call :AutoBackup
+call :SnapshotFw
+call :RunBcdLive /set {fwbootmgr} displayorder !CSO_IDS!
+if "!LAST_RC!"=="0" (
+    echo [OK] UEFI firmware boot order updated.
+    call :LoadBcdData
+) else (
+    echo [ERROR] Failed to update UEFI order:
+    type "!CMD_OUT!"
+)
+pause
+exit /b 0
+
+rem ============================================================================
+rem  DISKPART FIXED-COLUMN PARSER (WITH FALLBACK) & ESP MOUNT / UNMOUNT ENGINE
+rem ============================================================================
+:ScanDiskpartVolumes
+for /l %%I in (1,1,40) do (
+    set "DPV_NUM_%%I="
+    set "DPV_LTR_%%I="
+    set "DPV_LBL_%%I="
+    set "DPV_FS_%%I="
+)
+set "DPV_COUNT=0"
+set "DP_COL_READY=0"
+set "DP_OFF1=0"
+set "DP_LEN1=0"
+set "DP_OFF2=0"
+set "DP_LEN2=0"
+set "DP_OFF3=0"
+set "DP_LEN3=0"
+set "DP_OFF4=0"
+set "DP_LEN4=0"
+if not exist "!DISKPART!" exit /b 1
+(
+    echo list volume
+) >"!WORKDIR!\dp_vlist.txt"
+"!DISKPART!" /s "!WORKDIR!\dp_vlist.txt" >"!WORKDIR!\dp_vout.txt" 2>&1
+for /f usebackq^ delims^=^ eol^= %%L in ("!WORKDIR!\dp_vout.txt") do (
+    set "DP_LN=%%L"
+    call :ParseDiskpartVolLine
+)
+exit /b 0
+
+:ParseDiskpartVolLine
+if not defined DP_LN exit /b 0
+if !DPV_COUNT! GEQ 40 exit /b 0
+
+if "!DP_COL_READY!"=="0" if not "!DP_LN!"=="!DP_LN:----------=!" (
+    call :ParseDiskpartDivider DP_LN
+    exit /b 0
+)
+
+if not "!DP_COL_READY!"=="1" exit /b 0
+
+set "C_VOL=!DP_LN:~%DP_OFF1%,%DP_LEN1%!"
+set "C_LTR=!DP_LN:~%DP_OFF2%,%DP_LEN2%!"
+set "C_LBL=!DP_LN:~%DP_OFF3%,%DP_LEN3%!"
+set "C_FS=!DP_LN:~%DP_OFF4%,%DP_LEN4%!"
+
+set "PV_NUM="
+for /f "tokens=1,2" %%A in ("!C_VOL!") do set "PV_NUM=%%B"
+if not defined PV_NUM exit /b 0
+call :StripLeadingZeros PV_NUM
+call :IsAllDigits "!PV_NUM!" VN_DIG
+if not "!VN_DIG!"=="1" exit /b 0
+
+set "PV_FS="
+for /f "tokens=1" %%F in ("!C_FS!") do set "PV_FS=%%F"
+set "IS_FAT=0"
+if /i "!PV_FS!"=="FAT32" set "IS_FAT=1"
+if /i "!PV_FS!"=="FAT16" set "IS_FAT=1"
+if /i "!PV_FS!"=="FAT" set "IS_FAT=1"
+
+set "PV_LTR="
+set "PV_LBL="
+if "!IS_FAT!"=="1" (
+    for /f "tokens=1" %%D in ("!C_LTR!") do set "PV_LTR=%%D"
+    call :TrimSpaces C_LBL PV_LBL
+) else (
+    rem Fallback for CJK labels that shift fixed column offsets in localized Windows
+    set "LINE_HAS_FAT=0"
+    if /i not "!DP_LN!"=="!DP_LN: FAT32 =!" (
+        set "LINE_HAS_FAT=1"
+        set "PV_FS=FAT32"
+    ) else if /i not "!DP_LN!"=="!DP_LN: FAT16 =!" (
+        set "LINE_HAS_FAT=1"
+        set "PV_FS=FAT16"
+    ) else if /i not "!DP_LN!"=="!DP_LN: FAT =!" (
+        set "LINE_HAS_FAT=1"
+        set "PV_FS=FAT"
+    )
+    if "!LINE_HAS_FAT!"=="0" exit /b 0
+    for /f "tokens=1,2,3,4" %%A in ("!DP_LN!") do (
+        set "FB_T3=%%C"
+        set "FB_T4=%%D"
+    )
+    if defined FB_T3 (
+        if "!FB_T3:~1,1!"=="" (
+            set "PV_LTR=!FB_T3!"
+            if /i not "!FB_T4!"=="!PV_FS!" set "PV_LBL=!FB_T4!"
+        ) else if /i not "!FB_T3!"=="!PV_FS!" (
+            set "PV_LBL=!FB_T3!"
+        )
+    )
+)
+
+if defined PV_LTR (
+    if not "!PV_LTR:~1,1!"=="" set "PV_LTR="
+    if /i "!PV_LTR!"=="X" exit /b 0
+)
+if defined PV_LBL (
+    set "PV_LBL=!PV_LBL:"=!"
+    set "PV_LBL=!PV_LBL:%%=!"
+)
+
+set /a DPV_COUNT+=1
+set "DPV_NUM_!DPV_COUNT!=!PV_NUM!"
+set "DPV_LTR_!DPV_COUNT!=!PV_LTR!"
+set "DPV_LBL_!DPV_COUNT!=!PV_LBL!"
+set "DPV_FS_!DPV_COUNT!=!PV_FS!"
+exit /b 0
+
+:ParseDiskpartDivider
+set "DIV_S=!%~1!"
+set "GRP=0"
+set "IN_D=0"
+set "CUR_ST=0"
+set "CUR_LN=0"
+for /l %%P in (0,1,95) do (
+    set "CH=!DIV_S:~%%P,1!"
+    if "!CH!"=="-" (
+        if "!IN_D!"=="0" (
+            set "IN_D=1"
+            set /a GRP+=1
+            set "CUR_ST=%%P"
+            set "CUR_LN=1"
+        ) else (
+            set /a CUR_LN+=1
+        )
+    ) else (
+        if "!IN_D!"=="1" (
+            set "IN_D=0"
+            if !GRP! EQU 1 (
+                set "DP_OFF1=!CUR_ST!"
+                set "DP_LEN1=!CUR_LN!"
+            ) else if !GRP! EQU 2 (
+                set "DP_OFF2=!CUR_ST!"
+                set "DP_LEN2=!CUR_LN!"
+            ) else if !GRP! EQU 3 (
+                set "DP_OFF3=!CUR_ST!"
+                set "DP_LEN3=!CUR_LN!"
+            ) else if !GRP! EQU 4 (
+                set "DP_OFF4=!CUR_ST!"
+                set "DP_LEN4=!CUR_LN!"
+                set "DP_COL_READY=1"
+            )
+        )
+    )
+)
+exit /b 0
+
+:TempMountVolume
+set "TM_VOL=%~1"
+set "%~2="
+set "TMP_MNT_OK=0"
+if not exist "!DISKPART!" (
+    echo [ERROR] diskpart.exe not found.
+    exit /b 1
+)
+for %%L in (V W Y Z U T S R Q P) do (
+    if "!TMP_MNT_OK!"=="0" (
+        call :IsDriveLetterFree %%L L_FREE
+        if "!L_FREE!"=="1" (
+            (
+                echo select volume !TM_VOL!
+                echo assign letter=%%L
+            ) >"!WORKDIR!\dp_tmpmnt.txt"
+            "!DISKPART!" /s "!WORKDIR!\dp_tmpmnt.txt" >"!CMD_OUT!" 2>&1
+            if not errorlevel 1 (
+                for /l %%W in (1,1,3) do (
+                    if not exist "%%L:\" ping -n 2 127.0.0.1 >nul
+                )
+                if exist "%%L:\" (
+                    set "TMP_MNT_ACTIVE=1"
+                    set "TMP_MNT_VOL=!TM_VOL!"
+                    set "TMP_MNT_LTR=%%L"
+                    set "%~2=%%L:"
+                    set "TMP_MNT_OK=1"
+                    call :LogLine "[TempMount] Mounted Volume !TM_VOL! as %%L:"
+                ) else (
+                    (
+                        echo select volume !TM_VOL!
+                        echo remove letter=%%L
+                    ) >"!WORKDIR!\dp_tmpunm.txt"
+                    "!DISKPART!" /s "!WORKDIR!\dp_tmpunm.txt" >nul 2>&1
+                )
+            )
+        )
+    )
+)
+if not "!TMP_MNT_OK!"=="1" (
+    echo [ERROR] Failed to assign a temporary drive letter to Volume !TM_VOL!.
+    exit /b 1
+)
+exit /b 0
+
+:TempUnmountVolume
+if not "!TMP_MNT_ACTIVE!"=="1" exit /b 0
+if defined TMP_MNT_VOL if defined TMP_MNT_LTR (
+    (
+        echo select volume !TMP_MNT_VOL!
+        echo remove letter=!TMP_MNT_LTR!
+    ) >"!WORKDIR!\dp_tmpunm.txt"
+    "!DISKPART!" /s "!WORKDIR!\dp_tmpunm.txt" >nul 2>&1
+    call :LogLine "[TempMount] Unmounted Volume !TMP_MNT_VOL! (letter !TMP_MNT_LTR!:)"
+)
+set "TMP_MNT_ACTIVE=0"
+set "TMP_MNT_VOL="
+set "TMP_MNT_LTR="
+exit /b 0
+
+:MountSessionEsp
+set "SM_VOL=%~1"
+set "%~2="
+set "SESS_MNT_OK=0"
+for %%L in (S T U V W Y Z R Q P) do (
+    if "!SESS_MNT_OK!"=="0" (
+        call :IsDriveLetterFree %%L L_FREE
+        if "!L_FREE!"=="1" (
+            (
+                echo select volume !SM_VOL!
+                echo assign letter=%%L
+            ) >"!WORKDIR!\dp_sessmnt.txt"
+            "!DISKPART!" /s "!WORKDIR!\dp_sessmnt.txt" >"!CMD_OUT!" 2>&1
+            if not errorlevel 1 (
+                for /l %%W in (1,1,3) do (
+                    if not exist "%%L:\" ping -n 2 127.0.0.1 >nul
+                )
+                if exist "%%L:\" (
+                    set "AUTO_MOUNT_LIST=!AUTO_MOUNT_LIST! !SM_VOL!:%%L"
+                    set "%~2=%%L:"
+                    set "SESS_MNT_OK=1"
+                    call :LogLine "[ESP] Session-mounted Volume !SM_VOL! as %%L:"
+                ) else (
+                    (
+                        echo select volume !SM_VOL!
+                        echo remove letter=%%L
+                    ) >"!WORKDIR!\dp_sessunm.txt"
+                    "!DISKPART!" /s "!WORKDIR!\dp_sessunm.txt" >nul 2>&1
+                )
+            )
+        )
+    )
+)
+if not "!SESS_MNT_OK!"=="1" (
+    echo [ERROR] Could not mount Volume !SM_VOL!.
+    exit /b 1
+)
+exit /b 0
+
+:SilentUnmountAllEsp
+if not defined AUTO_MOUNT_LIST exit /b 0
+for %%P in (!AUTO_MOUNT_LIST!) do (
+    for /f "tokens=1,2 delims=:" %%V in ("%%P") do (
+        (
+            echo select volume %%V
+            echo remove letter=%%W
+        ) >"!WORKDIR!\dp_unm_all.txt"
+        "!DISKPART!" /s "!WORKDIR!\dp_unm_all.txt" >nul 2>&1
+        call :LogLine "[Cleanup] Unmounted session ESP Volume %%V (%%W:)"
+    )
+)
+set "AUTO_MOUNT_LIST="
+exit /b 0
+
+:IsDriveLetterFree
+set "IDLF_L=%~1"
+set "%~2=1"
+if exist "!IDLF_L!:\" (
+    set "%~2=0"
+    exit /b 0
+)
+if exist "!MOUNTVOL!" (
+    "!MOUNTVOL!" !IDLF_L!:\ /L >nul 2>&1
+    if not errorlevel 1 (
+        set "%~2=0"
+        exit /b 0
+    )
+)
+exit /b 0
+
+rem ============================================================================
+rem  BANG-SAFE EFI FILE SCANNER, INPUT VALIDATION & STRING UTILITIES
+rem ============================================================================
+:ScanEfiFilesOnDrive
+set "SEF_DRV=%~1"
+set "EFI_LIST_FILE=!WORKDIR!\efi_items.txt"
+set "EFI_MORE_FLAG=!WORKDIR!\efi_more.flg"
+set "EFI_SKIP_FLAG=!WORKDIR!\efi_skip.flg"
+if exist "!EFI_LIST_FILE!" del /f /q "!EFI_LIST_FILE!" >nul 2>&1
+if exist "!EFI_MORE_FLAG!" del /f /q "!EFI_MORE_FLAG!" >nul 2>&1
+if exist "!EFI_SKIP_FLAG!" del /f /q "!EFI_SKIP_FLAG!" >nul 2>&1
+set "EFI_CNT=0"
+set "EFI_MORE=0"
+setlocal DisableDelayedExpansion
+set "SC_CNT=0"
+set "SC_DRV=%SEF_DRV%"
+set "SC_OUT=%EFI_LIST_FILE%"
+set "SC_MFLG=%EFI_MORE_FLAG%"
+set "SC_SFLG=%EFI_SKIP_FLAG%"
+if exist "%SC_DRV%\EFI" (
+    for /f usebackq^ delims^=^ eol^= %%F in (`dir /a-d /s /b "%SC_DRV%\EFI\*.efi" 2^>nul`) do (
+        set "SC_P=%%F"
+        call :AppendEfiLine
+    )
+)
+for /f usebackq^ delims^=^ eol^= %%F in (`dir /a-d /b "%SC_DRV%\*.efi" 2^>nul`) do (
+    set "SC_P=%SC_DRV%\%%F"
+    call :AppendEfiLine
+)
+endlocal
+call :CountScannedEfiFile
+if exist "!EFI_SKIP_FLAG!" echo   [NOTE] Some .efi path(s) with special characters were skipped for safety.
+exit /b 0
+
+:ScanEfiFilesInDir
+set "SEF_DIR=%~1"
+set "EFI_LIST_FILE=!WORKDIR!\efi_items.txt"
+set "EFI_MORE_FLAG=!WORKDIR!\efi_more.flg"
+set "EFI_SKIP_FLAG=!WORKDIR!\efi_skip.flg"
+if exist "!EFI_LIST_FILE!" del /f /q "!EFI_LIST_FILE!" >nul 2>&1
+if exist "!EFI_MORE_FLAG!" del /f /q "!EFI_MORE_FLAG!" >nul 2>&1
+if exist "!EFI_SKIP_FLAG!" del /f /q "!EFI_SKIP_FLAG!" >nul 2>&1
+set "EFI_CNT=0"
+set "EFI_MORE=0"
+setlocal DisableDelayedExpansion
+set "SC_CNT=0"
+set "SC_DIR=%SEF_DIR%"
+set "SC_OUT=%EFI_LIST_FILE%"
+set "SC_MFLG=%EFI_MORE_FLAG%"
+set "SC_SFLG=%EFI_SKIP_FLAG%"
+if exist "%SC_DIR%" (
+    for /f usebackq^ delims^=^ eol^= %%F in (`dir /a-d /b "%SC_DIR%\*.efi" 2^>nul`) do (
+        set "SC_P=%SC_DIR%\%%F"
+        call :AppendEfiLine
+    )
+)
+endlocal
+call :CountScannedEfiFile
+if exist "!EFI_SKIP_FLAG!" echo   [NOTE] Some .efi path(s) with special characters were skipped for safety.
+exit /b 0
+
+:AppendEfiLine
+set "SC_BAD=0"
+if not "%SC_P%"=="%SC_P:!=%" set "SC_BAD=1"
+if not "%SC_P%"=="%SC_P:&=%" set "SC_BAD=1"
+if not "%SC_P%"=="%SC_P:^=%" set "SC_BAD=1"
+if not "%SC_P%"=="%SC_P:|=%" set "SC_BAD=1"
+if "%SC_BAD%"=="1" (
+    >"%SC_SFLG%" echo 1
+    exit /b 0
+)
+if %SC_CNT% GEQ 50 (
+    >"%SC_MFLG%" echo 1
+    exit /b 0
+)
+set /a SC_CNT+=1
+>>"%SC_OUT%" echo(%SC_P:~2%
+exit /b 0
+
+:CountScannedEfiFile
+set "EFI_CNT=0"
+set "EFI_MORE=0"
+if not exist "!EFI_LIST_FILE!" exit /b 0
+for /f usebackq^ delims^=^ eol^= %%L in ("!EFI_LIST_FILE!") do (
+    set /a EFI_CNT+=1
+)
+if exist "!EFI_MORE_FLAG!" set "EFI_MORE=1"
+exit /b 0
+
+:PrintScannedEfiList
+if not exist "!EFI_LIST_FILE!" exit /b 0
+setlocal DisableDelayedExpansion
+set "PE_N=0"
+for /f usebackq^ delims^=^ eol^= %%L in ("%EFI_LIST_FILE%") do (
+    set /a PE_N+=1
+    set "PE_LN=%%L"
+    call :PrintOneEfiLine
+)
+endlocal
+exit /b 0
+
+:PrintOneEfiLine
+echo   [%PE_N%] %PE_LN%
+exit /b 0
+
+:GetScannedEfiLine
+set "GSL_TGT=%~1"
+set "%~2="
+if not exist "!EFI_LIST_FILE!" exit /b 1
+set "GSL_N=0"
+for /f usebackq^ delims^=^ eol^= %%L in ("!EFI_LIST_FILE!") do (
+    set /a GSL_N+=1
+    if !GSL_N! EQU !GSL_TGT! (
+        set "%~2=%%L"
+        exit /b 0
+    )
+)
+exit /b 1
+
+:ValidateOutputFilePath
+rem %1=source variable NAME, %2=output flag var (1/0)
+set "VOF_VNAME=%~1"
+set "%~2=0"
+
+>"!WORKDIR!\vof_chk.txt" set !VOF_VNAME! 2>nul
+"!FINDSTR!" /b /i /c:"!VOF_VNAME!=" "!WORKDIR!\vof_chk.txt" >"!WORKDIR!\vof_exact.txt" 2>nul
+"!FINDSTR!" /c:"^!" "!WORKDIR!\vof_exact.txt" >nul 2>&1
+if not errorlevel 1 (
+    echo [ERROR] Output path cannot contain exclamation mark ^^!.
+    exit /b 1
+)
+
+call :StripQuotes !VOF_VNAME!
+set "VOF_IN=!%~1!"
+if not defined VOF_IN (
+    echo [ERROR] Output path cannot be empty.
+    exit /b 1
+)
+if not "!VOF_IN!"=="!VOF_IN:&=!" (
+    echo [ERROR] Output path cannot contain ^&.
+    exit /b 1
+)
+if not "!VOF_IN!"=="!VOF_IN:|=!" (
+    echo [ERROR] Output path cannot contain ^|.
+    exit /b 1
+)
+if not "!VOF_IN!"=="!VOF_IN:<=!" (
+    echo [ERROR] Output path cannot contain ^<.
+    exit /b 1
+)
+if not "!VOF_IN!"=="!VOF_IN:>=!" (
+    echo [ERROR] Output path cannot contain ^>.
+    exit /b 1
+)
+if not "!VOF_IN!"=="!VOF_IN:^=!" (
+    echo [ERROR] Output path cannot contain ^^.
+    exit /b 1
+)
+if not "!VOF_IN!"=="!VOF_IN:%%=!" (
+    echo [ERROR] Output path cannot contain %%.
+    exit /b 1
+)
+set "VOF_I=0"
+:VofWildLoop
+set "VOF_C=!VOF_IN:~%VOF_I%,1!"
+if defined VOF_C (
+    if "!VOF_C!"=="*" (
+        echo [ERROR] Output path cannot contain wildcard *.
+        exit /b 1
+    )
+    if "!VOF_C!"=="?" (
+        echo [ERROR] Output path cannot contain wildcard ?.
+        exit /b 1
+    )
+    set /a VOF_I+=1
+    if !VOF_I! LSS 240 goto :VofWildLoop
+)
+if exist "!VOF_IN!\*" (
+    echo [ERROR] Output path is an existing directory, not a file.
+    exit /b 1
+)
+for %%P in ("!VOF_IN!") do set "VOF_DIR=%%~dpP"
+if defined VOF_DIR if not exist "!VOF_DIR!" (
+    echo [ERROR] Parent directory does not exist: "!VOF_DIR!"
+    exit /b 1
+)
+if exist "!VOF_IN!" (
+    set "OW_ANS="
+    set /p "OW_ANS= File already exists [!VOF_IN!]. Overwrite? [Y/N]: "
+    call :StripQuotes OW_ANS
+    if /i not "!OW_ANS!"=="Y" exit /b 1
+)
+set "%~2=1"
+exit /b 0
+
+:ValidateEfiPath
+set "VP_VNAME=%~1"
+set "VP_DRV=%~2"
+set "%~3="
+set "VEFI_OK=0"
+
+>"!WORKDIR!\vp_chk.txt" set !VP_VNAME! 2>nul
+"!FINDSTR!" /b /i /c:"!VP_VNAME!=" "!WORKDIR!\vp_chk.txt" >"!WORKDIR!\vp_exact.txt" 2>nul
+"!FINDSTR!" /c:"^!" "!WORKDIR!\vp_exact.txt" >nul 2>&1
+if not errorlevel 1 (
+    echo [ERROR] Path contains forbidden exclamation mark ^^!.
+    exit /b 1
+)
+
+call :StripQuotes !VP_VNAME!
+set "VP_IN=!%~1!"
+if not defined VP_IN (
+    echo [ERROR] .efi path cannot be empty.
+    exit /b 1
+)
+
+set "VP_CHK=!VP_IN!"
+if not "!VP_CHK!"=="!VP_CHK:&=!" (
+    echo [ERROR] Path contains forbidden character ^&.
+    exit /b 1
+)
+if not "!VP_CHK!"=="!VP_CHK:|=!" (
+    echo [ERROR] Path contains forbidden pipe character.
+    exit /b 1
+)
+if not "!VP_CHK!"=="!VP_CHK:<=!" (
+    echo [ERROR] Path contains forbidden character ^<.
+    exit /b 1
+)
+if not "!VP_CHK!"=="!VP_CHK:>=!" (
+    echo [ERROR] Path contains forbidden character ^>.
+    exit /b 1
+)
+if not "!VP_CHK!"=="!VP_CHK:^=!" (
+    echo [ERROR] Path contains forbidden caret character.
+    exit /b 1
+)
+if not "!VP_CHK!"=="!VP_CHK:%%=!" (
+    echo [ERROR] Path contains forbidden percent character.
+    exit /b 1
+)
+set "VP_I=0"
+:VpWildLoop
+set "VP_C=!VP_CHK:~%VP_I%,1!"
+if defined VP_C (
+    if "!VP_C!"=="*" (
+        echo [ERROR] Path contains forbidden wildcard character *.
+        exit /b 1
+    )
+    if "!VP_C!"=="?" (
+        echo [ERROR] Path contains forbidden wildcard character ?.
+        exit /b 1
+    )
+    set /a VP_I+=1
+    if !VP_I! LSS 240 goto :VpWildLoop
+)
+if not "!VP_IN!"=="!VP_IN:..=!" (
+    echo [ERROR] Relative parent traversal (..) is not allowed.
+    exit /b 1
+)
+
+set "VP_IN=!VP_IN:/=\!"
+set "VP_IN=!VP_IN:\\=\!"
+set "VP_IN=!VP_IN:\\=\!"
+
+if "!VP_IN:~1,1!"==":" (
+    if /i "!VP_IN:~0,2!"=="!VP_DRV!" (
+        set "VP_IN=!VP_IN:~2!"
+    ) else (
+        echo [ERROR] Path specifies a different drive letter than !VP_DRV!.
+        exit /b 1
+    )
+)
+if not "!VP_IN!"=="!VP_IN::=!" (
+    echo [ERROR] Invalid colon in relative .efi path.
+    exit /b 1
+)
+if not "!VP_IN:~0,1!"=="\" set "VP_IN=\!VP_IN!"
+if /i not "!VP_IN:~-4!"==".efi" (
+    echo [ERROR] File path must end with .efi.
+    exit /b 1
+)
+if exist "!VP_DRV!!VP_IN!\*" (
+    echo [ERROR] Target path is a directory, not an .efi file.
+    exit /b 1
+)
+if not exist "!VP_DRV!!VP_IN!" (
+    echo [ERROR] File not found: "!VP_DRV!!VP_IN!"
+    exit /b 1
+)
+set "%~3=!VP_IN!"
+set "VEFI_OK=1"
+exit /b 0
+
+:SuggestEfiName
+set "SE_P=%~1"
+set "SE_OUT="
+if /i not "!SE_P!"=="!SE_P:ventoy=!" set "SE_OUT=Ventoy"
+if not defined SE_OUT if /i not "!SE_P!"=="!SE_P:refind=!" set "SE_OUT=rEFInd"
+if not defined SE_OUT if /i not "!SE_P!"=="!SE_P:opencore=!" set "SE_OUT=OpenCore"
+if not defined SE_OUT if /i not "!SE_P!"=="!SE_P:clover=!" set "SE_OUT=Clover"
+if not defined SE_OUT if /i not "!SE_P!"=="!SE_P:shell=!" set "SE_OUT=UEFI Shell"
+if not defined SE_OUT if /i not "!SE_P!"=="!SE_P:ubuntu=!" set "SE_OUT=Ubuntu"
+if not defined SE_OUT if /i not "!SE_P!"=="!SE_P:debian=!" set "SE_OUT=Debian"
+if not defined SE_OUT if /i not "!SE_P!"=="!SE_P:fedora=!" set "SE_OUT=Fedora"
+if not defined SE_OUT if /i not "!SE_P!"=="!SE_P:arch=!" set "SE_OUT=Arch Linux"
+if not defined SE_OUT if /i not "!SE_P!"=="!SE_P:grub=!" set "SE_OUT=GRUB"
+if not defined SE_OUT (
+    for %%F in ("!SE_P!") do set "SE_OUT=%%~nF"
+)
+if not defined SE_OUT set "SE_OUT=Custom UEFI"
+set "%~2=!SE_OUT!"
+exit /b 0
+
+:ExtractGuidFromCmdOut
+set "%~1="
+for /f usebackq^ delims^=^ eol^= %%L in ("!CMD_OUT!") do (
+    set "EGC_LN=%%L"
+    call :ExtractUuidOnlyFromText EGC_LN EGC_GOT
+    if defined EGC_GOT (
+        set "%~1=!EGC_GOT!"
+        exit /b 0
+    )
+)
+exit /b 1
+
+:ExtractUuidOnlyFromText
+set "EU_REST=!%~1!"
+set "%~2="
+if not defined EU_REST exit /b 0
+set "EU_REST=!EU_REST:"=!"
+set "EU_REST=!EU_REST:%%=!"
+:EuScanLoop
+if not defined EU_REST exit /b 0
+if "!EU_REST!"=="!EU_REST:{=!" exit /b 0
+if "!EU_REST!"=="!EU_REST:}=!" exit /b 0
+set "EU_AFTER=!EU_REST:*{=!"
+if "!EU_AFTER!"=="!EU_REST!" exit /b 0
+set "EU_CAND="
+for /f "tokens=1 delims=}" %%G in ("!EU_AFTER!") do set "EU_CAND={%%G}"
+if defined EU_CAND (
+    call :ValidateUuidOnly "!EU_CAND!" EU_VOK
+    if "!EU_VOK!"=="1" (
+        call :ToLower "!EU_CAND!" "%~2"
+        exit /b 0
+    )
+)
+set "EU_REST=!EU_AFTER!"
+goto :EuScanLoop
+
+:ExtractGuidFromText
+set "EGT_REST=!%~1!"
+set "%~2="
+if not defined EGT_REST exit /b 0
+set "EGT_REST=!EGT_REST:"=!"
+set "EGT_REST=!EGT_REST:%%=!"
+:EgtScanLoop
+if not defined EGT_REST exit /b 0
+if "!EGT_REST!"=="!EGT_REST:{=!" exit /b 0
+if "!EGT_REST!"=="!EGT_REST:}=!" exit /b 0
+set "EGT_AFTER=!EGT_REST:*{=!"
+if "!EGT_AFTER!"=="!EGT_REST!" exit /b 0
+set "EGT_CAND="
+for /f "tokens=1 delims=}" %%G in ("!EGT_AFTER!") do set "EGT_CAND={%%G}"
+if defined EGT_CAND (
+    call :ValidateGuid "!EGT_CAND!" EGT_VOK
+    if "!EGT_VOK!"=="1" (
+        call :ToLower "!EGT_CAND!" "%~2"
+        exit /b 0
+    )
+)
+set "EGT_REST=!EGT_AFTER!"
+goto :EgtScanLoop
+
+:ValidateUuidOnly
+set "VU_IN=%~1"
+set "%~2=0"
+if not defined VU_IN exit /b 1
+if not "!VU_IN:~0,1!"=="{" exit /b 1
+if not "!VU_IN:~37,1!"=="}" exit /b 1
+if not "!VU_IN:~38,1!"=="" exit /b 1
+if not "!VU_IN:~9,1!"=="-" exit /b 1
+if not "!VU_IN:~14,1!"=="-" exit /b 1
+if not "!VU_IN:~19,1!"=="-" exit /b 1
+if not "!VU_IN:~24,1!"=="-" exit /b 1
+set "HEX=!VU_IN:~1,8!!VU_IN:~10,4!!VU_IN:~15,4!!VU_IN:~20,4!!VU_IN:~25,12!"
+for %%H in (0 1 2 3 4 5 6 7 8 9 a b c d e f A B C D E F) do (
+    set "HEX=!HEX:%%H=!"
+)
+if not defined HEX set "%~2=1"
+exit /b 0
+
+:ValidateGuid
+set "VG_IN=%~1"
+set "%~2=0"
+if not defined VG_IN exit /b 1
+call :ValidateUuidOnly "!VG_IN!" IS_UU
+if "!IS_UU!"=="1" (
+    set "%~2=1"
+    exit /b 0
+)
+for %%A in ({bootmgr} {fwbootmgr} {current} {default} {memdiag} {globalsettings} {bootloadersettings} {resumeloadersettings} {dbgsettings} {emssettings} {badmemory} {hypervisorsettings} {ramdiskoptions}) do (
+    if /i "!VG_IN!"=="%%A" (
+        set "%~2=1"
+        exit /b 0
+    )
+)
+exit /b 0
+
+:SanitizeName
+rem %1=source variable NAME (not value, so ! is not eaten at call boundary), %2=output var
+set "SN_VNAME=%~1"
+set "%~2="
+set "SAN_OK=0"
+>"!WORKDIR!\san_chk.txt" set !SN_VNAME! 2>nul
+"!FINDSTR!" /b /i /c:"!SN_VNAME!=" "!WORKDIR!\san_chk.txt" >"!WORKDIR!\san_exact.txt" 2>nul
+"!FINDSTR!" /c:"^!" "!WORKDIR!\san_exact.txt" >nul 2>&1
+if not errorlevel 1 (
+    echo [ERROR] Name cannot contain exclamation mark ^^!.
+    exit /b 1
+)
+set "SN_IN=!%~1!"
+if not defined SN_IN (
+    echo [ERROR] Name cannot be empty.
+    exit /b 1
+)
+set "SN_A=!SN_IN:"=X!"
+set "SN_B=!SN_IN:"=Y!"
+if not "!SN_A!"=="!SN_B!" (
+    echo [ERROR] Name cannot contain double quotes.
+    exit /b 1
+)
+if not "!SN_IN!"=="!SN_IN:&=!" (
+    echo [ERROR] Name cannot contain ^&.
+    exit /b 1
+)
+if not "!SN_IN!"=="!SN_IN:|=!" (
+    echo [ERROR] Name cannot contain ^|.
+    exit /b 1
+)
+if not "!SN_IN!"=="!SN_IN:<=!" (
+    echo [ERROR] Name cannot contain ^<.
+    exit /b 1
+)
+if not "!SN_IN!"=="!SN_IN:>=!" (
+    echo [ERROR] Name cannot contain ^>.
+    exit /b 1
+)
+if not "!SN_IN!"=="!SN_IN:^=!" (
+    echo [ERROR] Name cannot contain ^^.
+    exit /b 1
+)
+if not "!SN_IN!"=="!SN_IN:%%=!" (
+    echo [ERROR] Name cannot contain %%.
+    exit /b 1
+)
+call :TrimSpaces SN_IN SN_TRIM
+if not defined SN_TRIM (
+    echo [ERROR] Name cannot be empty.
+    exit /b 1
+)
+set "%~2=!SN_TRIM!"
+set "SAN_OK=1"
+exit /b 0
+
+:SanitizeSearchKw
+rem %1=source variable NAME, %2=output var
+set "SK_VNAME=%~1"
+set "%~2="
+set "SKW_OK=0"
+call :SanitizeName !SK_VNAME! SK_TMP
+if not "!SAN_OK!"=="1" exit /b 1
+set "SK_I=0"
+:SkLoop
+set "SK_C=!SK_TMP:~%SK_I%,1!"
+if defined SK_C (
+    if "!SK_C!"=="*" (
+        echo [ERROR] Search keyword cannot contain *.
+        exit /b 1
+    )
+    if "!SK_C!"=="=" (
+        echo [ERROR] Search keyword cannot contain =.
+        exit /b 1
+    )
+    set /a SK_I+=1
+    if !SK_I! LSS 80 goto :SkLoop
+)
+set "%~2=!SK_TMP!"
+set "SKW_OK=1"
+exit /b 0
+
+:CheckAsciiOnly
+set "CA_STR=%~1"
+set "%~2=1"
+if not defined CA_STR exit /b 0
+set "CA_VALID=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 _-./\:+#$@[]{}()',~"
+set "CA_P=0"
+:CaLoop
+set "CH=!CA_STR:~%CA_P%,1!"
+if not defined CH exit /b 0
+set "FOUND_CH=0"
+for /l %%Q in (0,1,81) do (
+    if "!CH!"=="!CA_VALID:~%%Q,1!" set "FOUND_CH=1"
+)
+if "!FOUND_CH!"=="0" (
+    set "%~2=0"
+    exit /b 0
+)
+set /a CA_P+=1
+if !CA_P! LSS 128 goto :CaLoop
+exit /b 0
+
+:StripQuotes
+set "SQ_VAL=!%~1!"
+if defined SQ_VAL set "SQ_VAL=!SQ_VAL:"=!"
+set "%~1=!SQ_VAL!"
+exit /b 0
+
+:ValidateIndex
+set "VI_IN=%~1"
+set "VI_MAX=%~2"
+set "%~3="
+if not defined VI_IN exit /b 1
+if "!VI_IN:~0,1!"=="0" exit /b 1
+call :IsAllDigits "!VI_IN!" VI_DIG
+if not "!VI_DIG!"=="1" exit /b 1
+if not "!VI_IN:~4,1!"=="" exit /b 1
+if !VI_IN! LSS 1 exit /b 1
+if !VI_IN! GTR !VI_MAX! exit /b 1
+set "%~3=!VI_IN!"
+exit /b 0
+
+:IsAllDigits
+set "IAD_IN=%~1"
+set "%~2=0"
+if not defined IAD_IN exit /b 1
+set "IAD_TMP=!IAD_IN!"
+for %%D in (0 1 2 3 4 5 6 7 8 9) do set "IAD_TMP=!IAD_TMP:%%D=!"
+if not defined IAD_TMP set "%~2=1"
+exit /b 0
+
+:StripLeadingZeros
+set "SLZ_V=!%~1!"
+if not defined SLZ_V exit /b 0
+:SlzLoop
+if "!SLZ_V:~0,1!"=="0" if not "!SLZ_V:~1,1!"=="" (
+    set "SLZ_V=!SLZ_V:~1!"
+    goto :SlzLoop
+)
+set "%~1=!SLZ_V!"
+exit /b 0
+
+:TrimSpaces
+set "TS_V=!%~1!"
+set "%~2="
+if not defined TS_V exit /b 0
+:TrimL
+if "!TS_V:~0,1!"==" " (
+    set "TS_V=!TS_V:~1!"
+    if defined TS_V goto :TrimL
+)
+if not defined TS_V exit /b 0
+:TrimR
+if "!TS_V:~-1!"==" " (
+    set "TS_V=!TS_V:~0,-1!"
+    if defined TS_V goto :TrimR
+)
+set "%~2=!TS_V!"
+exit /b 0
+
+:CheckSubstringInsensitive
+set "CSI_H=!%~1!"
+set "CSI_K=!%~2!"
+set "%~3=0"
+if not defined CSI_H exit /b 0
+if not defined CSI_K (
+    set "%~3=1"
+    exit /b 0
+)
+for /f delims^=^ eol^= %%K in ("!CSI_K!") do (
+    if /i not "!CSI_H!"=="!CSI_H:%%K=!" set "%~3=1"
+)
+exit /b 0
+
+:ToLower
+set "TL_V=%~1"
+if defined TL_V (
+    for %%C in (a b c d e f g h i j k l m n o p q r s t u v w x y z) do (
+        set "TL_V=!TL_V:%%C=%%C!"
+    )
+)
+set "%~2=!TL_V!"
+exit /b 0
+
+:PadRight
+set "PR_STR=%~1                                        "
+set "PR_LEN=%~2"
+set "%~3=!PR_STR:~0,%PR_LEN%!"
+exit /b 0
+
+:IsProtectedGuid
+set "IPG_ID=%~1"
+set "%~2=0"
+for %%P in (!PROTECTED_IDS!) do (
+    if /i "%%P"=="!IPG_ID!" (
+        set "%~2=1"
+        exit /b 0
+    )
+)
+exit /b 0
+
+:IsNonRenameableGuid
+set "INR_ID=%~1"
+set "%~2=0"
+for %%N in (!NONRENAME_IDS!) do (
+    if /i "%%N"=="!INR_ID!" (
+        set "%~2=1"
+        exit /b 0
+    )
+)
+exit /b 0
+
+:IsInList
+set "IIL_KIND=%~1"
+set "IIL_MAX=%~2"
+set "IIL_TGT=%~3"
+set "%~4=0"
+for /l %%I in (1,1,!IIL_MAX!) do (
+    if /i "!IIL_KIND!"=="MENU" (
+        if /i "!MENU_ID_%%I!"=="!IIL_TGT!" (
+            set "%~4=1"
+            exit /b 0
+        )
+    ) else if /i "!IIL_KIND!"=="FW" (
+        if /i "!FW_ID_%%I!"=="!IIL_TGT!" (
+            set "%~4=1"
+            exit /b 0
+        )
+    ) else if /i "!IIL_KIND!"=="ORP" (
+        if /i "!ORP_ID_%%I!"=="!IIL_TGT!" (
+            set "%~4=1"
+            exit /b 0
+        )
+    )
+)
+exit /b 0
+
+:FindIndexInList
+set "FIL_KIND=%~1"
+set "FIL_MAX=%~2"
+set "FIL_TGT=%~3"
+set "%~4=0"
+for /l %%I in (1,1,!FIL_MAX!) do (
+    if /i "!FIL_KIND!"=="MENU" (
+        if /i "!MENU_ID_%%I!"=="!FIL_TGT!" (
+            set "%~4=%%I"
+            exit /b 0
+        )
+    ) else if /i "!FIL_KIND!"=="FW" (
+        if /i "!FW_ID_%%I!"=="!FIL_TGT!" (
+            set "%~4=%%I"
+            exit /b 0
+        )
+    )
+)
+exit /b 0
+
+:FindEntryById
+set "FEI_ID=%~1"
+set "%~2=0"
+for /l %%I in (1,1,!E_COUNT!) do (
+    if /i "!E_ID_%%I!"=="!FEI_ID!" (
+        set "%~2=%%I"
+        exit /b 0
+    )
+)
+exit /b 0
+
+rem ============================================================================
+rem  CLEANUP & EXIT (Auto-unmounts any ESP letters mounted during session)
+rem ============================================================================
+:CleanupAndExit
+call :TempUnmountVolume
+call :SilentUnmountAllEsp
+if exist "!WORKDIR!" rmdir /s /q "!WORKDIR!" >nul 2>&1
+endlocal
+exit /b 0
