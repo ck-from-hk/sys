@@ -7,11 +7,19 @@ if exist "%WINDIR%\Sysnative%W%" set "P=%WINDIR%\Sysnative%W%"
 start "" "%P%" -NoP -EP Bypass -W Hidden -STA -C "$b=[IO.File]::ReadAllBytes($env:S);$t=try{[Text.UTF8Encoding]::new($false,$true).GetString($b)}catch{[Text.Encoding]::Default.GetString($b)};$p=($t -split '#===PS_CODE_BEGIN===\r?\n',2)[1] -split '#===I18N_BEGIN===\r?\n',2;$global:I18nRaw=$p[1];&([scriptblock]::Create($p[0]))"
 exit /b
 #===PS_CODE_BEGIN===
-if ([string]::IsNullOrWhiteSpace($env:SCRIPT_PATH) -and $env:S) { $env:SCRIPT_PATH = $env:S }
+# [0.12rc #8] 僅在 SCRIPT_PATH 未設定時才採用繼承的 $env:S，避免提權後被繼承環境變數覆寫已驗證路徑；用後即清除
+if ([string]::IsNullOrWhiteSpace($env:SCRIPT_PATH) -and (-not [string]::IsNullOrWhiteSpace($env:S))) { $env:SCRIPT_PATH = $env:S }
+try { Remove-Item Env:S -ErrorAction SilentlyContinue } catch {}
 $ErrorActionPreference = 'Stop'
 
-$script:AppVersion = '0.11a'
+$script:AppVersion = '0.12rc'
 $script:RepoUrl    = 'www.github.com/ck-from-hk/sys'
+$script:IsWinPE    = $false
+try {
+    if (Test-Path -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\MiniNT') {
+        $script:IsWinPE = $true
+    }
+} catch {}
 
 # [H2] 受限語言模式必須在最前面檢查（FullLanguage 之外不可呼叫 .NET 方法與 New-Object）
 if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
@@ -24,23 +32,45 @@ if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
     exit 1
 }
 
-# ===== 早期語系偵測與 I18N 載入 =====
+# ===== 早期語系偵測與 I18N 載入（保留刻意前後空白 + 完整性與佔位符自檢） =====
 $script:LangRegPath = 'HKCU:\Software\BCD_UEFI_Editor'
 $script:Lang = 'en'
 $script:I18n = @{ en = @{}; tc = @{}; sc = @{} }
+$script:I18nWarnings = New-Object System.Collections.ArrayList
 
 function Initialize-I18n {
     if (-not [string]::IsNullOrWhiteSpace($global:I18nRaw)) {
+        $seenKeys = @{}
+        $lineNo = 0
         foreach ($rawLine in ($global:I18nRaw -split "`r?`n")) {
-            $ln = $rawLine.Trim()
-            if ([string]::IsNullOrWhiteSpace($ln) -or $ln.StartsWith('#')) { continue }
+            $lineNo++
+            $ln = $rawLine.TrimEnd("`r")
+            if ([string]::IsNullOrWhiteSpace($ln) -or $ln.TrimStart().StartsWith('#')) { continue }
             $parts = $ln -split '\|', 4
-            if ($parts.Count -lt 2) { continue }
+            if ($parts.Count -lt 2) {
+                [void]$script:I18nWarnings.Add("Line ${lineNo}: malformed I18N entry (< 2 fields).")
+                continue
+            }
             $k = $parts[0].Trim()
             if ([string]::IsNullOrWhiteSpace($k)) { continue }
+            if ($seenKeys.ContainsKey($k)) {
+                [void]$script:I18nWarnings.Add("Line ${lineNo}: duplicate I18N key '$k'.")
+            }
+            $seenKeys[$k] = $true
+            if ($parts.Count -lt 4) {
+                [void]$script:I18nWarnings.Add("Key '$k': expected 4 pipe-delimited columns, got $($parts.Count).")
+            }
             $vEn = $parts[1] -replace '\\n', "`r`n"
             $vTc = if ($parts.Count -ge 3 -and $parts[2] -ne '') { $parts[2] -replace '\\n', "`r`n" } else { $vEn }
             $vSc = if ($parts.Count -ge 4 -and $parts[3] -ne '') { $parts[3] -replace '\\n', "`r`n" } else { $vEn }
+
+            $ph0 = ([regex]::Matches($vEn, '\{(\d+)\}') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique) -join ','
+            $ph1 = ([regex]::Matches($vTc, '\{(\d+)\}') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique) -join ','
+            $ph2 = ([regex]::Matches($vSc, '\{(\d+)\}') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique) -join ','
+            if ($ph0 -ne $ph1 -or $ph0 -ne $ph2) {
+                [void]$script:I18nWarnings.Add("Key '$k': placeholder mismatch (EN=[$ph0] TC=[$ph1] SC=[$ph2]).")
+            }
+
             $script:I18n['en'][$k] = $vEn
             $script:I18n['tc'][$k] = $vTc
             $script:I18n['sc'][$k] = $vSc
@@ -133,8 +163,14 @@ function Get-FileSha256Hex {
 
 Initialize-I18n
 
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
+try {
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+} catch {
+    $peMsg = "Windows Forms (.NET Desktop) is unavailable in this environment (e.g. minimal WinPE).`r`nPlease use BCD_UEFIz_PE.cmd instead.`r`n`r`n此環境（如精簡版 WinPE）缺少 Windows Forms 元件，請改用純命令列版 BCD_UEFIz_PE.cmd。"
+    try { [Console]::Error.WriteLine($peMsg) } catch {}
+    exit 94
+}
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
 if ($script:I18n['en'].Count -eq 0) {
@@ -163,15 +199,16 @@ if ([Environment]::OSVersion.Version.Major -lt 10) {
     [void][System.Windows.Forms.MessageBox]::Show((T 'Boot_OsWarnMsg'), (T 'Boot_OsWarnTitle'), 'OK', 'Warning')
 }
 
-# [SEC-01 + M6 + M10] 自動請求系統管理員權限（附 SHA-256 防 TOCTOU 竄改驗證 + 網路暫存檔自動清理）
+# [SEC-01 + M6 + M10 + #10] 自動請求系統管理員權限（Base64 傳遞路徑防 placeholder 衝突 + SHA-256 防竄改 + 網路暫存檔清理）
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    $targetPath = ''
+    $isTempCopy = $false
     try {
         if ([string]::IsNullOrWhiteSpace($env:SCRIPT_PATH) -or -not [System.IO.File]::Exists($env:SCRIPT_PATH)) {
             throw (T 'Boot_NoPath' @($env:SCRIPT_PATH))
         }
-        $targetPath = $env:SCRIPT_PATH
-        $isTempCopy = $false
+        $targetPath = [System.IO.Path]::GetFullPath($env:SCRIPT_PATH)
         $isNet = $targetPath.StartsWith('\\')
         if (-not $isNet -and $targetPath.Length -ge 2 -and $targetPath[1] -eq ':') {
             try {
@@ -187,58 +224,59 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
         }
 
         $expectedHash = Get-FileSha256Hex -FilePath $targetPath
+        $pathB64      = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($targetPath))
+        $hashB64      = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($expectedHash))
+        $cleanB64     = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($(if ($isTempCopy) { '1' } else { '0' })))
 
         $psExe = Join-Path $PSHOME 'powershell.exe'
         if (-not [System.IO.File]::Exists($psExe)) {
             $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
         }
-        $escapedPath = $targetPath -replace "'", "''"
-        $cleanupFlag = if ($isTempCopy) { '$true' } else { '$false' }
-        $bootTemplate = @'
-$env:SCRIPT_PATH = '__PATH__'
-$expectedHash = '__HASH__'
-$cleanupTemp = __CLEANUP__
+        $bootCode = @"
+try { Remove-Item Env:S -ErrorAction SilentlyContinue } catch {}
+`$env:SCRIPT_PATH = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$pathB64'))
+`$expectedHash = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$hashB64'))
+`$cleanupTemp = ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$cleanB64')) -eq '1')
 try {
-    $m1 = '#===PS_CODE' + '_BEGIN==='
-    $m2 = '#===I18N' + '_BEGIN==='
-    $b = [IO.File]::ReadAllBytes($env:SCRIPT_PATH)
-    $sha = [Security.Cryptography.SHA256]::Create()
+    `$m1 = '#===PS_CODE' + '_BEGIN==='
+    `$m2 = '#===I18N' + '_BEGIN==='
+    `$b = [IO.File]::ReadAllBytes(`$env:SCRIPT_PATH)
+    `$sha = [Security.Cryptography.SHA256]::Create()
     try {
-        $actualHash = ([BitConverter]::ToString($sha.ComputeHash($b)) -replace '-', '').ToLowerInvariant()
+        `$actualHash = ([BitConverter]::ToString(`$sha.ComputeHash(`$b)) -replace '-', '').ToLowerInvariant()
     } finally {
-        $sha.Dispose()
+        `$sha.Dispose()
     }
-    if ($actualHash -ne $expectedHash) {
+    if (`$actualHash -ne `$expectedHash) {
         throw "Script integrity verification failed (SHA-256 mismatch). Possible tampering detected during elevation.`r`n腳本完整性驗證失敗（SHA-256 不符），提權過程中檔案可能遭到修改。"
     }
-    if ($cleanupTemp) {
-        try { Remove-Item -LiteralPath $env:SCRIPT_PATH -Force -ErrorAction SilentlyContinue } catch {}
+    if (`$cleanupTemp) {
+        try { Remove-Item -LiteralPath `$env:SCRIPT_PATH -Force -ErrorAction SilentlyContinue } catch {}
     }
-    if ($b.Length -ge 3 -and $b[0] -eq 239 -and $b[1] -eq 187 -and $b[2] -eq 191) {
-        $t = [Text.Encoding]::UTF8.GetString($b, 3, $b.Length - 3)
-    } elseif ($b.Length -ge 2 -and $b[0] -eq 255 -and $b[1] -eq 254) {
-        $t = [Text.Encoding]::Unicode.GetString($b, 2, $b.Length - 2)
+    if (`$b.Length -ge 3 -and `$b[0] -eq 239 -and `$b[1] -eq 187 -and `$b[2] -eq 191) {
+        `$t = [Text.Encoding]::UTF8.GetString(`$b, 3, `$b.Length - 3)
+    } elseif (`$b.Length -ge 2 -and `$b[0] -eq 255 -and `$b[1] -eq 254) {
+        `$t = [Text.Encoding]::Unicode.GetString(`$b, 2, `$b.Length - 2)
     } else {
-        try { $t = (New-Object Text.UTF8Encoding($false, $true)).GetString($b) } catch { $t = [Text.Encoding]::Default.GetString($b) }
+        try { `$t = (New-Object Text.UTF8Encoding(`$false, `$true)).GetString(`$b) } catch { `$t = [Text.Encoding]::Default.GetString(`$b) }
     }
-    $c = $t -split ('(?m)^' + [regex]::Escape($m1) + '\r?$'), 2
-    if ($c.Count -lt 2) { throw 'PowerShell code marker not found' }
-    $p = $c[1] -split ('(?m)^' + [regex]::Escape($m2) + '\r?$'), 2
-    $global:I18nRaw = if ($p.Count -ge 2) { $p[1] } else { '' }
-    & ([scriptblock]::Create($p[0]))
+    `$c = `$t -split ('(?m)^' + [regex]::Escape(`$m1) + '\r?$'), 2
+    if (`$c.Count -lt 2) { throw 'PowerShell code marker not found' }
+    `$p = `$c[1] -split ('(?m)^' + [regex]::Escape(`$m2) + '\r?$'), 2
+    `$global:I18nRaw = if (`$p.Count -ge 2) { `$p[1] } else { '' }
+    & ([scriptblock]::Create(`$p[0]))
 } catch {
-    if ($cleanupTemp -and $env:SCRIPT_PATH) {
-        try { Remove-Item -LiteralPath $env:SCRIPT_PATH -Force -ErrorAction SilentlyContinue } catch {}
+    if (`$cleanupTemp -and `$env:SCRIPT_PATH) {
+        try { Remove-Item -LiteralPath `$env:SCRIPT_PATH -Force -ErrorAction SilentlyContinue } catch {}
     }
-    $err = $_.Exception.ToString()
-    $hint = 'If your PC enforces AppLocker/WDAC (ConstrainedLanguage), please run bcdedit directly in an elevated CMD.' + "`r`n" + '若系統受原則限制（ConstrainedLanguage），請改用系統管理員 CMD 執行 bcdedit。'
-    $fullMsg = $hint + "`r`n`r`n" + $err
-    try { [IO.File]::AppendAllText((Join-Path $env:TEMP 'BCD_GUI_error.log'), ([DateTime]::Now.ToString('yyyy-MM-dd HH:mm:ss') + "`r`n" + $fullMsg + "`r`n================`r`n")) } catch {}
+    `$err = `$_.Exception.ToString()
+    `$hint = 'If your PC enforces AppLocker/WDAC (ConstrainedLanguage), please run bcdedit directly in an elevated CMD.' + "`r`n" + '若系統受原則限制（ConstrainedLanguage），請改用系統管理員 CMD 執行 bcdedit。'
+    `$fullMsg = `$hint + "`r`n`r`n" + `$err
+    try { [IO.File]::AppendAllText((Join-Path `$env:TEMP 'BCD_GUI_error.log'), ([DateTime]::Now.ToString('yyyy-MM-dd HH:mm:ss') + "`r`n" + `$fullMsg + "`r`n================`r`n")) } catch {}
     Add-Type -AssemblyName System.Windows.Forms
-    [void][System.Windows.Forms.MessageBox]::Show($fullMsg, 'BCD_GUI Startup Failed', 'OK', 'Error')
+    [void][System.Windows.Forms.MessageBox]::Show(`$fullMsg, 'BCD_GUI Startup Failed', 'OK', 'Error')
 }
-'@
-        $bootCode = $bootTemplate.Replace('__PATH__', $escapedPath).Replace('__HASH__', $expectedHash).Replace('__CLEANUP__', $cleanupFlag)
+"@
         $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($bootCode))
         Start-Process -FilePath $psExe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-STA', '-EncodedCommand', $enc) -Verb RunAs -WindowStyle Hidden
     } catch {
@@ -250,12 +288,48 @@ try {
     exit
 }
 
-# [SEC-02 + SEC-08 + L3] 管理員專用資料夾初始化（ACL 鎖定 + ReparsePoint 防符號連結劫持）與獨占檔案鎖
-$script:AdminDataRoot = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'BCD_UEFI_Editor'
+# [SEC-02 + SEC-08 + L3 + #3 + #11] 管理員專用資料夾初始化（Owner 驗證 + ACL 鎖定 + ReparsePoint 防劫持 + WinPE 持久目錄）與獨占鎖
+$script:BackupIsRamDisk = $false
+
+function Resolve-AdminDataRoot {
+    if ($script:IsWinPE) {
+        $candidates = New-Object System.Collections.ArrayList
+        if (-not [string]::IsNullOrWhiteSpace($env:SCRIPT_PATH)) {
+            $scrRoot = [System.IO.Path]::GetPathRoot($env:SCRIPT_PATH)
+            if (-not [string]::IsNullOrWhiteSpace($scrRoot) -and -not $scrRoot.StartsWith('X:', [StringComparison]::OrdinalIgnoreCase)) {
+                [void]$candidates.Add($scrRoot)
+            }
+        }
+        foreach ($drv in [System.IO.DriveInfo]::GetDrives()) {
+            try {
+                if ($drv.IsReady -and -not $drv.Name.StartsWith('X:', [StringComparison]::OrdinalIgnoreCase) -and
+                    ($drv.DriveType -in @([System.IO.DriveType]::Fixed, [System.IO.DriveType]::Removable))) {
+                    if (-not ($candidates -contains $drv.Name)) { [void]$candidates.Add($drv.Name) }
+                }
+            } catch {}
+        }
+        foreach ($root in $candidates) {
+            $cand = Join-Path $root 'BCD_UEFI_Editor'
+            try {
+                if (-not [System.IO.Directory]::Exists($cand)) { [void][System.IO.Directory]::CreateDirectory($cand) }
+                $probe = Join-Path $cand (".probe_" + [Guid]::NewGuid().ToString('N'))
+                [System.IO.File]::WriteAllText($probe, 'ok')
+                [System.IO.File]::Delete($probe)
+                return $cand
+            } catch {}
+        }
+        $script:BackupIsRamDisk = $true
+    }
+    return (Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'BCD_UEFI_Editor')
+}
+
+$script:AdminDataRoot = Resolve-AdminDataRoot
 $script:AutoBackupDir = Join-Path $script:AdminDataRoot 'AutoBackup'
+$script:StagingDir    = Join-Path $script:AdminDataRoot 'Staging'
 $script:LockFilePath  = Join-Path $script:AdminDataRoot '.instance.lock'
 $script:LockStream    = $null
 $script:AppMutex      = $null
+$script:AppMutexOwned = $false
 
 function Test-NoReparsePoint {
     param([string]$TargetPath)
@@ -269,6 +343,19 @@ function Test-NoReparsePoint {
     }
 }
 
+# [0.12rc N8] 覆寫既有檔案前清除 ReadOnly 屬性（呼叫端須先做 ReparsePoint 檢查）
+function Remove-ReadOnlyAttribute {
+    param([string]$TargetPath)
+    try {
+        if ([System.IO.File]::Exists($TargetPath)) {
+            $attrs = [System.IO.File]::GetAttributes($TargetPath)
+            if (($attrs -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+                [System.IO.File]::SetAttributes($TargetPath, ($attrs -band (-bnot [System.IO.FileAttributes]::ReadOnly)))
+            }
+        }
+    } catch {}
+}
+
 function Initialize-SecureAdminDir {
     param([string]$DirPath, [switch]$AllowUsersRead)
     if (-not (Test-NoReparsePoint $DirPath)) {
@@ -280,46 +367,78 @@ function Initialize-SecureAdminDir {
     if (-not (Test-NoReparsePoint $DirPath)) {
         throw "Security alert: ReparsePoint (symlink/junction) detected after creating '$DirPath'."
     }
-    try {
+    $rootPath = [System.IO.Path]::GetPathRoot($DirPath)
+    $driveFmt = ''
+    try { $driveFmt = (New-Object System.IO.DriveInfo($rootPath)).DriveFormat } catch {}
+    if ($driveFmt -ieq 'NTFS') {
         $acl = Get-Acl -LiteralPath $DirPath -ErrorAction Stop
-        $acl.SetAccessRuleProtection($true, $false)
-        foreach ($rule in @($acl.Access)) { [void]$acl.RemoveAccessRule($rule) }
         $sidAdmins = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
         $sidSystem = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
+        $ownerSid  = $acl.GetOwner([System.Security.Principal.SecurityIdentifier])
+        if ($ownerSid -ne $sidAdmins -and $ownerSid -ne $sidSystem) {
+            throw "Security alert: Untrusted owner ($($ownerSid.Value)) on directory '$DirPath'."
+        }
+        $acl.SetAccessRuleProtection($true, $false)
+        foreach ($rule in @($acl.Access)) { [void]$acl.RemoveAccessRule($rule) }
         $inhFlags  = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
         $propFlags = [System.Security.AccessControl.PropagationFlags]::None
         $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sidAdmins, 'FullControl', $inhFlags, $propFlags, 'Allow')))
         $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sidSystem, 'FullControl', $inhFlags, $propFlags, 'Allow')))
         if ($AllowUsersRead) {
+            # 維持 #11：AutoBackup 保留 BuiltinUsersSid ReadAndExecute
             $sidUsers = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::BuiltinUsersSid, $null)
             $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sidUsers, 'ReadAndExecute', $inhFlags, $propFlags, 'Allow')))
         }
         Set-Acl -LiteralPath $DirPath -AclObject $acl -ErrorAction Stop
-    } catch {}
+    }
 }
 
 try {
     Initialize-SecureAdminDir -DirPath $script:AdminDataRoot
     Initialize-SecureAdminDir -DirPath $script:AutoBackupDir -AllowUsersRead
+    Initialize-SecureAdminDir -DirPath $script:StagingDir
     if (-not (Test-NoReparsePoint $script:LockFilePath)) {
         throw "Security alert: ReparsePoint detected at '$($script:LockFilePath)'."
     }
+    $lockAcquired = $false
     try {
         $script:LockStream = [System.IO.File]::Open($script:LockFilePath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        $lockAcquired = $true
     } catch [System.IO.IOException] {
+        if ($null -ne $script:LockStream) { try { $script:LockStream.Dispose() } catch {}; $script:LockStream = $null }
         [void][System.Windows.Forms.MessageBox]::Show((T 'Boot_MutexMsg'), (T 'Boot_MutexTitle'), 'OK', 'Warning')
         exit
     }
-} catch {
     try {
         $mutexCreated = $false
-        $script:AppMutex = New-Object System.Threading.Mutex($true, 'Local\BCD_GUI_SingleInstance_Admin', [ref]$mutexCreated)
+        $mtxSec = New-Object System.Security.AccessControl.MutexSecurity
+        $sidAdmins = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
+        $sidSystem = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
+        $mtxSec.AddAccessRule((New-Object System.Security.AccessControl.MutexAccessRule($sidAdmins, 'FullControl', 'Allow')))
+        $mtxSec.AddAccessRule((New-Object System.Security.AccessControl.MutexAccessRule($sidSystem, 'FullControl', 'Allow')))
+        $script:AppMutex = New-Object System.Threading.Mutex($true, 'Global\BCD_GUI_SingleInstance_Admin', [ref]$mutexCreated, $mtxSec)
         if (-not $mutexCreated) {
-            [void][System.Windows.Forms.MessageBox]::Show((T 'Boot_MutexMsg'), (T 'Boot_MutexTitle'), 'OK', 'Warning')
+            # [0.12rc N8] 未取得擁有權：釋放 Mutex 物件與檔案鎖後才離開，且絕不 ReleaseMutex
             try { $script:AppMutex.Dispose() } catch {}
+            $script:AppMutex = $null
+            if ($null -ne $script:LockStream) { try { $script:LockStream.Close(); $script:LockStream.Dispose() } catch {}; $script:LockStream = $null }
+            [void][System.Windows.Forms.MessageBox]::Show((T 'Boot_MutexMsg'), (T 'Boot_MutexTitle'), 'OK', 'Warning')
             exit
         }
-    } catch {}
+        $script:AppMutexOwned = $true
+    } catch {
+        if (-not $script:AppMutexOwned -and $null -ne $script:AppMutex) {
+            try { $script:AppMutex.Dispose() } catch {}
+            $script:AppMutex = $null
+        }
+        if (-not $lockAcquired) { throw }
+    }
+} catch {
+    if ($script:AppMutexOwned -and $null -ne $script:AppMutex) { try { $script:AppMutex.ReleaseMutex() } catch {} }
+    if ($null -ne $script:AppMutex) { try { $script:AppMutex.Dispose() } catch {}; $script:AppMutex = $null; $script:AppMutexOwned = $false }
+    if ($null -ne $script:LockStream) { try { $script:LockStream.Close(); $script:LockStream.Dispose() } catch {}; $script:LockStream = $null }
+    [void][System.Windows.Forms.MessageBox]::Show((T 'Boot_FatalMsg' @($_.Exception.Message)), (T 'Boot_FatalTitle'), 'OK', 'Error')
+    exit 1
 }
 
 try {
@@ -342,6 +461,65 @@ try {
     [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
     if ([Console]::OutputEncoding.CodePage -eq 65001) { $script:UseUtf8Console = $true }
 } catch {}
+
+# ===== Win32 裝置與檔案身分輔助（#2 活體 BCD 偵測 + #21 磁碟區正規化） =====
+$script:NativeApiReady = $false
+try {
+    $nativeCode = @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+public static class BcdWin32Helper {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct BY_HANDLE_FILE_INFORMATION {
+        public uint FileAttributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME CreationTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME LastAccessTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME LastWriteTime;
+        public uint VolumeSerialNumber;
+        public uint FileSizeHigh;
+        public uint FileSizeLow;
+        public uint NumberOfLinks;
+        public uint FileIndexHigh;
+        public uint FileIndexLow;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern uint QueryDosDevice(string lpDeviceName, StringBuilder lpTargetPath, uint ucchMax);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern SafeFileHandle CreateFile(
+        string lpFileName, uint dwDesiredAccess, uint dwShareMode,
+        IntPtr lpSecurityAttributes, uint dwCreationDisposition,
+        uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GetFileInformationByHandle(SafeFileHandle hFile, out BY_HANDLE_FILE_INFORMATION lpFileInformation);
+
+    public static string GetDosDeviceTarget(string deviceName) {
+        StringBuilder sb = new StringBuilder(1024);
+        uint res = QueryDosDevice(deviceName, sb, (uint)sb.Capacity);
+        if (res == 0) return null;
+        return sb.ToString();
+    }
+
+    public static string GetFileIdentityKey(string path) {
+        using (SafeFileHandle h = CreateFile(path, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
+            if (h == null || h.IsInvalid) return null;
+            BY_HANDLE_FILE_INFORMATION info;
+            if (!GetFileInformationByHandle(h, out info)) return null;
+            return string.Format("{0:X8}:{1:X8}{2:X8}", info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow);
+        }
+    }
+}
+'@
+    Add-Type -TypeDefinition $nativeCode -Language CSharp -ErrorAction Stop
+    $script:NativeApiReady = $true
+} catch {
+    $script:NativeApiReady = $false
+}
 
 # ===== 全域狀態 =====
 $script:Entries         = @{}
@@ -375,9 +553,14 @@ $script:LastOsTargetId  = ''
 $script:IsOffline       = $false
 $script:StorePath       = ''
 $script:IsUiLoading     = $false
+$script:IsBusy          = $false
+$script:LoadStatus      = 'Init'   # Loaded | Partial | Failed
+$script:HasLoadedOnce   = $false
 $script:BitLockerOn     = $false
-$script:BlKind          = 'Unknown'
+$script:BlState         = 'Unknown' # On | Suspended | EncryptedOff | Off | Unknown
 $script:BlCount         = 0
+$script:LogLines        = New-Object System.Collections.ArrayList
+$script:UiFonts         = New-Object System.Collections.ArrayList
 
 # [SEC-04] 核心系統結構物件（含 {ramdiskoptions}，避免誤刪破壞 WinRE / WIM 開機）
 $script:ProtectedIds = @(
@@ -394,7 +577,11 @@ $script:ProtectedIds = @(
     '{ae5534e0-a924-466c-b836-758539a3ee3a}'  # ramdiskoptions
 )
 
+# [#25] 禁止重新命名的核心系統管理程式與設定容器
 $script:NonRenameableIds = @(
+    '{9dea862c-5cdd-4e70-acc1-f32b344d4795}', # bootmgr
+    '{a5a30fa2-3d06-4e9f-b5f4-a01df9d1fcba}', # fwbootmgr
+    '{b2721d73-1db4-4c62-bf78-c548a880142d}', # memdiag
     '{7ea2e1ac-2e61-4728-aaa3-896d9d0a9f0e}',
     '{6efb52bf-1766-41db-a6b3-0ee5eff72bd7}',
     '{1afa9c49-16ab-4a5c-901b-212802da9460}',
@@ -405,31 +592,67 @@ $script:NonRenameableIds = @(
     '{ae5534e0-a924-466c-b836-758539a3ee3a}'
 )
 
+# [#13] 驗證 SystemRoot 並以 Fail-Closed 解析系統工具路徑（不退回裸檔名）
+$script:SysRoot = $env:SystemRoot
+if ([string]::IsNullOrWhiteSpace($script:SysRoot) -or (-not [System.IO.Path]::IsPathRooted($script:SysRoot)) -or $script:SysRoot.Contains('..') -or (-not [System.IO.Directory]::Exists($script:SysRoot))) {
+    [void][System.Windows.Forms.MessageBox]::Show((T 'Msg_MissingExe' @('SystemRoot')), (T 'Boot_FatalTitle'), 'OK', 'Error')
+    exit 1
+}
+
 function Get-SystemExePath {
-    param([string]$ExeName)
+    param([string]$ExeName, [switch]$Required)
+    if ($ExeName -match '[\\/:*?"<>|]') { return $null }
     $sysDir = if ([Environment]::Is64BitOperatingSystem -and (-not [Environment]::Is64BitProcess)) {
-        Join-Path $env:SystemRoot 'Sysnative'
+        Join-Path $script:SysRoot 'Sysnative'
     } else {
-        Join-Path $env:SystemRoot 'System32'
+        Join-Path $script:SysRoot 'System32'
     }
     $full = Join-Path $sysDir $ExeName
     if ([System.IO.File]::Exists($full)) { return $full }
-    return $ExeName
+    if ($Required) {
+        [void][System.Windows.Forms.MessageBox]::Show((T 'Msg_MissingExe' @($ExeName)), (T 'Boot_FatalTitle'), 'OK', 'Error')
+        exit 1
+    }
+    return $null
 }
 
-$script:BcdEditExe   = Get-SystemExePath 'bcdedit.exe'
+$script:BcdEditExe   = Get-SystemExePath 'bcdedit.exe' -Required
 $script:ShutdownExe  = Get-SystemExePath 'shutdown.exe'
 $script:ManageBdeExe = Get-SystemExePath 'manage-bde.exe'
-$script:ExplorerExe  = Join-Path $env:SystemRoot 'explorer.exe'
+$script:WpeUtilExe   = Get-SystemExePath 'wpeutil.exe'
+$script:ExplorerExe  = if ([System.IO.File]::Exists((Join-Path $script:SysRoot 'explorer.exe'))) { Join-Path $script:SysRoot 'explorer.exe' } else { $null }
 
 # ===== 工具函式 =====
 function Add-Log {
     param([string]$Message)
     $ts = Get-Date -Format 'HH:mm:ss'
-    $line = "[$ts] $Message`r`n"
-    if ($null -ne $script:txtLog -and -not $script:txtLog.IsDisposed) {
-        $script:txtLog.AppendText($line)
+    $safeMsg = $Message
+    if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        $safeMsg = $safeMsg.Replace($env:USERPROFILE, '%USERPROFILE%')
     }
+    $line = "[$ts] $safeMsg"
+    [void]$script:LogLines.Add($line)
+    if ($script:LogLines.Count -gt 2000) {
+        while ($script:LogLines.Count -gt 2000) { $script:LogLines.RemoveAt(0) }
+        if ($null -ne $script:txtLog -and -not $script:txtLog.IsDisposed) {
+            $script:txtLog.Text = ($script:LogLines.ToArray() -join "`r`n") + "`r`n"
+            $script:txtLog.SelectionStart = $script:txtLog.TextLength
+            $script:txtLog.ScrollToCaret()
+        }
+    } elseif ($null -ne $script:txtLog -and -not $script:txtLog.IsDisposed) {
+        $script:txtLog.AppendText("$line`r`n")
+    }
+}
+
+function Set-BusyState {
+    param([bool]$Busy)
+    $script:IsBusy = $Busy
+    if ($null -ne $form -and (-not $form.IsDisposed)) {
+        $form.UseWaitCursor = $Busy
+        if ($null -ne $pnlTop -and (-not $pnlTop.IsDisposed)) { $pnlTop.Enabled = (-not $Busy) }
+        if ($null -ne $tabs -and (-not $tabs.IsDisposed))     { $tabs.Enabled = (-not $Busy) }
+    }
+    try { [System.Windows.Forms.Application]::DoEvents() } catch {}
 }
 
 function Show-MsgBox {
@@ -442,7 +665,13 @@ function Show-MsgBox {
     )
     if ([string]::IsNullOrEmpty($Title)) { $Title = T 'Common_Info' }
     if ($null -ne $form -and (-not $form.IsDisposed) -and $form.Visible) {
-        return [System.Windows.Forms.MessageBox]::Show($form, $Text, $Title, $Buttons, $Icon, $DefaultButton)
+        $prevWait = $form.UseWaitCursor
+        $form.UseWaitCursor = $false
+        try {
+            return [System.Windows.Forms.MessageBox]::Show($form, $Text, $Title, $Buttons, $Icon, $DefaultButton)
+        } finally {
+            $form.UseWaitCursor = $prevWait
+        }
     }
     return [System.Windows.Forms.MessageBox]::Show($Text, $Title, $Buttons, $Icon, $DefaultButton)
 }
@@ -473,10 +702,12 @@ function Test-ValidBcdId {
 function Open-UrlNonElevated {
     param([string]$Url)
     if ($Url -notmatch '^https://') { return }
-    try {
-        Start-Process -FilePath $script:ExplorerExe -ArgumentList $Url
-        return
-    } catch {}
+    if (-not [string]::IsNullOrWhiteSpace($script:ExplorerExe)) {
+        try {
+            Start-Process -FilePath $script:ExplorerExe -ArgumentList $Url
+            return
+        } catch {}
+    }
     try {
         [System.Windows.Forms.Clipboard]::SetText($Url)
         Update-Status (T 'St_UrlCopied' @($Url))
@@ -501,10 +732,14 @@ function Invoke-NativeExe {
         [switch]$QuietLog,
         [int]$TimeoutMs = 15000
     )
+    if ([string]::IsNullOrWhiteSpace($FileName) -or (-not [System.IO.File]::Exists($FileName))) {
+        return [PSCustomObject]@{ ExitCode = -1; TimedOut = $false; Output = "Executable not found: $FileName"; Command = "$FileName" }
+    }
     $argStr = if ($null -ne $Arguments) { (($Arguments | ForEach-Object { Format-CliArg $_ }) -join ' ') } else { '' }
-    $stdOut = ''; $stdErr = ''; $code = -1
+    $stdOut = ''; $stdErr = ''; $code = -1; $timedOut = $false
     $dispName = [System.IO.Path]::GetFileName($FileName)
     $p = $null
+    $outTask = $null; $errTask = $null
     $msOut = New-Object System.IO.MemoryStream
     $msErr = New-Object System.IO.MemoryStream
     try {
@@ -516,22 +751,32 @@ function Invoke-NativeExe {
         $psi.CreateNoWindow = (-not $script:UseUtf8Console)
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $true
+        $psi.RedirectStandardInput = $true
 
         $p = New-Object System.Diagnostics.Process
         $p.StartInfo = $psi
         [void]$p.Start()
+        try { $p.StandardInput.Close() } catch {}
         $outTask = $p.StandardOutput.BaseStream.CopyToAsync($msOut)
         $errTask = $p.StandardError.BaseStream.CopyToAsync($msErr)
         if (-not $p.WaitForExit($TimeoutMs)) {
+            $timedOut = $true
             try { $p.Kill() } catch {}
+            try { [void]$p.WaitForExit(2000) } catch {}
             try { [void]$outTask.Wait(1000); [void]$errTask.Wait(1000) } catch {}
             $stdErr = "Timeout executing $dispName (> $([int]($TimeoutMs / 1000))s)."
             $code = -2
         } else {
-            [void]$outTask.Wait()
-            [void]$errTask.Wait()
-            $stdOut = Decode-NativeBytes $msOut.ToArray()
-            $stdErr = Decode-NativeBytes $msErr.ToArray()
+            # [0.12rc N8] 複製工作設上限，避免孫程序繼承 stdout/stderr 令 GUI 無限等待
+            $outDone = $false; $errDone = $false
+            try { $outDone = $outTask.Wait(5000) } catch { $outDone = $outTask.IsCompleted }
+            try { $errDone = $errTask.Wait(5000) } catch { $errDone = $errTask.IsCompleted }
+            if ($outDone -and $errDone) {
+                $stdOut = Decode-NativeBytes $msOut.ToArray()
+                $stdErr = Decode-NativeBytes $msErr.ToArray()
+            } else {
+                $stdErr = "Output capture incomplete for $dispName (child process exited but output pipe remained open)."
+            }
             $code = $p.ExitCode
         }
     } catch {
@@ -539,8 +784,9 @@ function Invoke-NativeExe {
         $code = -1
     } finally {
         if ($null -ne $p) { try { $p.Dispose() } catch {} }
-        try { $msOut.Dispose() } catch {}
-        try { $msErr.Dispose() } catch {}
+        # [0.12rc N8] 複製工作未完成時不可釋放串流，交由 GC 回收，避免背景寫入已釋放物件
+        if ($null -eq $outTask -or $outTask.IsCompleted) { try { $msOut.Dispose() } catch {} }
+        if ($null -eq $errTask -or $errTask.IsCompleted) { try { $msErr.Dispose() } catch {} }
     }
 
     $combined = ($stdOut.Trim() + $(if ($stdErr.Trim()) { "`r`n" + $stdErr.Trim() } else { '' })).Trim()
@@ -550,18 +796,35 @@ function Invoke-NativeExe {
     } else {
         Add-Log "[Exec] $dispName $argStr`r`n  => ExitCode=$code$(if ($combined) { "`r`n  " + ($combined -replace "`r?`n", "`r`n  ") } else { '' })"
     }
-    return [PSCustomObject]@{ ExitCode = $code; Output = $combined; Command = "$dispName $argStr" }
+    return [PSCustomObject]@{ ExitCode = $code; TimedOut = $timedOut; Output = $combined; Command = "$dispName $argStr" }
 }
 
 function Invoke-BcdEdit {
-    param([string[]]$Arguments, [switch]$QuietLog, [switch]$SkipStore, [int]$TimeoutMs = 15000)
+    param([string[]]$Arguments, [switch]$QuietLog, [switch]$SkipStore, [switch]$IsWrite, [int]$TimeoutMs = 15000)
     $finalArgs = New-Object System.Collections.ArrayList
-    if ($script:IsOffline -and (-not $SkipStore) -and (-not [string]::IsNullOrWhiteSpace($script:StorePath))) {
+    if ($script:IsOffline -and (-not $SkipStore)) {
+        # [#8] Fail-Closed：離線模式下路徑無效時嚴禁省略 /store 誤改本機 BCD
+        if ([string]::IsNullOrWhiteSpace($script:StorePath) -or (-not [System.IO.File]::Exists($script:StorePath))) {
+            $errMsg = T 'Msg_OfflineNoPath'
+            Add-Log "[BLOCKED] Offline store invariant violated: $errMsg"
+            return [PSCustomObject]@{ ExitCode = 87; TimedOut = $false; Output = $errMsg; Command = 'bcdedit (blocked)' }
+        }
         [void]$finalArgs.Add('/store')
         [void]$finalArgs.Add($script:StorePath)
     }
     foreach ($a in $Arguments) { [void]$finalArgs.Add($a) }
-    return (Invoke-NativeExe -FileName $script:BcdEditExe -Arguments @($finalArgs.ToArray()) -QuietLog:$QuietLog -TimeoutMs $TimeoutMs)
+    $effTimeout = if ($IsWrite -and $TimeoutMs -lt 60000) { 60000 } else { $TimeoutMs }
+    return (Invoke-NativeExe -FileName $script:BcdEditExe -Arguments @($finalArgs.ToArray()) -QuietLog:$QuietLog -TimeoutMs $effTimeout)
+}
+
+function Invoke-BcdWriteChecked {
+    param([string[]]$Arguments, [switch]$SkipStore)
+    $res = Invoke-BcdEdit -Arguments $Arguments -SkipStore:$SkipStore -IsWrite -TimeoutMs 60000
+    if ($res.TimedOut) {
+        [void](Show-MsgBox -Text (T 'Msg_TimeoutReload') -Title (T 'Common_Warn') -Icon Warning)
+        [void](Load-BcdData)
+    }
+    return $res
 }
 
 function Get-PropValues {
@@ -595,6 +858,90 @@ function Test-SameFilePath {
     try { return ([System.IO.Path]::GetFullPath($PathA) -ieq [System.IO.Path]::GetFullPath($PathB)) } catch { return ($PathA -ieq $PathB) }
 }
 
+# [#2] 活體系統 BCD 檔案身分偵測（防範將本機 ESP 的 BCD 當離線檔開啟繞過保護）
+function Resolve-NtDevicePath {
+    param([string]$DosPath)
+    if ([string]::IsNullOrWhiteSpace($DosPath)) { return $null }
+    try {
+        $full = [System.IO.Path]::GetFullPath($DosPath)
+        $root = [System.IO.Path]::GetPathRoot($full)
+        if ([string]::IsNullOrWhiteSpace($root)) { return $null }
+        $drv = $root.TrimEnd('\')
+        if ($drv -match '^[A-Za-z]:$' -and $script:NativeApiReady) {
+            $ntTarget = [BcdWin32Helper]::GetDosDeviceTarget($drv)
+            if (-not [string]::IsNullOrWhiteSpace($ntTarget)) {
+                return ($ntTarget + $full.Substring($drv.Length))
+            }
+        }
+    } catch {}
+    return $null
+}
+
+function Test-IsLiveBcdFile {
+    param([string]$CandidatePath)
+    if ([string]::IsNullOrWhiteSpace($CandidatePath)) { return $false }
+    try {
+        $hiveReg  = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\hivelist' -ErrorAction SilentlyContinue
+        if ($null -ne $hiveReg) {
+            $liveBcdNt = [string]$hiveReg.'\REGISTRY\MACHINE\BCD00000000'
+            if (-not [string]::IsNullOrWhiteSpace($liveBcdNt)) {
+                # [0.12rc N9] 直接比對 GLOBALROOT / NT 裝置路徑形式，不依賴磁碟機代號解析
+                $candNtDirect = $CandidatePath.Trim()
+                if ($candNtDirect -match '^(?i)\\\\[.?]\\GLOBALROOT(.+)$') { $candNtDirect = $Matches[1] }
+                if ([string]::Equals($candNtDirect, $liveBcdNt, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+                if (-not [System.IO.File]::Exists($CandidatePath)) { return $false }
+                $candFull = if ($CandidatePath.StartsWith('\\?\')) { $CandidatePath } else { [System.IO.Path]::GetFullPath($CandidatePath) }
+                $candNt   = Resolve-NtDevicePath -DosPath $candFull
+                if (-not [string]::IsNullOrWhiteSpace($candNt) -and [string]::Equals($candNt, $liveBcdNt, [StringComparison]::OrdinalIgnoreCase)) {
+                    return $true
+                }
+                if ($script:NativeApiReady) {
+                    $liveId = [BcdWin32Helper]::GetFileIdentityKey("\\?\GLOBALROOT$liveBcdNt")
+                    $candId = [BcdWin32Helper]::GetFileIdentityKey($candFull)
+                    if (-not [string]::IsNullOrWhiteSpace($liveId) -and $liveId -eq $candId) {
+                        return $true
+                    }
+                    if ($liveBcdNt -match '^\\Device\\HarddiskVolume\d+(\\.+)$') {
+                        $relSuffix = $Matches[1]
+                        if ($candFull.EndsWith($relSuffix, [StringComparison]::OrdinalIgnoreCase)) {
+                            $candRoot  = [System.IO.Path]::GetPathRoot($candFull).TrimEnd('\')
+                            $devPrefix = $liveBcdNt.Substring(0, $liveBcdNt.Length - $relSuffix.Length)
+                            $candDev   = [BcdWin32Helper]::GetDosDeviceTarget($candRoot)
+                            if ($candDev -eq $devPrefix) { return $true }
+                        }
+                    }
+                }
+            }
+        }
+    } catch {}
+    return $false
+}
+
+# [#21] 磁碟區裝置路徑正規化（統一 partition=C: / HarddiskVolumeN / volume{GUID}）
+function Normalize-DeviceIdentity {
+    param([string]$DeviceStr)
+    if ([string]::IsNullOrWhiteSpace($DeviceStr)) { return '' }
+    $d = $DeviceStr.Trim()
+    if ($d -match '(?i)^partition=([A-Za-z]:)$') {
+        $drv = $Matches[1].ToUpperInvariant()
+        $nt = Resolve-NtDevicePath -DosPath "$drv\"
+        if (-not [string]::IsNullOrWhiteSpace($nt)) { return $nt.TrimEnd('\').ToLowerInvariant() }
+        return "drive:$drv"
+    }
+    if ($d -match '(?i)^partition=(\\Device\\HarddiskVolume\d+)$') {
+        return $Matches[1].ToLowerInvariant()
+    }
+    if ($d -match '(?i)volume(\{[0-9a-fA-F\-]{36}\})') {
+        $volName = "Volume$($Matches[1])"
+        if ($script:NativeApiReady) {
+            $nt = [BcdWin32Helper]::GetDosDeviceTarget($volName)
+            if (-not [string]::IsNullOrWhiteSpace($nt)) { return $nt.TrimEnd('\').ToLowerInvariant() }
+        }
+        return "\\?\$volName".ToLowerInvariant()
+    }
+    return $d.ToLowerInvariant()
+}
+
 function Get-EntryDisplayName {
     param($Entry)
     if ($null -eq $Entry) { return (T 'Tag_NoName') }
@@ -602,7 +949,7 @@ function Get-EntryDisplayName {
     return [string]$Entry.Description
 }
 
-# 直接繫結 WMI ManagementObject 讀取原生 UTF-16 description/locale 及語系無關的核心結構屬性
+# 直接繫結 WMI ManagementObject 讀取原生 UTF-16 description/locale 及語系無關的核心結構屬性（僅活體模式執行）
 function Get-BcdWmiMetaMap {
     $map = @{}
     if ($script:IsOffline) { return $map }
@@ -619,7 +966,14 @@ function Get-BcdWmiMetaMap {
             try {
                 $safeId = $rawId -replace "'", "''"
                 $bcdObj = [wmi]"root\WMI:BcdObject.Id='$safeId',StoreFilePath=''"
-                $descStr = $null; $locStr = $null; $ordArr = $null; $defStr = $null; $toVal = $null; $dbmVal = $null
+                # [0.12rc #3] 以物件類型區分 OS 載入器 (0x10200003)，避免 bootmgr 的同號元素互相污染
+                $objType = [uint32]0
+                try { $objType = [uint32]$o.Type } catch {}
+                $isOsLoaderObj = ($objType -eq [uint32]0x10200003) -or ($objType -eq [uint32]0)
+                $descStr = $null; $locStr = $null; $pathStr = $null; $sysRtStr = $null
+                $ordArr = $null; $seqArr = $null; $defStr = $null; $recStr = $null; $resStr = $null
+                $toVal = $null; $dbmVal = $null; $polVal = $null; $sbVal = $null; $sbaVal = $null; $tsVal = $null
+
                 try {
                     $elDesc = $bcdObj.GetElement([uint32]0x12000004) # BcdLibraryString_Description
                     if ($elDesc.ReturnValue -and $null -ne $elDesc.Element -and $null -ne $elDesc.Element.String) {
@@ -632,12 +986,71 @@ function Get-BcdWmiMetaMap {
                         $locStr = [string]$elLoc.Element.String
                     }
                 } catch {}
+                try {
+                    $elPath = $bcdObj.GetElement([uint32]0x12000002) # BcdLibraryString_ApplicationPath
+                    if ($elPath.ReturnValue -and $null -ne $elPath.Element -and $null -ne $elPath.Element.String) {
+                        $pathStr = [string]$elPath.Element.String
+                    }
+                } catch {}
+                if ($isOsLoaderObj) { try {
+                    $elSys = $bcdObj.GetElement([uint32]0x22000002) # BcdOSLoaderString_SystemRoot
+                    if ($elSys.ReturnValue -and $null -ne $elSys.Element -and $null -ne $elSys.Element.String) {
+                        $sysRtStr = [string]$elSys.Element.String
+                    }
+                } catch {}
+                }
+                if ($isOsLoaderObj) { try {
+                    $elPol = $bcdObj.GetElement([uint32]0x250000c2) # BcdOSLoaderInteger_BootMenuPolicy
+                    if ($elPol.ReturnValue -and $null -ne $elPol.Element) {
+                        $polVal = switch ([uint64]$elPol.Element.Integer) { 0 { 'Legacy' } 1 { 'Standard' } default { "Custom($($elPol.Element.Integer))" } }
+                    }
+                } catch {}
+                }
+                if ($isOsLoaderObj) { try {
+                    $elSb = $bcdObj.GetElement([uint32]0x25000080) # BcdOSLoaderInteger_SafeBoot
+                    if ($elSb.ReturnValue -and $null -ne $elSb.Element) {
+                        $sbVal = switch ([uint64]$elSb.Element.Integer) { 0 { 'Minimal' } 1 { 'Network' } 2 { 'DsRepair' } default { "Custom($($elSb.Element.Integer))" } }
+                    }
+                } catch {}
+                }
+                if ($isOsLoaderObj) { try {
+                    $elSba = $bcdObj.GetElement([uint32]0x26000081) # BcdOSLoaderBoolean_SafeBootAlternateShell
+                    if ($elSba.ReturnValue -and $null -ne $elSba.Element) { $sbaVal = if ([bool]$elSba.Element.Boolean) { 'Yes' } else { 'No' } }
+                } catch {}
+                }
+                if ($isOsLoaderObj) { try {
+                    $elTs = $bcdObj.GetElement([uint32]0x16000049) # BcdLibraryBoolean_AllowPrereleaseSignatures (testsigning) [0.12rc #3 修正]
+                    if ($elTs.ReturnValue -and $null -ne $elTs.Element) { $tsVal = if ([bool]$elTs.Element.Boolean) { 'Yes' } else { 'No' } }
+                } catch {}
+                }
+                if ($isOsLoaderObj) { try {
+                    $elRec = $bcdObj.GetElement([uint32]0x14000008) # BcdLibraryObjectList_RecoverySequence [0.12rc #3 修正]
+                    if ($elRec.ReturnValue -and $null -ne $elRec.Element -and $null -ne $elRec.Element.Ids -and $elRec.Element.Ids.Count -gt 0) {
+                        $candRec = ([string]$elRec.Element.Ids[0]).ToLowerInvariant()
+                        if (Test-ValidBcdId $candRec) { $recStr = $candRec }
+                    }
+                } catch {}
+                }
+                if ($isOsLoaderObj) { try {
+                    $elRes = $bcdObj.GetElement([uint32]0x23000003) # BcdOSLoaderObject_AssociatedResumeObject [0.12rc #3 修正]
+                    if ($elRes.ReturnValue -and $null -ne $elRes.Element -and $null -ne $elRes.Element.Id) {
+                        $candRes = ([string]$elRes.Element.Id).ToLowerInvariant()
+                        if (Test-ValidBcdId $candRes) { $resStr = $candRes }
+                    }
+                } catch {}
+                }
 
                 if ($oid -eq $script:BootMgrId -or $oid -eq $script:FwBootMgrId) {
                     try {
                         $elOrd = $bcdObj.GetElement([uint32]0x24000001) # DisplayOrder
                         if ($elOrd.ReturnValue -and $null -ne $elOrd.Element -and $null -ne $elOrd.Element.Ids) {
                             $ordArr = @($elOrd.Element.Ids | ForEach-Object { ([string]$_).ToLowerInvariant() } | Where-Object { Test-ValidBcdId $_ })
+                        }
+                    } catch {}
+                    try {
+                        $elSeq = $bcdObj.GetElement([uint32]0x24000002) # BootSequence
+                        if ($elSeq.ReturnValue -and $null -ne $elSeq.Element -and $null -ne $elSeq.Element.Ids) {
+                            $seqArr = @($elSeq.Element.Ids | ForEach-Object { ([string]$_).ToLowerInvariant() } | Where-Object { Test-ValidBcdId $_ })
                         }
                     } catch {}
                     if ($oid -eq $script:BootMgrId) {
@@ -660,12 +1073,21 @@ function Get-BcdWmiMetaMap {
                 }
 
                 $map[$oid] = [PSCustomObject]@{
-                    Description     = $descStr
-                    Locale          = $locStr
-                    DisplayOrder    = $ordArr
-                    DefaultId       = $defStr
-                    Timeout         = $toVal
-                    DisplayBootMenu = $dbmVal
+                    Description            = $descStr
+                    Locale                 = $locStr
+                    Path                   = $pathStr
+                    SystemRoot             = $sysRtStr
+                    BootMenuPolicy         = $polVal
+                    SafeBoot               = $sbVal
+                    SafeBootAlternateShell = $sbaVal
+                    TestSigning            = $tsVal
+                    RecoveryId             = $recStr
+                    ResumeId               = $resStr
+                    DisplayOrder           = $ordArr
+                    BootSequence           = $seqArr
+                    DefaultId              = $defStr
+                    Timeout                = $toVal
+                    DisplayBootMenu        = $dbmVal
                 }
             } catch {} finally {
                 if ($null -ne $bcdObj) { try { $bcdObj.Dispose() } catch {} }
@@ -712,7 +1134,9 @@ function Format-LocationLabel {
             if ($script:DriveDiskMap.ContainsKey($drvKey)) { $hint = "[$drvKey $($script:DriveDiskMap[$drvKey])] " }
         } elseif ($dev -match '(?i)^partition=\\Device\\HarddiskVolume(\d+)$') {
             $volTag = "Vol$($Matches[1])"
-            if ($script:BootMgrDevice -and ($dev -ieq $script:BootMgrDevice)) {
+            $normDev = Normalize-DeviceIdentity $dev
+            $normBm  = Normalize-DeviceIdentity $script:BootMgrDevice
+            if ($normBm -and ($normDev -eq $normBm)) {
                 $hint = "[$(T 'Tag_CurEfi')/$volTag] "
             } else {
                 $hint = "[$(T 'Tag_OtherEfi')/$volTag] "
@@ -745,6 +1169,11 @@ function Parse-BcdText {
         [void]$cur.RawLines.Add($line)
         if ($line -match '^\s+(\S.*)$' -and $null -ne $lastKey) {
             [void]$cur.Props[$lastKey].Add($Matches[1].Trim())
+        } elseif ($line -match '^(.+?)\s{2,}(\S.*)$') {
+            # [0.12rc #2] bcdedit 以多個空白對齊值欄；先以雙空白切分，保留多詞本地化鍵名 (如 OS 裝置)
+            $lastKey = $Matches[1].Trim(); $val = $Matches[2].Trim()
+            if (-not $cur.Props.Contains($lastKey)) { $cur.Props[$lastKey] = New-Object System.Collections.ArrayList }
+            [void]$cur.Props[$lastKey].Add($val)
         } elseif ($line -match '^(\S+)\s+(.+)$') {
             $lastKey = $Matches[1].Trim(); $val = $Matches[2].Trim()
             if (-not $cur.Props.Contains($lastKey)) { $cur.Props[$lastKey] = New-Object System.Collections.ArrayList }
@@ -754,89 +1183,177 @@ function Parse-BcdText {
     if ($null -ne $cur) { [void]$blocks.Add($cur) }
 
     $parsed = New-Object System.Collections.ArrayList
+    $unidIdx = 0
+    $knownKeyPattern = '^(?i)(identifier|識別碼|标识符|description|描述|說明|说明|device|裝置|设备|osdevice|OS裝置|OS 裝置|os装置|OS 设备|作業系統裝置|操作系统装置|systemroot|系統根目錄|系统根目录|path|路徑|路径|locale|地區設定|区域设置|default|預設|默认|recoverysequence|復原順序|恢复顺序|resumeobject|繼續物件|继续对象|timeout|逾時|超时|bootmenupolicy|safeboot|safebootalternateshell|testsigning|displaybootmenu|displayorder|顯示順序|显示顺序|bootsequence|開機順序|启动顺序|ramdisksdidevice|ramdisksdipath|inherit|繼承|继承)'
+
     foreach ($blk in $blocks) {
         $idRaw = Get-PropFirst -Props $blk.Props -Names @('identifier', '識別碼', '标识符')
+        $idViaKnownKey = ($idRaw -match '^\s*(\{[^\}]+\})\s*$')
         $id = ''
-        if ($idRaw -match '(\{[^\}]+\})') {
+        if ($idViaKnownKey) {
             $id = $Matches[1].ToLowerInvariant()
         } else {
-            $guidLines = @($blk.RawLines | Where-Object { $_ -match '\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}' })
-            if ($guidLines.Count -gt 0 -and $guidLines[0] -match '(\{[^\}]+\})') { $id = $Matches[1].ToLowerInvariant() }
-        }
-        if (Test-ValidBcdId $id) {
-            $desc   = Get-PropFirst -Props $blk.Props -Names @('description', '描述', '說明', '说明')
-            $dev    = Get-PropFirst -Props $blk.Props -Names @('device', '裝置', '设备')
-            $osDev  = Get-PropFirst -Props $blk.Props -Names @('osdevice', 'OS裝置', 'os装置', '作業系統裝置')
-            $sysRt  = Get-PropFirst -Props $blk.Props -Names @('systemroot')
-            $path   = Get-PropFirst -Props $blk.Props -Names @('path', '路徑', '路径')
-            $loc    = Get-PropFirst -Props $blk.Props -Names @('locale', '地區設定', '区域设置')
-            $defRaw = Get-PropFirst -Props $blk.Props -Names @('default', '預設', '默认')
-            $defId  = if ($defRaw -match '(\{[^\}]+\})' -and (Test-ValidBcdId $Matches[1])) { $Matches[1].ToLowerInvariant() } else { '' }
-            $recRaw = Get-PropFirst -Props $blk.Props -Names @('recoverysequence')
-            $recId  = if ($recRaw -match '(\{[^\}]+\})' -and (Test-ValidBcdId $Matches[1])) { $Matches[1].ToLowerInvariant() } else { '' }
-            $resRaw = Get-PropFirst -Props $blk.Props -Names @('resumeobject')
-            $resId  = if ($resRaw -match '(\{[^\}]+\})' -and (Test-ValidBcdId $Matches[1])) { $Matches[1].ToLowerInvariant() } else { '' }
-            $toRaw  = Get-PropFirst -Props $blk.Props -Names @('timeout', '逾時', '超时')
-            $bmpRaw = Get-PropFirst -Props $blk.Props -Names @('bootmenupolicy')
-            $sbRaw  = Get-PropFirst -Props $blk.Props -Names @('safeboot')
-            $sbaRaw = Get-PropFirst -Props $blk.Props -Names @('safebootalternateshell')
-            $tsRaw  = Get-PropFirst -Props $blk.Props -Names @('testsigning')
-            $dbmRaw = Get-PropFirst -Props $blk.Props -Names @('displaybootmenu')
-
-            $ordIds = New-Object System.Collections.ArrayList
-            foreach ($ov in @(Get-PropValues -Props $blk.Props -Names @('displayorder', '顯示順序', '显示顺序'))) {
-                foreach ($m in [regex]::Matches([string]$ov, '\{[^\}]+\}')) {
-                    $cand = $m.Value.ToLowerInvariant()
-                    if (Test-ValidBcdId $cand) { [void]$ordIds.Add($cand) }
+            # [#5] 僅檢查分隔線後第一列屬性（無論語系皆為 identifier），絕不從內文推測其他 GUID
+            $firstKey = $null
+            foreach ($pk in $blk.Props.Keys) { $firstKey = $pk; break }
+            if ($null -ne $firstKey -and $blk.Props[$firstKey].Count -gt 0) {
+                $firstVal = [string]$blk.Props[$firstKey][0]
+                if ($firstVal -match '^\s*(\{[^\}]+\})\s*$') {
+                    $id = $Matches[1].ToLowerInvariant()
                 }
             }
-            $seqIds = New-Object System.Collections.ArrayList
-            foreach ($sv in @(Get-PropValues -Props $blk.Props -Names @('bootsequence'))) {
-                foreach ($m in [regex]::Matches([string]$sv, '\{[^\}]+\}')) {
-                    $cand = $m.Value.ToLowerInvariant()
-                    if (Test-ValidBcdId $cand) { [void]$seqIds.Add($cand) }
+        }
+
+        $unidentified = $false
+        if (-not (Test-ValidBcdId $id)) {
+            $unidIdx++
+            $id = "unidentified-$unidIdx"
+            $unidentified = $true
+        }
+
+        # [0.12rc #2] 僅當 identifier 不是經已知 en/tc/sc 鍵名辨識、且含未知非 ASCII 鍵時才標記 PartialParse；
+        # 避免中文 BCD 因額外中文字段被誤鎖唯讀，未知語系仍維持唯讀保護
+        $partialParse = $false
+        if (-not $idViaKnownKey) {
+            foreach ($pk in $blk.Props.Keys) {
+                if ($pk -match '[^\x00-\x7F]' -and $pk -notmatch $knownKeyPattern) {
+                    $partialParse = $true
+                    break
                 }
             }
-
-            $isResume     = ($blk.Type -match '(?i)Resume|休眠|繼續|继续') -or ($path -match '(?i)\\winresume\.(efi|exe)$')
-            $isDevOptions = ($blk.Type -match '(?i)Device\s*Options|裝置選項|设备选项')
-            $isFwApp      = ($blk.Type -match '(?i)Firmware\s*Application|韌體應用程式|固件应用程序|101fffff')
-            $isWinRe      = ($dev -match '(?i)^ramdisk=') -or ($osDev -match '(?i)^ramdisk=')
-            $isOs         = (-not $isResume) -and (-not $isDevOptions) -and (-not $isFwApp) -and (-not $isWinRe) -and ((-not [string]::IsNullOrWhiteSpace($osDev)) -or (-not [string]::IsNullOrWhiteSpace($sysRt)) -or ($blk.Type -match '(?i)Loader|載入器|加载器'))
-            $isWinEfi     = ($path -match '(?i)\\efi\\microsoft\\boot\\bootmgfw\.efi$') -or ($path -match '(?i)\\efi\\boot\\boot(x64|aa64|ia32)\.efi$')
-
-            [void]$parsed.Add([PSCustomObject]@{
-                Id = [string]$id; Type = [string]$blk.Type; Description = [string]$desc; UnicodePatched = $false
-                Device = [string]$dev; OsDevice = [string]$osDev; SystemRoot = [string]$sysRt; Path = [string]$path
-                Locale = [string]$loc; DefaultId = [string]$defId; RecoveryId = [string]$recId; ResumeId = [string]$resId
-                Timeout = [string]$toRaw; BootMenuPolicy = [string]$bmpRaw
-                SafeBoot = [string]$sbRaw; SafeBootAlternateShell = [string]$sbaRaw; TestSigning = [string]$tsRaw
-                DisplayBootMenu = [string]$dbmRaw; DisplayOrder = $ordIds; BootSequence = $seqIds
-                IsResume = [bool]$isResume; IsDeviceOptions = [bool]$isDevOptions; IsFirmwareApp = [bool]$isFwApp
-                IsWinRe = [bool]$isWinRe; IsOsLoader = [bool]$isOs; IsWinEfiPath = [bool]$isWinEfi
-                RawText = ($blk.RawLines -join "`r`n")
-            })
         }
+
+        $desc   = Get-PropFirst -Props $blk.Props -Names @('description', '描述', '說明', '说明')
+        $dev    = Get-PropFirst -Props $blk.Props -Names @('device', '裝置', '设备')
+        $osDev  = Get-PropFirst -Props $blk.Props -Names @('osdevice', 'OS裝置', 'OS 裝置', 'os装置', 'OS 设备', '作業系統裝置', '操作系统装置')
+        $sysRt  = Get-PropFirst -Props $blk.Props -Names @('systemroot', '系統根目錄', '系统根目录')
+        $path   = Get-PropFirst -Props $blk.Props -Names @('path', '路徑', '路径')
+        $loc    = Get-PropFirst -Props $blk.Props -Names @('locale', '地區設定', '区域设置')
+        $defRaw = Get-PropFirst -Props $blk.Props -Names @('default', '預設', '默认')
+        $defId  = if ($defRaw -match '(\{[^\}]+\})' -and (Test-ValidBcdId $Matches[1])) { $Matches[1].ToLowerInvariant() } else { '' }
+        $recRaw = Get-PropFirst -Props $blk.Props -Names @('recoverysequence', '復原順序', '恢复顺序')
+        $recId  = if ($recRaw -match '(\{[^\}]+\})' -and (Test-ValidBcdId $Matches[1])) { $Matches[1].ToLowerInvariant() } else { '' }
+        $resRaw = Get-PropFirst -Props $blk.Props -Names @('resumeobject', '繼續物件', '继续对象')
+        $resId  = if ($resRaw -match '(\{[^\}]+\})' -and (Test-ValidBcdId $Matches[1])) { $Matches[1].ToLowerInvariant() } else { '' }
+        $toRaw  = Get-PropFirst -Props $blk.Props -Names @('timeout', '逾時', '超时')
+        $bmpRaw = Get-PropFirst -Props $blk.Props -Names @('bootmenupolicy')
+        $sbRaw  = Get-PropFirst -Props $blk.Props -Names @('safeboot')
+        $sbaRaw = Get-PropFirst -Props $blk.Props -Names @('safebootalternateshell')
+        $tsRaw  = Get-PropFirst -Props $blk.Props -Names @('testsigning')
+        $dbmRaw = Get-PropFirst -Props $blk.Props -Names @('displaybootmenu')
+        $sdiDev = Get-PropFirst -Props $blk.Props -Names @('ramdisksdidevice')
+        $sdiPth = Get-PropFirst -Props $blk.Props -Names @('ramdisksdipath')
+
+        $ordIds = New-Object System.Collections.ArrayList
+        foreach ($ov in @(Get-PropValues -Props $blk.Props -Names @('displayorder', '顯示順序', '显示顺序'))) {
+            foreach ($m in [regex]::Matches([string]$ov, '\{[^\}]+\}')) {
+                $cand = $m.Value.ToLowerInvariant()
+                if (Test-ValidBcdId $cand) { [void]$ordIds.Add($cand) }
+            }
+        }
+        $seqIds = New-Object System.Collections.ArrayList
+        foreach ($sv in @(Get-PropValues -Props $blk.Props -Names @('bootsequence', '開機順序', '启动顺序'))) {
+            foreach ($m in [regex]::Matches([string]$sv, '\{[^\}]+\}')) {
+                $cand = $m.Value.ToLowerInvariant()
+                if (Test-ValidBcdId $cand) { [void]$seqIds.Add($cand) }
+            }
+        }
+
+        $isResume     = ($blk.Type -match '(?i)Resume|休眠|繼續|继续') -or ($path -match '(?i)\\winresume\.(efi|exe)$')
+        $isDevOptions = ($blk.Type -match '(?i)Device\s*Options|裝置選項|设备选项')
+        $isFwApp      = ($blk.Type -match '(?i)Firmware\s*Application|韌體應用程式|固件应用程序|101fffff')
+        $isWinRe      = ($dev -match '(?i)^ramdisk=') -or ($osDev -match '(?i)^ramdisk=')
+        $isOs         = (-not $unidentified) -and (-not $isResume) -and (-not $isDevOptions) -and (-not $isFwApp) -and (-not $isWinRe) -and ((-not [string]::IsNullOrWhiteSpace($osDev)) -or (-not [string]::IsNullOrWhiteSpace($sysRt)) -or ($blk.Type -match '(?i)Loader|載入器|加载器'))
+        $isWinEfi     = ($path -match '(?i)\\efi\\microsoft\\boot\\bootmgfw\.efi$') -or ($path -match '(?i)\\efi\\boot\\boot(x64|aa64|ia32)\.efi$')
+
+        [void]$parsed.Add([PSCustomObject]@{
+            Id = [string]$id; Type = [string]$blk.Type; Description = [string]$desc; UnicodePatched = $false
+            Unidentified = [bool]$unidentified; PartialParse = [bool]$partialParse
+            Device = [string]$dev; OsDevice = [string]$osDev; SystemRoot = [string]$sysRt; Path = [string]$path
+            Locale = [string]$loc; DefaultId = [string]$defId; RecoveryId = [string]$recId; ResumeId = [string]$resId
+            Timeout = [string]$toRaw; BootMenuPolicy = [string]$bmpRaw
+            SafeBoot = [string]$sbRaw; SafeBootAlternateShell = [string]$sbaRaw; TestSigning = [string]$tsRaw
+            DisplayBootMenu = [string]$dbmRaw; DisplayOrder = $ordIds; BootSequence = $seqIds
+            RamdiskSdiDevice = [string]$sdiDev; RamdiskSdiPath = [string]$sdiPth
+            IsResume = [bool]$isResume; IsDeviceOptions = [bool]$isDevOptions; IsFirmwareApp = [bool]$isFwApp
+            IsWinRe = [bool]$isWinRe; IsOsLoader = [bool]$isOs; IsWinEfiPath = [bool]$isWinEfi
+            RawText = ($blk.RawLines -join "`r`n")
+        })
     }
     return @($parsed.ToArray())
 }
 
+# [#20] 診斷引擎：區分 Ok / NotChecked / Warn / Error（包含 ramdisk .wim 與 BitLocker 鎖定磁碟區）
 function Compute-EntryDiagnosisRaw {
     param([string]$Id)
     if (-not $script:Entries.ContainsKey($Id)) { return [PSCustomObject]@{ Level = 'Error'; Key = 'Diag_Orphan'; Arg = $null } }
     $e = $script:Entries[$Id]
-    if ($script:ProtectedIds -contains $Id) { return [PSCustomObject]@{ Level = 'Ok'; Key = 'Diag_Ok'; Arg = $null } }
+    if ($e.Unidentified) { return [PSCustomObject]@{ Level = 'Error'; Key = 'Diag_Unidentified'; Arg = $null } }
+    if ($script:ProtectedIds -contains $Id -or $e.IsDeviceOptions) { return [PSCustomObject]@{ Level = 'NotChecked'; Key = 'Diag_SysProtected'; Arg = $null } }
     if (($e.Device -match '(?i)\bunknown\b|未知|不明') -or ($e.OsDevice -match '(?i)\bunknown\b|未知|不明')) {
         return [PSCustomObject]@{ Level = 'Warn'; Key = 'Diag_UnknownDev'; Arg = $null }
     }
-    if ($script:IsOffline) { return [PSCustomObject]@{ Level = 'Ok'; Key = 'Diag_OfflineSkip'; Arg = $null } }
+    if ($script:IsOffline) { return [PSCustomObject]@{ Level = 'NotChecked'; Key = 'Diag_OfflineSkip'; Arg = $null } }
 
-    if ($e.Device -match '(?i)^(locate|ramdisk)=') {
+    # [0.12rc N3] 檢查 ramdisk 實體映像檔：有代號 [C:] 與無代號 [\Device\HarddiskVolumeN] 兩種形式；
+    # 已驗證存在的 ramdisk 不再落入 NotChecked
+    $rdVerified = @{}
+    foreach ($rdVal in @($e.Device, $e.OsDevice)) {
+        if ($rdVal -match '(?i)^ramdisk=\[([A-Za-z]:)\](\\[^,\}]+)') {
+            $rDrv = $Matches[1]; $rPth = $Matches[2]
+            if (-not [System.IO.Directory]::Exists("$rDrv\")) {
+                return [PSCustomObject]@{ Level = 'Warn'; Key = 'Diag_Unmounted'; Arg = $rDrv }
+            }
+            if ([System.IO.File]::Exists("$rDrv$rPth")) {
+                $rdVerified[$rdVal] = $true
+            } else {
+                try {
+                    [void][System.IO.Directory]::GetFiles("$rDrv\")
+                    return [PSCustomObject]@{ Level = 'Warn'; Key = 'Diag_BootFileMiss'; Arg = $null }
+                } catch {
+                    return [PSCustomObject]@{ Level = 'Warn'; Key = 'Diag_LockedVol'; Arg = $rDrv }
+                }
+            }
+        } elseif ($rdVal -match '(?i)^ramdisk=\[(\\Device\\HarddiskVolume\d+)\](\\[^,\}]+)') {
+            $rVolRoot = "\\?\GLOBALROOT$($Matches[1])"; $rPth = $Matches[2]
+            try {
+                if ([System.IO.Directory]::Exists("$rVolRoot\")) {
+                    if ([System.IO.File]::Exists("$rVolRoot$rPth")) {
+                        $rdVerified[$rdVal] = $true
+                    } else {
+                        return [PSCustomObject]@{ Level = 'Warn'; Key = 'Diag_BootFileMiss'; Arg = $null }
+                    }
+                }
+            } catch {}
+        }
+    }
+    # ramdisksdi 實體檔案檢查（有代號形式）
+    if ($e.RamdiskSdiDevice -match '(?i)^partition=([A-Za-z]:)$' -and $e.RamdiskSdiPath) {
+        $sdiDrv = $Matches[1]
+        if ([System.IO.Directory]::Exists("$sdiDrv\") -and (-not [System.IO.File]::Exists("$sdiDrv$($e.RamdiskSdiPath)"))) {
+            try {
+                [void][System.IO.Directory]::GetFiles("$sdiDrv\")
+                return [PSCustomObject]@{ Level = 'Warn'; Key = 'Diag_BootFileMiss'; Arg = $null }
+            } catch {
+                return [PSCustomObject]@{ Level = 'Warn'; Key = 'Diag_LockedVol'; Arg = $sdiDrv }
+            }
+        }
+    }
+
+    if (($e.Device -match '(?i)^ramdisk=') -and $rdVerified.ContainsKey([string]$e.Device)) {
+        # 已驗證 ramdisk 映像存在，繼續檢查 OsDevice，不回報 NotChecked
+    } elseif ($e.Device -match '(?i)^(locate|ramdisk|vhd)=') {
+        return [PSCustomObject]@{ Level = 'NotChecked'; Key = 'Diag_DynamicPath'; Arg = $null }
     } elseif ($e.Device -match '(?i)^partition=([A-Za-z]:)$') {
         $devDrv = $Matches[1]
         if (-not [System.IO.Directory]::Exists("$devDrv\")) { return [PSCustomObject]@{ Level = 'Warn'; Key = 'Diag_Unmounted'; Arg = $devDrv } }
         if ($e.Path -and $e.Path.StartsWith('\') -and (-not [System.IO.File]::Exists("$devDrv$($e.Path)"))) {
-            return [PSCustomObject]@{ Level = 'Warn'; Key = 'Diag_BootFileMiss'; Arg = $null }
+            try {
+                [void][System.IO.Directory]::GetFiles("$devDrv\")
+                return [PSCustomObject]@{ Level = 'Warn'; Key = 'Diag_BootFileMiss'; Arg = $null }
+            } catch {
+                return [PSCustomObject]@{ Level = 'Warn'; Key = 'Diag_LockedVol'; Arg = $devDrv }
+            }
         }
     } elseif ($e.Device -match '(?i)^partition=(\\Device\\HarddiskVolume\d+)$') {
         $volRoot = "\\?\GLOBALROOT$($Matches[1])"
@@ -845,18 +1362,36 @@ function Compute-EntryDiagnosisRaw {
                 if ($e.Path -and $e.Path.StartsWith('\') -and (-not [System.IO.File]::Exists("$volRoot$($e.Path)"))) {
                     return [PSCustomObject]@{ Level = 'Warn'; Key = 'Diag_EfiFileMiss'; Arg = $null }
                 }
+            } else {
+                return [PSCustomObject]@{ Level = 'NotChecked'; Key = 'Diag_DynamicPath'; Arg = $null }
             }
-        } catch {}
+        } catch {
+            return [PSCustomObject]@{ Level = 'NotChecked'; Key = 'Diag_DynamicPath'; Arg = $null }
+        }
+    } elseif ($e.Device -match '(?i)volume\{') {
+        return [PSCustomObject]@{ Level = 'NotChecked'; Key = 'Diag_DynamicPath'; Arg = $null }
     }
 
-    if ($e.OsDevice -match '(?i)^(locate|ramdisk)=') {
+    if (($e.OsDevice -match '(?i)^ramdisk=') -and $rdVerified.ContainsKey([string]$e.OsDevice)) {
+        # 已驗證 ramdisk 映像存在
+    } elseif ($e.OsDevice -match '(?i)^(locate|ramdisk|vhd)=') {
+        return [PSCustomObject]@{ Level = 'NotChecked'; Key = 'Diag_DynamicPath'; Arg = $null }
     } elseif ($e.OsDevice -match '(?i)^partition=([A-Za-z]:)$') {
         $osDrv = $Matches[1]
         if (-not [System.IO.Directory]::Exists("$osDrv\")) { return [PSCustomObject]@{ Level = 'Warn'; Key = 'Diag_SysUnmounted'; Arg = $osDrv } }
         if ($e.SystemRoot -and $e.SystemRoot.StartsWith('\') -and (-not [System.IO.Directory]::Exists("$osDrv$($e.SystemRoot)"))) {
-            return [PSCustomObject]@{ Level = 'Warn'; Key = 'Diag_SysDirMiss'; Arg = $null }
+            try {
+                [void][System.IO.Directory]::GetFiles("$osDrv\")
+                return [PSCustomObject]@{ Level = 'Warn'; Key = 'Diag_SysDirMiss'; Arg = $null }
+            } catch {
+                return [PSCustomObject]@{ Level = 'Warn'; Key = 'Diag_LockedVol'; Arg = $osDrv }
+            }
         }
+    } elseif ($e.OsDevice -match '(?i)^partition=(\\Device\\HarddiskVolume\d+|volume\{)') {
+        return [PSCustomObject]@{ Level = 'NotChecked'; Key = 'Diag_DynamicPath'; Arg = $null }
     }
+
+    if ($e.PartialParse) { return [PSCustomObject]@{ Level = 'NotChecked'; Key = 'Diag_PartialParse'; Arg = $null } }
     return [PSCustomObject]@{ Level = 'Ok'; Key = 'Diag_Ok'; Arg = $null }
 }
 
@@ -870,7 +1405,7 @@ function Get-EntryDiagnosis {
     return [PSCustomObject]@{ Level = $raw.Level; Text = $txt }
 }
 
-# ===== 當前系統進入途徑判斷 & 三次確認防呆 =====
+# ===== 當前系統進入途徑判斷（#21 磁碟區正規化 + unknown 警告強化） & 三次確認防呆 =====
 function Get-CurrentBootPathReasons {
     param([string]$Id, [ValidateSet('Delete', 'HideMenu', 'HideFw')][string]$Action)
     if ([string]::IsNullOrWhiteSpace($Id)) { return @() }
@@ -882,7 +1417,9 @@ function Get-CurrentBootPathReasons {
 
     if ((-not $script:IsOffline) -and $script:CurrentId -and ($Id -eq $script:CurrentId)) { [void]$reasons.Add((T 'Reason_Current')) }
     if ($null -ne $curEntry -and $null -ne $e -and ($Id -ne $script:CurrentId) -and $e.IsOsLoader) {
-        if ($e.OsDevice -and $curEntry.OsDevice -and ($e.OsDevice -ieq $curEntry.OsDevice) -and
+        $normTargetOs = Normalize-DeviceIdentity $e.OsDevice
+        $normCurOs    = Normalize-DeviceIdentity $curEntry.OsDevice
+        if (-not [string]::IsNullOrWhiteSpace($normTargetOs) -and ($normTargetOs -eq $normCurOs) -and
             $e.SystemRoot -and $curEntry.SystemRoot -and ($e.SystemRoot -ieq $curEntry.SystemRoot)) {
             [void]$reasons.Add((T 'Reason_SameSys' @($e.OsDevice, $e.SystemRoot)))
         }
@@ -890,12 +1427,18 @@ function Get-CurrentBootPathReasons {
     if ($script:DefaultId -and ($Id -eq $script:DefaultId)) { [void]$reasons.Add((T 'Reason_Default')) }
     if ($Id -eq $script:BootMgrId) { [void]$reasons.Add((T 'Reason_BootMgr')) }
 
+    $isUnknownDev = ($null -ne $e -and (($e.Device -match '(?i)\bunknown\b|未知|不明') -or ($e.OsDevice -match '(?i)\bunknown\b|未知|不明')))
+    if ($isUnknownDev) {
+        [void]$reasons.Add((T 'Reason_UnknownDev'))
+    }
+
     # [L9] UEFI 韌體相關風險僅於 Delete / HideFw 時觸發（分頁 1 隱藏不影響 NVRAM）
     if ((-not $script:IsOffline) -and ($Action -in @('Delete', 'HideFw'))) {
         if ($script:FwOrder.Count -gt 0 -and $script:FwOrder[0] -eq $Id) { [void]$reasons.Add((T 'Reason_FwFirst')) }
-        $isUnknownDev = ($null -ne $e -and ($e.Device -match '(?i)\bunknown\b|未知|不明'))
-        if ($null -ne $e -and $e.IsWinEfiPath -and (-not $isUnknownDev)) {
-            $sameEfiDev = ($null -ne $mgrEntry -and $e.Device -and $mgrEntry.Device -and ($e.Device -ieq $mgrEntry.Device))
+        if ($null -ne $e -and $e.IsWinEfiPath) {
+            $normEntDev = Normalize-DeviceIdentity $e.Device
+            $normMgrDev = if ($null -ne $mgrEntry) { Normalize-DeviceIdentity $mgrEntry.Device } else { '' }
+            $sameEfiDev = (-not $isUnknownDev) -and (-not [string]::IsNullOrWhiteSpace($normMgrDev)) -and ($normEntDev -eq $normMgrDev)
             if ($sameEfiDev) { [void]$reasons.Add((T 'Reason_SameEfi' @($e.Path))) }
             else { [void]$reasons.Add((T 'Reason_WinEfi' @($e.Path))) }
         }
@@ -923,11 +1466,15 @@ function Get-CurrentBootPathReasons {
 }
 
 function Confirm-BitLockerRisk {
-    param([string]$ActionDesc)
-    if ($script:IsOffline -or (-not $script:BitLockerOn)) { return $true }
-    $ans = Show-MsgBox -Text (T 'Bl_RiskMsg' @($ActionDesc)) -Title (T 'Bl_RiskTitle') -Buttons YesNo -Icon Warning -DefaultButton Button2
+    param([string]$ActionDesc, [string]$TargetDrive = '')
+    # [#4] 每次危險操作前重新偵測 BitLocker（離線模式亦檢查目標磁碟區）
+    $bl = Test-BitLockerStatus -TargetDrive $TargetDrive
+    $script:BitLockerOn = ($bl.State -ne 'Off')
+    Update-ModeBanner
+    if ($bl.State -eq 'Off') { return $true }
+    $ans = Show-MsgBox -Text (T 'Bl_RiskMsgState' @($bl.Detail, $ActionDesc)) -Title (T 'Bl_RiskTitle') -Buttons YesNo -Icon Warning -DefaultButton Button2
     if ($ans -ne 'Yes') {
-        Add-Log "[Blocked] BitLocker risk cancelled: $ActionDesc"
+        Add-Log "[Blocked] BitLocker risk ($($bl.State)) cancelled: $ActionDesc"
         return $false
     }
     return $true
@@ -936,15 +1483,20 @@ function Confirm-BitLockerRisk {
 function Show-TripleFinalDialog {
     param([string]$ActionLabel, [string]$TargetLabel, [string]$TargetId, [string[]]$Reasons)
     $fn = Get-UiFontName
+    $cleanHex = ($TargetId -replace '[^0-9a-fA-F]', '').ToUpperInvariant()
+    $suffix   = if ($cleanHex.Length -ge 4) { $cleanHex.Substring($cleanHex.Length - 4) } else { 'BOOT' }
+    $expectedCode = "CONFIRM-$suffix"
+
     $dlg = New-Object System.Windows.Forms.Form
     $dlg.Text = T 'Triple_Title'
     $dlg.AutoScaleDimensions = New-Object System.Drawing.SizeF(96, 96)
     $dlg.AutoScaleMode = 'Dpi'
-    $dlg.Size = New-Object System.Drawing.Size(560, 410)
+    $dlg.Size = New-Object System.Drawing.Size(560, 420)
     $dlg.FormBorderStyle = 'FixedDialog'
     $dlg.StartPosition = 'CenterParent'
     $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
-    $dlg.Font = New-Object System.Drawing.Font($fn, 9.5)
+    $dlgFonts = New-Object System.Collections.ArrayList
+    $dlg.Font = New-Object System.Drawing.Font($fn, 9.5); [void]$dlgFonts.Add($dlg.Font)
 
     $pnlHead = New-Object System.Windows.Forms.Panel
     $pnlHead.Dock = 'Top'; $pnlHead.Height = 52
@@ -954,7 +1506,7 @@ function Show-TripleFinalDialog {
     $lblHead = New-Object System.Windows.Forms.Label
     $lblHead.Text = T 'Triple_Banner'
     $lblHead.ForeColor = [System.Drawing.Color]::White
-    $lblHead.Font = New-Object System.Drawing.Font($fn, 10, [System.Drawing.FontStyle]::Bold)
+    $lblHead.Font = New-Object System.Drawing.Font($fn, 10, [System.Drawing.FontStyle]::Bold); [void]$dlgFonts.Add($lblHead.Font)
     $lblHead.SetBounds(14, 15, 520, 24)
     [void]$pnlHead.Controls.Add($lblHead)
 
@@ -968,45 +1520,58 @@ function Show-TripleFinalDialog {
     [void]$dlg.Controls.Add($txtInfo)
 
     $lblPrompt = New-Object System.Windows.Forms.Label
-    $lblPrompt.Text = T 'Triple_Prompt'
-    $lblPrompt.Font = New-Object System.Drawing.Font($fn, 9.5, [System.Drawing.FontStyle]::Bold)
+    $lblPrompt.Text = T 'Triple_PromptCode' @($expectedCode)
+    $lblPrompt.Font = New-Object System.Drawing.Font($fn, 9.5, [System.Drawing.FontStyle]::Bold); [void]$dlgFonts.Add($lblPrompt.Font)
     $lblPrompt.ForeColor = [System.Drawing.Color]::DarkRed
-    $lblPrompt.SetBounds(16, 244, 512, 24)
+    $lblPrompt.SetBounds(16, 242, 512, 28)
     [void]$dlg.Controls.Add($lblPrompt)
 
     $tbCode = New-Object System.Windows.Forms.TextBox
-    $tbCode.SetBounds(16, 272, 512, 28)
-    $tbCode.Font = New-Object System.Drawing.Font('Consolas', 11, [System.Drawing.FontStyle]::Bold)
+    $tbCode.SetBounds(16, 276, 512, 28)
+    $tbCode.Font = New-Object System.Drawing.Font('Consolas', 11, [System.Drawing.FontStyle]::Bold); [void]$dlgFonts.Add($tbCode.Font)
     [void]$dlg.Controls.Add($tbCode)
 
     $btnExec = New-Object System.Windows.Forms.Button
     $btnExec.Text = T 'Triple_BtnExec'
     $btnExec.DialogResult = 'OK'; $btnExec.Enabled = $false
     $btnExec.ForeColor = [System.Drawing.Color]::DarkRed
-    $btnExec.Font = New-Object System.Drawing.Font($fn, 9.5, [System.Drawing.FontStyle]::Bold)
-    $btnExec.SetBounds(254, 316, 160, 34)
+    $btnExec.Font = New-Object System.Drawing.Font($fn, 9.5, [System.Drawing.FontStyle]::Bold); [void]$dlgFonts.Add($btnExec.Font)
+    $btnExec.SetBounds(254, 322, 160, 34)
     [void]$dlg.Controls.Add($btnExec)
 
     $btnCancel = New-Object System.Windows.Forms.Button
     $btnCancel.Text = T 'Triple_BtnCancel'
     $btnCancel.DialogResult = 'Cancel'
-    $btnCancel.SetBounds(422, 316, 106, 34)
+    $btnCancel.SetBounds(422, 322, 106, 34)
     [void]$dlg.Controls.Add($btnCancel)
 
     $dlg.CancelButton = $btnCancel
     $tbCode.Add_TextChanged({
         $v = $tbCode.Text.Trim()
-        $btnExec.Enabled = ($v -ieq 'YES' -or $v -eq '確認' -or $v -eq '确认')
+        $btnExec.Enabled = [string]::Equals($v, $expectedCode, [StringComparison]::OrdinalIgnoreCase)
     })
     $dlg.Add_Shown({ $tbCode.Focus() })
 
+    $prevWait = if ($null -ne $form -and (-not $form.IsDisposed)) { $form.UseWaitCursor } else { $false }
+    if ($null -ne $form -and (-not $form.IsDisposed)) { $form.UseWaitCursor = $false }
     $res = 'Cancel'
-    try { $res = $dlg.ShowDialog($form) } finally { $dlg.Dispose() }
+    try { $res = $dlg.ShowDialog($form) } finally {
+        $dlg.Dispose()
+        foreach ($df in @($dlgFonts.ToArray())) { try { $df.Dispose() } catch {} }
+        if ($null -ne $form -and (-not $form.IsDisposed)) { $form.UseWaitCursor = $prevWait }
+    }
     return ($res -eq 'OK')
 }
 
 function Confirm-TripleDanger {
-    param([string]$ActionLabel, [string]$TargetLabel, [string]$TargetId, [string[]]$Reasons, [switch]$FirmwareLevel)
+    param([string]$ActionLabel, [string]$TargetLabel, [string]$TargetId, [string[]]$Reasons, [switch]$FirmwareLevel, [string]$TargetDrive = '')
+    # 危險確認流程前先進行 BitLocker 檢查，讓復原金鑰風險最優先呈現
+    $tgtDrv = $TargetDrive
+    if ([string]::IsNullOrWhiteSpace($tgtDrv) -and $script:Entries.ContainsKey($TargetId) -and $script:Entries[$TargetId].OsDevice -match '(?i)^partition=([A-Za-z]:)$') {
+        $tgtDrv = $Matches[1]
+    }
+    if (-not (Confirm-BitLockerRisk -ActionDesc $ActionLabel -TargetDrive $tgtDrv)) { return $false }
+
     $reasonText = (($Reasons | ForEach-Object { "• $_" }) -join "`r`n")
 
     $a1 = Show-MsgBox -Text (T 'Triple_Step1Msg' @($ActionLabel, $TargetLabel, $TargetId, $reasonText)) -Title (T 'Triple_Step1Title') -Buttons YesNo -Icon Warning -DefaultButton Button2
@@ -1024,33 +1589,34 @@ function Confirm-TripleDanger {
 }
 
 function Show-InputDialog {
-    param([string]$Title, [string]$Prompt, [string]$DefaultValue = '', [string]$Hint = '')
+    param([string]$Title, [string]$Prompt, [string]$DefaultValue = '', [string]$Hint = '', [int]$MaxLength = 120)
     $dlg = New-Object System.Windows.Forms.Form
     $dlg.Text = $Title
     $dlg.AutoScaleDimensions = New-Object System.Drawing.SizeF(96, 96)
     $dlg.AutoScaleMode = 'Dpi'
-    $dlgH = if ($Hint) { 218 } else { 178 }
+    $dlgH = if ($Hint) { 232 } else { 192 }
     $dlg.Size = New-Object System.Drawing.Size(480, $dlgH)
     $dlg.FormBorderStyle = 'FixedDialog'
     $dlg.StartPosition = 'CenterParent'
     $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
-    $dlg.Font = New-Object System.Drawing.Font((Get-UiFontName), 9.5)
+    $dlgFont = New-Object System.Drawing.Font((Get-UiFontName), 9.5)
+    $dlg.Font = $dlgFont
 
     $lbl = New-Object System.Windows.Forms.Label
-    $lbl.Text = $Prompt; $lbl.SetBounds(16, 14, 432, 26)
+    $lbl.Text = $Prompt; $lbl.SetBounds(16, 12, 432, 42)
     [void]$dlg.Controls.Add($lbl)
 
     $tb = New-Object System.Windows.Forms.TextBox
-    $tb.Text = $DefaultValue; $tb.SetBounds(16, 46, 432, 26)
+    $tb.Text = $DefaultValue; $tb.MaxLength = $MaxLength; $tb.SetBounds(16, 58, 432, 26)
     [void]$dlg.Controls.Add($tb)
 
-    $btnY = 92
+    $btnY = 104
     if ($Hint) {
         $lblHint = New-Object System.Windows.Forms.Label
         $lblHint.Text = $Hint; $lblHint.ForeColor = [System.Drawing.Color]::DimGray
-        $lblHint.SetBounds(16, 80, 432, 42)
+        $lblHint.SetBounds(16, 92, 432, 44)
         [void]$dlg.Controls.Add($lblHint)
-        $btnY = 130
+        $btnY = 144
     }
 
     $btnOk = New-Object System.Windows.Forms.Button
@@ -1064,10 +1630,26 @@ function Show-InputDialog {
     $dlg.AcceptButton = $btnOk; $dlg.CancelButton = $btnCancel
     $dlg.Add_Shown({ $tb.Focus(); $tb.SelectAll() })
 
+    $prevWait = if ($null -ne $form -and (-not $form.IsDisposed)) { $form.UseWaitCursor } else { $false }
+    if ($null -ne $form -and (-not $form.IsDisposed)) { $form.UseWaitCursor = $false }
     $res = 'Cancel'; $val = ''
-    try { $res = $dlg.ShowDialog($form); $val = $tb.Text } finally { $dlg.Dispose() }
+    try { $res = $dlg.ShowDialog($form); $val = $tb.Text } finally {
+        $dlg.Dispose()
+        try { $dlgFont.Dispose() } catch {}
+        if ($null -ne $form -and (-not $form.IsDisposed)) { $form.UseWaitCursor = $prevWait }
+    }
     if ($res -eq 'OK') { return $val }
     return $null
+}
+
+function Test-SafeDisplayName {
+    param([string]$Name)
+    if ([string]::IsNullOrWhiteSpace($Name)) { return $false }
+    if ($Name.Length -gt 120) { return $false }
+    # [0.12rc N7] 禁止以 / \ - 開頭，避免 bcdedit 將名稱誤解析為命令列選項
+    if ($Name.TrimStart() -match '^[/\\-]') { return $false }
+    if ($Name -match '[\x00-\x1F\x7F\u202A-\u202E\u2066-\u2069]') { return $false }
+    return $true
 }
 
 function New-TopButton {
@@ -1093,59 +1675,128 @@ function New-SideButton {
     return $b
 }
 
+# [#1, #15, #16, #19] 備份驗證與排除保護輪替
+function Test-ValidBcdFile {
+    param([string]$FilePath, [switch]$AllowIncomplete)
+    if ([string]::IsNullOrWhiteSpace($FilePath) -or (-not [System.IO.File]::Exists($FilePath))) {
+        return [PSCustomObject]@{ IsValid = $false; HasBootMgr = $false; HasOsLoader = $false; Entries = @(); RawOutput = 'File not found.' }
+    }
+    try {
+        $fi = New-Object System.IO.FileInfo($FilePath)
+        if ($fi.Length -lt 4096) {
+            return [PSCustomObject]@{ IsValid = $false; HasBootMgr = $false; HasOsLoader = $false; Entries = @(); RawOutput = 'File size < 4 KB.' }
+        }
+    } catch {
+        return [PSCustomObject]@{ IsValid = $false; HasBootMgr = $false; HasOsLoader = $false; Entries = @(); RawOutput = $_.Exception.Message }
+    }
+    $chk = Invoke-BcdEdit @('/store', $FilePath, '/enum', 'all', '/v') -QuietLog -SkipStore
+    if ($chk.ExitCode -ne 0) {
+        return [PSCustomObject]@{ IsValid = $false; HasBootMgr = $false; HasOsLoader = $false; Entries = @(); RawOutput = $chk.Output }
+    }
+    $ents = @(Parse-BcdText $chk.Output)
+    $hasMgr = (@($ents | Where-Object { $_.Id -eq $script:BootMgrId }).Count -gt 0)
+    $hasOs  = (@($ents | Where-Object { $_.IsOsLoader }).Count -gt 0)
+    $ok = if ($AllowIncomplete) { ($ents.Count -gt 0) } else { ($hasMgr -and $hasOs) }
+    return [PSCustomObject]@{ IsValid = $ok; HasBootMgr = $hasMgr; HasOsLoader = $hasOs; Entries = $ents; RawOutput = $chk.Output }
+}
+
+function Remove-OldBackupsSafe {
+    param([string]$Pattern, [int]$KeepCount = 15, [string[]]$ExcludePaths = @())
+    $exclNorms = New-Object System.Collections.ArrayList
+    foreach ($ep in $ExcludePaths) {
+        if (-not [string]::IsNullOrWhiteSpace($ep)) {
+            try { [void]$exclNorms.Add([System.IO.Path]::GetFullPath($ep)) } catch { [void]$exclNorms.Add($ep) }
+        }
+    }
+    try {
+        $allFiles = @(Get-ChildItem -LiteralPath $script:AutoBackupDir -Filter $Pattern -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending)
+        $kept = 0
+        foreach ($f in $allFiles) {
+            $full = $f.FullName
+            try { $full = [System.IO.Path]::GetFullPath($full) } catch {}
+            $isExcl = $false
+            foreach ($ex in $exclNorms) { if ($full -ieq $ex) { $isExcl = $true; break } }
+            if ($isExcl) { continue }
+            $kept++
+            if ($kept -gt $KeepCount -and (Test-NoReparsePoint $full)) {
+                try { Remove-Item -LiteralPath $full -Force -ErrorAction Stop } catch {}
+            }
+        }
+    } catch {}
+}
+
 function New-AutoBackup {
+    param([string]$TxId = '', [string[]]$ExcludePaths = @(), [switch]$AllowIncomplete)
     try {
         Initialize-SecureAdminDir -DirPath $script:AutoBackupDir -AllowUsersRead
+        $stamp = if (-not [string]::IsNullOrWhiteSpace($TxId)) { $TxId } else { "{0}_{1}" -f (Get-Date -Format 'yyyyMMdd_HHmmss'), ([Guid]::NewGuid().ToString('N').Substring(0, 8)) }
         if ($script:IsOffline) {
             if ([string]::IsNullOrWhiteSpace($script:StorePath) -or (-not [System.IO.File]::Exists($script:StorePath))) { return $null }
-            $file = Join-Path $script:AutoBackupDir ("bcd_offline_" + (Get-Date -Format 'yyyyMMdd_HHmmss_fff') + ".bcd")
+            $file = Join-Path $script:AutoBackupDir ("bcd_offline_" + $stamp + ".bcd")
             if (-not (Test-NoReparsePoint $file)) { return $null }
             Copy-Item -LiteralPath $script:StorePath -Destination $file -Force
-            Add-Log "[AutoBackup] Offline BCD backed up: $file"
-            try {
-                @(Get-ChildItem -LiteralPath $script:AutoBackupDir -Filter 'bcd_offline_*.bcd' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -Skip 15) | ForEach-Object {
-                    if (Test-NoReparsePoint $_.FullName) { try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop } catch {} }
-                }
-            } catch {}
+            # [0.12rc #6] 自動備份一律 AllowIncomplete：已損壞/不完整的 BCD 仍值得備份（仍須 >=4KB 且可列舉）
+            $val = Test-ValidBcdFile -FilePath $file -AllowIncomplete
+            if (-not $val.IsValid) {
+                if ([System.IO.File]::Exists($file) -and (Test-NoReparsePoint $file)) { try { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue } catch {} }
+                Add-Log "[AutoBackup] Offline BCD verification failed: $($val.RawOutput)"
+                return $null
+            }
+            Add-Log "[AutoBackup] Offline BCD verified & backed up: $file"
+            Remove-OldBackupsSafe -Pattern 'bcd_offline_*.bcd' -KeepCount 15 -ExcludePaths (@($file) + $ExcludePaths)
             return $file
         }
-        $file = Join-Path $script:AutoBackupDir ("bcd_auto_" + (Get-Date -Format 'yyyyMMdd_HHmmss_fff') + ".bcd")
+        $file = Join-Path $script:AutoBackupDir ("bcd_auto_" + $stamp + ".bcd")
         if (-not (Test-NoReparsePoint $file)) { return $null }
-        $r = Invoke-BcdEdit @('/export', $file) -QuietLog -TimeoutMs 60000
+        $r = Invoke-BcdEdit @('/export', $file) -QuietLog -IsWrite -TimeoutMs 60000
         if ($r.ExitCode -eq 0 -and [System.IO.File]::Exists($file)) {
-            Add-Log "[AutoBackup] Local BCD backed up: $file"
-            try {
-                @(Get-ChildItem -LiteralPath $script:AutoBackupDir -Filter 'bcd_auto_*.bcd' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -Skip 15) | ForEach-Object {
-                    if (Test-NoReparsePoint $_.FullName) { try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop } catch {} }
-                }
-            } catch {}
-            return $file
+            $val = Test-ValidBcdFile -FilePath $file -AllowIncomplete
+            if ($val.IsValid) {
+                Add-Log "[AutoBackup] Local BCD verified & backed up: $file"
+                Remove-OldBackupsSafe -Pattern 'bcd_auto_*.bcd' -KeepCount 15 -ExcludePaths (@($file) + $ExcludePaths)
+                return $file
+            }
         }
         if ([System.IO.File]::Exists($file) -and (Test-NoReparsePoint $file)) {
             try { Remove-Item -LiteralPath $file -Force -ErrorAction Stop } catch {}
         }
-        Add-Log "[AutoBackup] Export failed (ExitCode=$($r.ExitCode), partial file removed): $($r.Output)"
+        Add-Log "[AutoBackup] Export/verification failed (ExitCode=$($r.ExitCode), partial file removed): $($r.Output)"
     } catch { Add-Log "[AutoBackup] Error: $($_.Exception.Message)" }
     return $null
 }
 
 function New-FwStateSnapshot {
-    if ($script:IsOffline -or (-not $script:HasUefi)) { return }
+    param([string]$TxId = '')
+    if ($script:IsOffline -or (-not $script:HasUefi)) { return $null }
     try {
         Initialize-SecureAdminDir -DirPath $script:AutoBackupDir -AllowUsersRead
-        $file = Join-Path $script:AutoBackupDir ('fw_state_' + (Get-Date -Format 'yyyyMMdd_HHmmss_fff') + '.txt')
-        if (-not (Test-NoReparsePoint $file)) { return }
+        $stamp = if (-not [string]::IsNullOrWhiteSpace($TxId)) { $TxId } else { "{0}_{1}" -f (Get-Date -Format 'yyyyMMdd_HHmmss'), ([Guid]::NewGuid().ToString('N').Substring(0, 8)) }
+        $file = Join-Path $script:AutoBackupDir ('fw_state_' + $stamp + '.txt')
+        if (-not (Test-NoReparsePoint $file)) { return $null }
         $r = Invoke-BcdEdit @('/enum', 'firmware', '/v') -QuietLog
-        if ($r.ExitCode -eq 0) {
+        if ($r.ExitCode -eq 0 -and (-not [string]::IsNullOrWhiteSpace($r.Output))) {
             [IO.File]::WriteAllText($file, $r.Output, (New-Object System.Text.UTF8Encoding($true)))
             Add-Log "[AutoBackup] UEFI NVRAM text snapshot saved: $file"
+            Remove-OldBackupsSafe -Pattern 'fw_state_*.txt' -KeepCount 15 -ExcludePaths @($file)
+            return $file
         }
-        try {
-            @(Get-ChildItem -LiteralPath $script:AutoBackupDir -Filter 'fw_state_*.txt' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -Skip 15) | ForEach-Object {
-                if (Test-NoReparsePoint $_.FullName) { try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop } catch {} }
-            }
-        } catch {}
     } catch { Add-Log "[AutoBackup] UEFI snapshot failed: $($_.Exception.Message)" }
+    return $null
+}
+
+# [0.12rc #6/N2] 統一自動備份失敗處理：失敗時明確詢問是否在無備份下繼續，絕不靜默略過
+function Confirm-AutoBackupOrAsk {
+    param([string]$TxId = '', [switch]$IncludeFwSnap, [string]$FailKey = 'Msg_GenericBakFailAsk', [string[]]$ExcludePaths = @())
+    $bakFile = New-AutoBackup -TxId $TxId -ExcludePaths $ExcludePaths
+    $snapOk = $true
+    if ($IncludeFwSnap) {
+        $snapFile = New-FwStateSnapshot -TxId $TxId
+        if ((-not $script:IsOffline) -and $script:HasUefi -and (-not $snapFile)) { $snapOk = $false }
+    }
+    if ($bakFile -and $snapOk) { return $true }
+    Add-Log "[AutoBackup] Backup/snapshot failed (Tx=$TxId); asking user whether to continue without backup."
+    $ans = Show-MsgBox -Text (T $FailKey) -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2
+    return ($ans -eq 'Yes')
 }
 
 # ===== 建立主視窗 =====
@@ -1209,7 +1860,7 @@ $btnExportRpt   = New-TopButton ''
 
 $lblMode = New-Object System.Windows.Forms.Label
 $lblMode.Dock = 'Left'
-$lblMode.Width = 340
+$lblMode.Width = 370
 $lblMode.AutoEllipsis = $true
 $lblMode.TextAlign = 'MiddleLeft'
 $lblMode.Font = New-Object System.Drawing.Font((Get-UiFontName), 9, [System.Drawing.FontStyle]::Bold)
@@ -1499,11 +2150,16 @@ $script:txtLog.BackColor = [System.Drawing.Color]::FromArgb(250, 250, 250)
 [void]$tabLog.Controls.Add($script:txtLog)
 $script:txtLog.BringToFront()
 
-# ===== 右鍵快捷選單 =====
+# ===== 右鍵快捷選單（含 HitTest 防誤觸） =====
 function Copy-IdToClipboard {
     param([string]$Id)
     if ([string]::IsNullOrWhiteSpace($Id)) { return }
-    try { [System.Windows.Forms.Clipboard]::SetText($Id); Update-Status (T 'St_CopiedId' @($Id)) } catch {}
+    try {
+        [System.Windows.Forms.Clipboard]::SetText($Id)
+        Update-Status (T 'St_CopiedId' @($Id))
+    } catch {
+        [void](Show-MsgBox -Text (T 'Msg_ClipFail' @($_.Exception.Message)) -Title (T 'Common_Warn') -Icon Warning)
+    }
 }
 
 function Jump-ToAllTabById {
@@ -1522,6 +2178,20 @@ function Jump-ToAllTabById {
     Show-DetailById $Id
 }
 
+foreach ($lv in @($lvMenu, $lvFw, $lvAll)) {
+    $lv.Add_MouseDown({
+        param($s, $e)
+        if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Right) {
+            $hit = $s.HitTest($e.X, $e.Y)
+            if ($null -eq $hit.Item) {
+                $s.SelectedItems.Clear()
+            } else {
+                $hit.Item.Selected = $true
+            }
+        }
+    })
+}
+
 $ctxMenu = New-Object System.Windows.Forms.ContextMenuStrip
 $miMTopDef = $ctxMenu.Items.Add(''); $miMDef = $ctxMenu.Items.Add(''); $miMSeq = $ctxMenu.Items.Add('')
 [void]$ctxMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
@@ -1529,7 +2199,7 @@ $miMRen = $ctxMenu.Items.Add(''); $miMCopyId = $ctxMenu.Items.Add(''); $miMJump3
 [void]$ctxMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
 $miMHide = $ctxMenu.Items.Add('')
 $lvMenu.ContextMenuStrip = $ctxMenu
-$ctxMenu.Add_Opening({ param($s, $e); if ($lvMenu.SelectedItems.Count -eq 0) { $e.Cancel = $true } })
+$ctxMenu.Add_Opening({ param($s, $e); if ($script:IsBusy -or $lvMenu.SelectedItems.Count -eq 0) { $e.Cancel = $true } })
 $miMTopDef.Add_Click({ $btnTopAndDef.PerformClick() })
 $miMDef.Add_Click({    $btnSetDefault.PerformClick() })
 $miMSeq.Add_Click({    $btnBootSeq.PerformClick() })
@@ -1545,7 +2215,7 @@ $miFRen = $ctxFw.Items.Add(''); $miFCopyId = $ctxFw.Items.Add(''); $miFJump3 = $
 [void]$ctxFw.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
 $miFHide = $ctxFw.Items.Add('')
 $lvFw.ContextMenuStrip = $ctxFw
-$ctxFw.Add_Opening({ param($s, $e); if ($lvFw.SelectedItems.Count -eq 0) { $e.Cancel = $true } })
+$ctxFw.Add_Opening({ param($s, $e); if ($script:IsBusy -or $lvFw.SelectedItems.Count -eq 0) { $e.Cancel = $true } })
 $miFTop.Add_Click({    $btnFwTop.PerformClick() })
 $miFBot.Add_Click({    $btnFwBottom.PerformClick() })
 $miFSeq.Add_Click({    $btnFwSeq.PerformClick() })
@@ -1563,7 +2233,7 @@ $miADel = $ctxAll.Items.Add(''); $miADel.ForeColor = [System.Drawing.Color]::Dar
 $lvAll.ContextMenuStrip = $ctxAll
 $ctxAll.Add_Opening({
     param($s, $e)
-    if ($lvAll.SelectedItems.Count -eq 0) { $e.Cancel = $true; return }
+    if ($script:IsBusy -or $lvAll.SelectedItems.Count -eq 0) { $e.Cancel = $true; return }
     $miAAddFw.Enabled = ((-not $script:IsOffline) -and $script:HasUefi)
 })
 $miAAddMenu.Add_Click({ $btnAddToMenu.PerformClick() })
@@ -1586,6 +2256,41 @@ function Update-TopBarLayout {
     if ($pnlTop.Height -ne $newTopH) { $pnlTop.Height = $newTopH }
 }
 
+function Test-OrderListsEqual {
+    param([System.Collections.ArrayList]$CurrentList, [string[]]$SavedArr)
+    if ($CurrentList.Count -ne $SavedArr.Count) { return $false }
+    for ($i = 0; $i -lt $CurrentList.Count; $i++) {
+        if (-not [string]::Equals([string]$CurrentList[$i], [string]$SavedArr[$i], [StringComparison]::OrdinalIgnoreCase)) {
+            return $false
+        }
+    }
+    return $true
+}
+
+# [0.12rc N1] 寫入順序前重新列舉並與載入時的 Saved 順序比對，防止覆寫外部工具期間所作的變更
+function Test-OrderStillFresh {
+    param([ValidateSet('Menu', 'Firmware')][string]$Scope)
+    if ($Scope -eq 'Firmware' -and $script:IsOffline) { return $true }
+    $mgrId = if ($Scope -eq 'Firmware') { '{fwbootmgr}' } else { '{bootmgr}' }
+    $saved = if ($Scope -eq 'Firmware') { @($script:SavedFwOrder) } else { @($script:SavedMenuOrder) }
+    $r = Invoke-BcdEdit @('/enum', $mgrId, '/v') -QuietLog
+    $fresh = $false
+    if ($r.ExitCode -eq 0) {
+        $mgrList = @(Parse-BcdText $r.Output)
+        if ($mgrList.Count -gt 0 -and (-not $mgrList[0].Unidentified)) {
+            $curList = New-Object System.Collections.ArrayList
+            foreach ($oid in $mgrList[0].DisplayOrder) { [void]$curList.Add([string]$oid) }
+            $fresh = Test-OrderListsEqual $curList $saved
+        }
+    }
+    if (-not $fresh) {
+        Add-Log "[StaleOrder] $Scope displayorder changed externally or could not be verified; aborting write and reloading."
+        [void](Show-MsgBox -Text (T 'Msg_StaleOrderReload') -Title (T 'Common_Warn') -Icon Warning)
+        [void](Load-BcdData)
+    }
+    return $fresh
+}
+
 function Set-DirtyButtonStyle {
     param([System.Windows.Forms.Button]$Btn, [bool]$Dirty, [string]$BaseText)
     if ($Dirty) {
@@ -1600,11 +2305,18 @@ function Set-DirtyButtonStyle {
 }
 
 function Update-DirtyButtons {
+    # [#23] 內容實質比對：移回原本順序時自動取消 Dirty，未變更時停用套用按鈕
+    $script:OrderDirty   = (-not (Test-OrderListsEqual $script:MenuOrder $script:SavedMenuOrder))
+    $script:FwOrderDirty = (-not (Test-OrderListsEqual $script:FwOrder $script:SavedFwOrder))
+
     Set-DirtyButtonStyle $btnSaveOrder   $script:OrderDirty   (T 'Btn_SaveOrder')
     Set-DirtyButtonStyle $btnFwSave      $script:FwOrderDirty (T 'Btn_FwSave')
     Set-DirtyButtonStyle $btnApplyGlobal $script:GlobalDirty  (T 'Adv_ApplyGlobal')
     Set-DirtyButtonStyle $btnApplyOsAdv  $script:OsAdvDirty   (T 'Adv_ApplyOs')
+
+    $btnSaveOrder.Enabled   = ($script:OrderDirty -and $script:LoadStatus -ne 'Failed')
     $btnRevertOrder.Enabled = $script:OrderDirty
+    $btnFwSave.Enabled      = ($script:FwOrderDirty -and (-not $script:IsOffline) -and $script:HasUefi)
     $btnFwRevert.Enabled    = $script:FwOrderDirty
 }
 
@@ -1613,6 +2325,22 @@ function Get-SelectedBootLocaleValue {
     if ([string]::IsNullOrWhiteSpace($txt) -or $cboBootLocale.SelectedIndex -le 0) { return '' }
     if ($txt -match '^([A-Za-z]{2,3}-[A-Za-z0-9\-]+)') { return $Matches[1] }
     return $txt.Trim()
+}
+
+# [0.12rc #7] 統一 OS 進階選項索引模型：Policy 自訂=2、SafeBoot 自訂/DsRepair=4，Dirty/同步/套用共用
+function Get-OsEntryAdvIndices {
+    param($Entry)
+    $polRaw = ([string]$Entry.BootMenuPolicy).Trim()
+    $polIdx = if ([string]::IsNullOrWhiteSpace($polRaw) -or $polRaw -ieq 'Standard') { 0 } elseif ($polRaw -ieq 'Legacy') { 1 } else { 2 }
+    $sbRaw = ([string]$Entry.SafeBoot).Trim()
+    $sbLow = $sbRaw.ToLower()
+    $sba = Test-BcdBoolTrue $Entry.SafeBootAlternateShell
+    $sbIdx = if ([string]::IsNullOrWhiteSpace($sbRaw) -and (-not $sba)) { 0 }
+             elseif ($sbLow -eq 'minimal' -and $sba) { 3 }
+             elseif ($sbLow -eq 'minimal') { 1 }
+             elseif ($sbLow -eq 'network' -and (-not $sba)) { 2 }
+             else { 4 }
+    return [PSCustomObject]@{ PolicyIndex = $polIdx; SafeBootIndex = $sbIdx; PolicyRaw = $polRaw; SafeBootRaw = $sbRaw; SafeBootAltShell = $sba }
 }
 
 function Update-AdvDirtyFlags {
@@ -1625,10 +2353,9 @@ function Update-AdvDirtyFlags {
     $sel = $cboOsTarget.SelectedItem
     if ($null -ne $sel -and $script:Entries.ContainsKey($sel.Id)) {
         $e = $script:Entries[$sel.Id]
-        $curPolicyIdx = if ($e.BootMenuPolicy -ieq 'Legacy') { 1 } else { 0 }
-        $sb = ([string]$e.SafeBoot).Trim().ToLower()
-        $sba = Test-BcdBoolTrue $e.SafeBootAlternateShell
-        $curSbIdx = if ($sb -eq 'minimal' -and $sba) { 3 } elseif ($sb -eq 'minimal') { 1 } elseif ($sb -eq 'network') { 2 } else { 0 }
+        $advIdx = Get-OsEntryAdvIndices $e
+        $curPolicyIdx = $advIdx.PolicyIndex
+        $curSbIdx = $advIdx.SafeBootIndex
         $curTs = Test-BcdBoolTrue $e.TestSigning
         $script:OsAdvDirty = (($cboPolicy.SelectedIndex -ne $curPolicyIdx) -or ($cboSafeBoot.SelectedIndex -ne $curSbIdx) -or ($chkTestSign.Checked -ne $curTs))
     } else {
@@ -1643,10 +2370,12 @@ function Apply-RowStyle {
         $Item.BackColor = [System.Drawing.Color]::FromArgb(255, 235, 238); $Item.ForeColor = [System.Drawing.Color]::DarkRed
     } elseif ($Diag.Level -eq 'Warn') {
         $Item.BackColor = [System.Drawing.Color]::FromArgb(255, 243, 224); $Item.ForeColor = [System.Drawing.Color]::FromArgb(165, 80, 0)
+    } elseif ($Diag.Level -eq 'NotChecked') {
+        $Item.ForeColor = [System.Drawing.Color]::FromArgb(75, 85, 99)
     } elseif ($Id -eq $script:CurrentId -and (-not $script:IsOffline)) {
         $Item.BackColor = [System.Drawing.Color]::FromArgb(232, 245, 233)
     }
-    if ($IsBootSeq -and $Diag.Level -eq 'Ok') { $Item.ForeColor = [System.Drawing.Color]::FromArgb(13, 71, 161) }
+    if ($IsBootSeq -and ($Diag.Level -in @('Ok', 'NotChecked'))) { $Item.ForeColor = [System.Drawing.Color]::FromArgb(13, 71, 161) }
 }
 
 function Show-DetailById {
@@ -1673,6 +2402,7 @@ function Sync-DetailForActiveTab {
     elseif ($tab -eq $tabFw)   { Show-DetailById $(if ($lvFw.SelectedItems.Count -gt 0)   { $lvFw.SelectedItems[0].Tag }   else { '' }) }
     elseif ($tab -eq $tabAll)  { Show-DetailById $(if ($lvAll.SelectedItems.Count -gt 0)  { $lvAll.SelectedItems[0].Tag }  else { '' }) }
     elseif ($tab -eq $tabAdv)  { $sel = $cboOsTarget.SelectedItem; Show-DetailById $(if ($null -ne $sel) { $sel.Id } else { '' }) }
+    else                       { Show-DetailById '' }
 }
 
 function Select-ListViewByTag {
@@ -1685,55 +2415,20 @@ function Select-ListViewByTag {
 
 function Render-MenuList {
     param([int]$SelectIndex = -1, [string]$SelectId = '')
-    $lvMenu.BeginUpdate(); $lvMenu.Items.Clear()
-    for ($i = 0; $i -lt $script:MenuOrder.Count; $i++) {
-        $id = [string]$script:MenuOrder[$i]
-        $entry = if ($script:Entries.ContainsKey($id)) { $script:Entries[$id] } else { $null }
-        $diag = Get-EntryDiagnosis $id
-        $desc = if ($entry) { Get-EntryDisplayName $entry } else { T 'Tag_OrphanItem' }
-        $loc  = Format-LocationLabel $entry
-
-        $tags = @()
-        if ($id -eq $script:DefaultId) { $tags += T 'Tag_Default' }
-        if ($id -eq $script:CurrentId -and (-not $script:IsOffline)) { $tags += T 'Tag_Current' }
-        if ($id -eq $script:BootSeqId) { $tags += T 'Tag_NextBoot' }
-
-        $item = New-Object System.Windows.Forms.ListViewItem([string]($i + 1))
-        [void]$item.SubItems.Add([string]($tags -join ' / '))
-        [void]$item.SubItems.Add([string]$desc)
-        [void]$item.SubItems.Add([string]$diag.Text)
-        [void]$item.SubItems.Add([string]$loc)
-        [void]$item.SubItems.Add([string]$id)
-        $item.Tag = $id
-        Apply-RowStyle -Item $item -Id $id -Diag $diag -IsBootSeq ($id -eq $script:BootSeqId)
-        [void]$lvMenu.Items.Add($item)
-    }
-    $lvMenu.EndUpdate(); Update-DirtyButtons
-    if ($SelectIndex -ge 0 -and $SelectIndex -lt $lvMenu.Items.Count) {
-        $lvMenu.Items[$SelectIndex].Selected = $true; $lvMenu.Items[$SelectIndex].Focused = $true; $lvMenu.Items[$SelectIndex].EnsureVisible()
-    } elseif ($SelectId) { Select-ListViewByTag -Lv $lvMenu -TargetId $SelectId }
-}
-
-function Render-FwList {
-    param([int]$SelectIndex = -1, [string]$SelectId = '')
-    $lvFw.BeginUpdate(); $lvFw.Items.Clear()
-    $canUseFw = (-not $script:IsOffline) -and $script:HasUefi
-    foreach ($ctrl in @($btnFwTop, $btnFwUp, $btnFwDown, $btnFwBottom, $btnFwSave, $btnFwSeq, $btnFwClearSeq, $btnRenameFw, $btnFwHide)) { $ctrl.Enabled = $canUseFw }
-    $btnAddToFw.Enabled = $canUseFw
-
-    if ($canUseFw) {
-        for ($i = 0; $i -lt $script:FwOrder.Count; $i++) {
-            $id = [string]$script:FwOrder[$i]
+    $lvMenu.BeginUpdate()
+    try {
+        $lvMenu.Items.Clear()
+        for ($i = 0; $i -lt $script:MenuOrder.Count; $i++) {
+            $id = [string]$script:MenuOrder[$i]
             $entry = if ($script:Entries.ContainsKey($id)) { $script:Entries[$id] } else { $null }
             $diag = Get-EntryDiagnosis $id
-            $desc = if ($entry) { Get-EntryDisplayName $entry } else { T 'Tag_OrphanFw' }
+            $desc = if ($entry) { Get-EntryDisplayName $entry } else { T 'Tag_OrphanItem' }
             $loc  = Format-LocationLabel $entry
 
             $tags = @()
-            if ($i -eq 0) { $tags += T 'Tag_First' }
-            if ($id -eq $script:BootMgrId) { $tags += T 'Tag_WinMgr' }
-            elseif ($null -ne $entry -and $script:BootMgrDevice -and ($entry.Device -ieq $script:BootMgrDevice)) { $tags += T 'Tag_CurEfi' }
-            if ($id -eq $script:FwBootSeqId) { $tags += T 'Tag_NextBoot' }
+            if ($id -eq $script:DefaultId) { $tags += T 'Tag_Default' }
+            if ($id -eq $script:CurrentId -and (-not $script:IsOffline)) { $tags += T 'Tag_Current' }
+            if ($id -eq $script:BootSeqId) { $tags += T 'Tag_NextBoot' }
 
             $item = New-Object System.Windows.Forms.ListViewItem([string]($i + 1))
             [void]$item.SubItems.Add([string]($tags -join ' / '))
@@ -1742,11 +2437,56 @@ function Render-FwList {
             [void]$item.SubItems.Add([string]$loc)
             [void]$item.SubItems.Add([string]$id)
             $item.Tag = $id
-            Apply-RowStyle -Item $item -Id $id -Diag $diag -IsBootSeq ($id -eq $script:FwBootSeqId)
-            [void]$lvFw.Items.Add($item)
+            Apply-RowStyle -Item $item -Id $id -Diag $diag -IsBootSeq ($id -eq $script:BootSeqId)
+            [void]$lvMenu.Items.Add($item)
         }
+    } finally {
+        $lvMenu.EndUpdate()
     }
-    $lvFw.EndUpdate(); Update-DirtyButtons
+    Update-DirtyButtons
+    if ($SelectIndex -ge 0 -and $SelectIndex -lt $lvMenu.Items.Count) {
+        $lvMenu.Items[$SelectIndex].Selected = $true; $lvMenu.Items[$SelectIndex].Focused = $true; $lvMenu.Items[$SelectIndex].EnsureVisible()
+    } elseif ($SelectId) { Select-ListViewByTag -Lv $lvMenu -TargetId $SelectId }
+}
+
+function Render-FwList {
+    param([int]$SelectIndex = -1, [string]$SelectId = '')
+    $lvFw.BeginUpdate()
+    try {
+        $lvFw.Items.Clear()
+        $canUseFw = (-not $script:IsOffline) -and $script:HasUefi
+        foreach ($ctrl in @($btnFwTop, $btnFwUp, $btnFwDown, $btnFwBottom, $btnFwSeq, $btnFwClearSeq, $btnRenameFw, $btnFwHide)) { $ctrl.Enabled = $canUseFw }
+        $btnAddToFw.Enabled = $canUseFw
+
+        if ($canUseFw) {
+            for ($i = 0; $i -lt $script:FwOrder.Count; $i++) {
+                $id = [string]$script:FwOrder[$i]
+                $entry = if ($script:Entries.ContainsKey($id)) { $script:Entries[$id] } else { $null }
+                $diag = Get-EntryDiagnosis $id
+                $desc = if ($entry) { Get-EntryDisplayName $entry } else { T 'Tag_OrphanFw' }
+                $loc  = Format-LocationLabel $entry
+
+                $tags = @()
+                if ($i -eq 0) { $tags += T 'Tag_First' }
+                if ($id -eq $script:BootMgrId) { $tags += T 'Tag_WinMgr' }
+                elseif ($null -ne $entry -and $script:BootMgrDevice -and ((Normalize-DeviceIdentity $entry.Device) -eq (Normalize-DeviceIdentity $script:BootMgrDevice))) { $tags += T 'Tag_CurEfi' }
+                if ($id -eq $script:FwBootSeqId) { $tags += T 'Tag_NextBoot' }
+
+                $item = New-Object System.Windows.Forms.ListViewItem([string]($i + 1))
+                [void]$item.SubItems.Add([string]($tags -join ' / '))
+                [void]$item.SubItems.Add([string]$desc)
+                [void]$item.SubItems.Add([string]$diag.Text)
+                [void]$item.SubItems.Add([string]$loc)
+                [void]$item.SubItems.Add([string]$id)
+                $item.Tag = $id
+                Apply-RowStyle -Item $item -Id $id -Diag $diag -IsBootSeq ($id -eq $script:FwBootSeqId)
+                [void]$lvFw.Items.Add($item)
+            }
+        }
+    } finally {
+        $lvFw.EndUpdate()
+    }
+    Update-DirtyButtons
     if ($SelectIndex -ge 0 -and $SelectIndex -lt $lvFw.Items.Count) {
         $lvFw.Items[$SelectIndex].Selected = $true; $lvFw.Items[$SelectIndex].Focused = $true; $lvFw.Items[$SelectIndex].EnsureVisible()
     } elseif ($SelectId) { Select-ListViewByTag -Lv $lvFw -TargetId $SelectId }
@@ -1754,88 +2494,92 @@ function Render-FwList {
 
 function Render-AllList {
     param([string]$SelectId = '')
-    $lvAll.BeginUpdate(); $lvAll.Items.Clear()
-    $filterIdx = $cboAllFilter.SelectedIndex; if ($filterIdx -lt 0) { $filterIdx = 0 }
-    $kw = $txtSearchAll.Text.Trim()
-    $shownIds = @{}
+    $lvAll.BeginUpdate()
+    try {
+        $lvAll.Items.Clear()
+        $filterIdx = $cboAllFilter.SelectedIndex; if ($filterIdx -lt 0) { $filterIdx = 0 }
+        $kw = $txtSearchAll.Text.Trim()
+        $shownIds = @{}
 
-    foreach ($e in $script:EntryList) {
-        $eid = [string]$e.Id; $shownIds[$eid] = $true
-        $idxMenu = $script:MenuOrder.IndexOf($eid)
-        $idxFw   = $script:FwOrder.IndexOf($eid)
-        $isProt  = ($script:ProtectedIds -contains $eid)
-        $isWinRe = ($e.IsWinRe -or $script:WinReRefIds.ContainsKey($eid))
-        $isHib   = ($e.IsResume -or $script:HibernateRefIds.ContainsKey($eid))
-        $diag    = Get-EntryDiagnosis $eid
+        foreach ($e in $script:EntryList) {
+            $eid = [string]$e.Id; $shownIds[$eid] = $true
+            $idxMenu = $script:MenuOrder.IndexOf($eid)
+            $idxFw   = $script:FwOrder.IndexOf($eid)
+            $isProt  = ($script:ProtectedIds -contains $eid)
+            $isWinRe = ($e.IsWinRe -or $script:WinReRefIds.ContainsKey($eid))
+            $isHib   = ($e.IsResume -or $script:HibernateRefIds.ContainsKey($eid))
+            $diag    = Get-EntryDiagnosis $eid
 
-        $pass = $true
-        switch ($filterIdx) {
-            1 { $pass = ($diag.Level -ne 'Ok') }
-            2 { $pass = ($idxMenu -lt 0 -and $idxFw -lt 0 -and (-not $isProt) -and (-not $isWinRe) -and (-not $isHib)) }
-            3 { $pass = $e.IsOsLoader }
-            4 { $pass = ($e.IsFirmwareApp -or $idxFw -ge 0) }
-        }
-        if (-not $pass) { continue }
+            $pass = $true
+            switch ($filterIdx) {
+                1 { $pass = ($diag.Level -in @('Warn', 'Error')) }
+                2 { $pass = ($idxMenu -lt 0 -and $idxFw -lt 0 -and (-not $isProt) -and (-not $isWinRe) -and (-not $isHib)) }
+                3 { $pass = $e.IsOsLoader }
+                4 { $pass = ($e.IsFirmwareApp -or $idxFw -ge 0) }
+            }
+            if (-not $pass) { continue }
 
-        $desc = Get-EntryDisplayName $e
-        $loc  = Format-LocationLabel $e
-        if ($kw) {
-            $hay = "$desc $($e.Type) $loc $eid $($diag.Text)"
-            if ($hay.IndexOf($kw, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
-        }
+            $desc = Get-EntryDisplayName $e
+            $loc  = Format-LocationLabel $e
+            if ($kw) {
+                $hay = "$desc $($e.Type) $loc $eid $($diag.Text)"
+                if ($hay.IndexOf($kw, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+            }
 
-        $states = @()
-        if ($idxMenu -ge 0) { $states += (T 'Tag_MenuIdx' @($idxMenu + 1)) }
-        if ($idxFw -ge 0)   { $states += (T 'Tag_FwIdx' @($idxFw + 1)) }
-        if ($states.Count -eq 0) {
-            if ($isProt)     { $states += T 'Tag_SysReserved' }
-            elseif ($isWinRe){ $states += T 'Tag_WinRe' }
-            elseif ($isHib)  { $states += T 'Tag_Hibernate' }
-            else             { $states += T 'Tag_NotInMenu' }
-        }
-
-        $item = New-Object System.Windows.Forms.ListViewItem([string]($states -join ' / '))
-        [void]$item.SubItems.Add([string]$diag.Text)
-        [void]$item.SubItems.Add([string]$desc)
-        [void]$item.SubItems.Add([string]$e.Type)
-        [void]$item.SubItems.Add([string]$loc)
-        [void]$item.SubItems.Add([string]$eid)
-        $item.Tag = $eid
-
-        if ($diag.Level -ne 'Ok' -or ($eid -eq $script:CurrentId -and (-not $script:IsOffline))) {
-            Apply-RowStyle -Item $item -Id $eid -Diag $diag -IsBootSeq $false
-        } elseif ($idxMenu -lt 0 -and $idxFw -lt 0 -and (-not $isProt) -and (-not $isWinRe) -and (-not $isHib)) {
-            $item.ForeColor = [System.Drawing.Color]::DimGray
-        }
-        [void]$lvAll.Items.Add($item)
-    }
-
-    if ($filterIdx -in @(0, 1)) {
-        $residualIds = New-Object System.Collections.ArrayList
-        foreach ($mid in $script:MenuOrder) { if (-not $shownIds.ContainsKey($mid)) { $shownIds[$mid] = $true; [void]$residualIds.Add([string]$mid) } }
-        foreach ($fid in $script:FwOrder)   { if (-not $shownIds.ContainsKey($fid)) { $shownIds[$fid] = $true; [void]$residualIds.Add([string]$fid) } }
-
-        foreach ($rid in $residualIds) {
-            $diag = Get-EntryDiagnosis $rid
-            $orpName = T 'Tag_OrphanItem'; $orpType = T 'Tag_OrphanType'
-            if ($kw -and ("$orpName $orpType $rid $($diag.Text)").IndexOf($kw, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
-            $idxMenu = $script:MenuOrder.IndexOf($rid); $idxFw = $script:FwOrder.IndexOf($rid)
             $states = @()
             if ($idxMenu -ge 0) { $states += (T 'Tag_MenuIdx' @($idxMenu + 1)) }
             if ($idxFw -ge 0)   { $states += (T 'Tag_FwIdx' @($idxFw + 1)) }
+            if ($states.Count -eq 0) {
+                if ($isProt)     { $states += T 'Tag_SysReserved' }
+                elseif ($isWinRe){ $states += T 'Tag_WinRe' }
+                elseif ($isHib)  { $states += T 'Tag_Hibernate' }
+                else             { $states += T 'Tag_NotInMenu' }
+            }
 
             $item = New-Object System.Windows.Forms.ListViewItem([string]($states -join ' / '))
             [void]$item.SubItems.Add([string]$diag.Text)
-            [void]$item.SubItems.Add([string]$orpName)
-            [void]$item.SubItems.Add([string]$orpType)
-            [void]$item.SubItems.Add('')
-            [void]$item.SubItems.Add([string]$rid)
-            $item.Tag = $rid
-            Apply-RowStyle -Item $item -Id $rid -Diag $diag -IsBootSeq $false
+            [void]$item.SubItems.Add([string]$desc)
+            [void]$item.SubItems.Add([string]$e.Type)
+            [void]$item.SubItems.Add([string]$loc)
+            [void]$item.SubItems.Add([string]$eid)
+            $item.Tag = $eid
+
+            if ($diag.Level -ne 'Ok' -or ($eid -eq $script:CurrentId -and (-not $script:IsOffline))) {
+                Apply-RowStyle -Item $item -Id $eid -Diag $diag -IsBootSeq $false
+            } elseif ($idxMenu -lt 0 -and $idxFw -lt 0 -and (-not $isProt) -and (-not $isWinRe) -and (-not $isHib)) {
+                $item.ForeColor = [System.Drawing.Color]::DimGray
+            }
             [void]$lvAll.Items.Add($item)
         }
+
+        if ($filterIdx -in @(0, 1)) {
+            $residualIds = New-Object System.Collections.ArrayList
+            foreach ($mid in $script:MenuOrder) { if (-not $shownIds.ContainsKey($mid)) { $shownIds[$mid] = $true; [void]$residualIds.Add([string]$mid) } }
+            foreach ($fid in $script:FwOrder)   { if (-not $shownIds.ContainsKey($fid)) { $shownIds[$fid] = $true; [void]$residualIds.Add([string]$fid) } }
+
+            foreach ($rid in $residualIds) {
+                $diag = Get-EntryDiagnosis $rid
+                $orpName = T 'Tag_OrphanItem'; $orpType = T 'Tag_OrphanType'
+                if ($kw -and ("$orpName $orpType $rid $($diag.Text)").IndexOf($kw, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+                $idxMenu = $script:MenuOrder.IndexOf($rid); $idxFw = $script:FwOrder.IndexOf($rid)
+                $states = @()
+                if ($idxMenu -ge 0) { $states += (T 'Tag_MenuIdx' @($idxMenu + 1)) }
+                if ($idxFw -ge 0)   { $states += (T 'Tag_FwIdx' @($idxFw + 1)) }
+
+                $item = New-Object System.Windows.Forms.ListViewItem([string]($states -join ' / '))
+                [void]$item.SubItems.Add([string]$diag.Text)
+                [void]$item.SubItems.Add([string]$orpName)
+                [void]$item.SubItems.Add([string]$orpType)
+                [void]$item.SubItems.Add('')
+                [void]$item.SubItems.Add([string]$rid)
+                $item.Tag = $rid
+                Apply-RowStyle -Item $item -Id $rid -Diag $diag -IsBootSeq $false
+                [void]$lvAll.Items.Add($item)
+            }
+        }
+    } finally {
+        $lvAll.EndUpdate()
     }
-    $lvAll.EndUpdate()
     if ($SelectId) { Select-ListViewByTag -Lv $lvAll -TargetId $SelectId }
 }
 
@@ -1854,9 +2598,11 @@ function Populate-BootLocaleCombo {
     if (-not [string]::IsNullOrWhiteSpace($CurrentLocale)) {
         $found = -1
         for ($i = 1; $i -lt $cboBootLocale.Items.Count; $i++) {
-            if ([string]$cboBootLocale.Items[$i] -match "^$([regex]::Escape($CurrentLocale))\b") { $found = $i; break }
+            # [#24] 提取第一個空白前的完整語系代碼精確比對，避免 zh 誤配 zh-HK
+            $itemCode = ([string]$cboBootLocale.Items[$i] -split '\s+', 2)[0]
+            if ([string]::Equals($itemCode, $CurrentLocale.Trim(), [StringComparison]::OrdinalIgnoreCase)) { $found = $i; break }
         }
-        $selIdx = if ($found -ge 0) { $found } else { $cboBootLocale.Items.Add($CurrentLocale) }
+        $selIdx = if ($found -ge 0) { $found } else { $cboBootLocale.Items.Add($CurrentLocale.Trim()) }
     }
     $cboBootLocale.SelectedIndex = $selIdx
 }
@@ -1864,19 +2610,36 @@ function Populate-BootLocaleCombo {
 function Sync-OsAdvControls {
     $script:IsUiLoading = $true
     try {
+        # 重建標準選項（保留可能加入的自訂值前先重置為 4 個標準項）
+        while ($cboPolicy.Items.Count -gt 2)   { $cboPolicy.Items.RemoveAt($cboPolicy.Items.Count - 1) }
+        while ($cboSafeBoot.Items.Count -gt 4) { $cboSafeBoot.Items.RemoveAt($cboSafeBoot.Items.Count - 1) }
+
         $sel = $cboOsTarget.SelectedItem
         if ($null -eq $sel -or (-not $script:Entries.ContainsKey($sel.Id))) {
+            $cboPolicy.SelectedIndex = -1; $cboSafeBoot.SelectedIndex = -1; $chkTestSign.Checked = $false
             $cboPolicy.Enabled = $false; $cboSafeBoot.Enabled = $false; $chkTestSign.Enabled = $false; $btnApplyOsAdv.Enabled = $false
             $script:LastOsTargetId = ''; $script:OsAdvDirty = $false
             return
         }
-        $cboPolicy.Enabled = $true; $cboSafeBoot.Enabled = $true; $chkTestSign.Enabled = $true; $btnApplyOsAdv.Enabled = $true
         $e = $script:Entries[$sel.Id]
+        $canEditOs = (-not $e.Unidentified) -and (-not $e.PartialParse)
+        $cboPolicy.Enabled = $canEditOs; $cboSafeBoot.Enabled = $canEditOs; $chkTestSign.Enabled = $canEditOs; $btnApplyOsAdv.Enabled = $canEditOs
         $script:LastOsTargetId = $sel.Id
-        $cboPolicy.SelectedIndex = if ($e.BootMenuPolicy -ieq 'Legacy') { 1 } else { 0 }
-        $sb = ([string]$e.SafeBoot).Trim().ToLower()
-        $sba = Test-BcdBoolTrue $e.SafeBootAlternateShell
-        $cboSafeBoot.SelectedIndex = if ($sb -eq 'minimal' -and $sba) { 3 } elseif ($sb -eq 'minimal') { 1 } elseif ($sb -eq 'network') { 2 } else { 0 }
+
+        # [#23 + 0.12rc #7] 自訂 BootMenuPolicy / SafeBoot 值保留顯示原值，索引與 Dirty/套用共用同一模型
+        $advIdx = Get-OsEntryAdvIndices $e
+        if ($advIdx.PolicyIndex -eq 2) {
+            $cboPolicy.SelectedIndex = $cboPolicy.Items.Add($advIdx.PolicyRaw)
+        } else {
+            $cboPolicy.SelectedIndex = $advIdx.PolicyIndex
+        }
+        if ($advIdx.SafeBootIndex -eq 4) {
+            $sbLabel = if ([string]::IsNullOrWhiteSpace($advIdx.SafeBootRaw)) { 'safebootalternateshell=Yes' } elseif ($advIdx.SafeBootAltShell -and $advIdx.SafeBootRaw.ToLower() -ne 'minimal') { "$($advIdx.SafeBootRaw) + AlternateShell" } else { $advIdx.SafeBootRaw }
+            $cboSafeBoot.SelectedIndex = $cboSafeBoot.Items.Add($sbLabel)
+        } else {
+            $cboSafeBoot.SelectedIndex = $advIdx.SafeBootIndex
+        }
+
         $chkTestSign.Checked = Test-BcdBoolTrue $e.TestSigning
         $script:OsAdvDirty = $false
     } finally {
@@ -1893,7 +2656,7 @@ function Populate-OsTargetCombo {
         $cboOsTarget.Items.Clear()
         $targetIdx = -1; $i = 0
         foreach ($e in $script:EntryList) {
-            if ($e.IsOsLoader) {
+            if ($e.IsOsLoader -and (-not $e.Unidentified)) {
                 $tag = ''
                 if ($e.Id -eq $script:DefaultId) { $tag += (T 'Tag_ComboDef') }
                 if ($e.Id -eq $script:CurrentId -and (-not $script:IsOffline)) { $tag += (T 'Tag_ComboCur') }
@@ -1917,26 +2680,43 @@ function Populate-OsTargetCombo {
 
 function Update-ModeBanner {
     $adminTag = T 'Boot_AdminTag'
+    $peTag    = if ($script:IsWinPE) { T 'Top_ModeWinPeTag' } else { '' }
     $baseTitle = "$(T 'Boot_Title') v$($script:AppVersion)"
     if ($script:IsOffline) {
-        $lblMode.Text = T 'Top_ModeOffline' @($script:StorePath)
+        $lblMode.Text = (T 'Top_ModeOffline' @($script:StorePath)) + $peTag
         $toolTip.SetToolTip($lblMode, $script:StorePath)
         $lblMode.ForeColor = [System.Drawing.Color]::FromArgb(191, 54, 12)
         $btnLiveStore.Enabled = $true
-        $form.Text = "$baseTitle $(T 'Boot_OfflineTag') $adminTag"
+        $form.Text = "$baseTitle $(T 'Boot_OfflineTag')$peTag $adminTag"
     } else {
         $blTag = if ($script:BitLockerOn) { T 'Top_ModeBlTag' } else { '' }
-        $lblMode.Text = T 'Top_ModeLive' @($blTag)
+        $lblMode.Text = (T 'Top_ModeLive' @($blTag)) + $peTag
         $toolTip.SetToolTip($lblMode, (T 'Top_ModeLiveTip'))
         $lblMode.ForeColor = if ($script:BitLockerOn) { [System.Drawing.Color]::FromArgb(165, 80, 0) } else { [System.Drawing.Color]::FromArgb(27, 94, 32) }
         $btnLiveStore.Enabled = $false
-        $form.Text = "$baseTitle $adminTag"
+        $form.Text = "$baseTitle$peTag $adminTag"
     }
+    $hasShutdown = (-not [string]::IsNullOrWhiteSpace($script:ShutdownExe))
+    $hasWpeUtil  = (-not [string]::IsNullOrWhiteSpace($script:WpeUtilExe))
+    $btnRebootUefi.Enabled = $hasShutdown
+    # [0.12rc N4] WinPE 的 shutdown /o 不是已安裝系統的進階啟動，停用此按鈕
+    $btnRebootAdv.Enabled  = ($hasShutdown -and (-not $script:IsWinPE))
+    $btnRebootNow.Enabled  = ($hasShutdown -or ($script:IsWinPE -and $hasWpeUtil))
+}
+
+# [0.12rc #7] 載入失敗時停用分頁 4 全域與 OS 進階控制，避免以過期/空白狀態寫入
+function Disable-AdvControlsOnLoadFail {
+    if ($script:HasLoadedOnce) { return }
+    try {
+        $numTimeout.Enabled = $false; $chkNoTimeout.Enabled = $false; $cboBootLocale.Enabled = $false
+        $chkDispMenu.Enabled = $false; $btnApplyGlobal.Enabled = $false
+        $cboPolicy.Enabled = $false; $cboSafeBoot.Enabled = $false; $chkTestSign.Enabled = $false; $btnApplyOsAdv.Enabled = $false
+    } catch {}
 }
 
 function Get-WarnCount {
     $cnt = 0; $seen = @{}
-    foreach ($e in $script:EntryList) { $seen[$e.Id] = $true; if ((Get-EntryDiagnosis $e.Id).Level -ne 'Ok') { $cnt++ } }
+    foreach ($e in $script:EntryList) { $seen[$e.Id] = $true; if ((Get-EntryDiagnosis $e.Id).Level -in @('Warn', 'Error')) { $cnt++ } }
     foreach ($id in ($script:MenuOrder + $script:FwOrder)) { if (-not $seen.ContainsKey($id)) { $seen[$id] = $true; $cnt++ } }
     return $cnt
 }
@@ -1950,10 +2730,21 @@ function Set-UiLanguage {
     $script:IsUiLoading = $true
     try {
         $fn = Get-UiFontName
-        $form.Font = New-Object System.Drawing.Font($fn, 9.5)
-        $boldFont = New-Object System.Drawing.Font($fn, 9.5, [System.Drawing.FontStyle]::Bold)
-        $lblMode.Font = New-Object System.Drawing.Font($fn, 9, [System.Drawing.FontStyle]::Bold)
-        foreach ($b in @($btnTopAndDef, $btnSaveOrder, $btnFwSave, $btnApplyGlobal, $btnApplyOsAdv)) { $b.Font = $boldFont }
+        $newFormFont = New-Object System.Drawing.Font($fn, 9.5)
+        $newBoldFont = New-Object System.Drawing.Font($fn, 9.5, [System.Drawing.FontStyle]::Bold)
+        $newModeFont = New-Object System.Drawing.Font($fn, 9, [System.Drawing.FontStyle]::Bold)
+
+        $form.Font = $newFormFont
+        $lblMode.Font = $newModeFont
+        foreach ($b in @($btnTopAndDef, $btnSaveOrder, $btnFwSave, $btnApplyGlobal, $btnApplyOsAdv)) { $b.Font = $newBoldFont }
+
+        foreach ($oldF in @($script:UiFonts.ToArray())) {
+            try { $oldF.Dispose() } catch {}
+        }
+        $script:UiFonts.Clear()
+        [void]$script:UiFonts.Add($newFormFont)
+        [void]$script:UiFonts.Add($newBoldFont)
+        [void]$script:UiFonts.Add($newModeFont)
 
         $cboLang.SelectedIndex = switch ($NewLang) { 'en' { 0 } 'tc' { 1 } 'sc' { 2 } default { 0 } }
 
@@ -2033,15 +2824,20 @@ function Set-UiLanguage {
         $lblPolicy.Text    = T 'Adv_Policy'
         $lblSafeBoot.Text  = T 'Adv_SafeBoot'
         $chkTestSign.Text  = T 'Adv_TestSign'
-        $oldPol = $cboPolicy.SelectedIndex; if ($oldPol -lt 0) { $oldPol = 0 }
+        # [0.12rc #7] 切換語言時保留自訂 Policy/SafeBoot 項目與 -1（無目標）狀態，不可鉗制成 Legacy/Minimal
+        $oldPol = $cboPolicy.SelectedIndex
+        $oldPolCustom = if ($oldPol -ge 2) { [string]$cboPolicy.Items[$oldPol] } else { '' }
         $cboPolicy.Items.Clear()
         [void]$cboPolicy.Items.AddRange(@((T 'Adv_PolicyStd'), (T 'Adv_PolicyLeg')))
-        $cboPolicy.SelectedIndex = [Math]::Min($oldPol, $cboPolicy.Items.Count - 1)
+        if ($oldPolCustom) { [void]$cboPolicy.Items.Add($oldPolCustom) }
+        $cboPolicy.SelectedIndex = if ($oldPol -lt 0) { -1 } else { [Math]::Min($oldPol, $cboPolicy.Items.Count - 1) }
 
-        $oldSb = $cboSafeBoot.SelectedIndex; if ($oldSb -lt 0) { $oldSb = 0 }
+        $oldSb = $cboSafeBoot.SelectedIndex
+        $oldSbCustom = if ($oldSb -ge 4) { [string]$cboSafeBoot.Items[$oldSb] } else { '' }
         $cboSafeBoot.Items.Clear()
         [void]$cboSafeBoot.Items.AddRange(@((T 'Adv_SbOff'), (T 'Adv_SbMin'), (T 'Adv_SbNet'), (T 'Adv_SbCmd')))
-        $cboSafeBoot.SelectedIndex = [Math]::Min($oldSb, $cboSafeBoot.Items.Count - 1)
+        if ($oldSbCustom) { [void]$cboSafeBoot.Items.Add($oldSbCustom) }
+        $cboSafeBoot.SelectedIndex = if ($oldSb -lt 0) { -1 } else { [Math]::Min($oldSb, $cboSafeBoot.Items.Count - 1) }
 
         $grpReboot.Text     = T 'Adv_GrpReboot'
         $btnRebootUefi.Text = T 'Adv_RebootUefi'
@@ -2081,48 +2877,64 @@ function Set-UiLanguage {
     }
 }
 
+# [#7, #8, #18] 交易式載入：先載入暫存容器，確認成功後才提交全域狀態
 function Load-BcdData {
-    param([string]$KeepOsId = '', [string]$SelectMenuId = '', [string]$SelectAllId = '', [switch]$RebuildDiskMap)
+    param([string]$KeepOsId = '', [string]$SelectMenuId = '', [string]$SelectAllId = '', [switch]$RebuildDiskMap, [switch]$PreserveGlobalUi, [switch]$PreserveOsUi)
     try {
+        if ($script:IsOffline -and ([string]::IsNullOrWhiteSpace($script:StorePath) -or (-not [System.IO.File]::Exists($script:StorePath)))) {
+            $script:LoadStatus = 'Failed'
+            Disable-AdvControlsOnLoadFail
+            Update-Status (T 'Status_LoadFail')
+            [void](Show-MsgBox -Text (T 'Msg_OfflineNoPath') -Title (T 'Common_Error') -Icon Error)
+            return $false
+        }
+
         $prevMenuId = if ($SelectMenuId) { $SelectMenuId } elseif ($lvMenu.SelectedItems.Count -gt 0) { [string]$lvMenu.SelectedItems[0].Tag } else { '' }
         $prevFwId   = if ($lvFw.SelectedItems.Count -gt 0)   { [string]$lvFw.SelectedItems[0].Tag }   else { '' }
         $prevAllId  = if ($SelectAllId)  { $SelectAllId }  elseif ($lvAll.SelectedItems.Count -gt 0)  { [string]$lvAll.SelectedItems[0].Tag }  else { '' }
 
-        $script:Entries.Clear(); $script:EntryList.Clear(); $script:MenuOrder.Clear(); $script:FwOrder.Clear()
-        $script:DiagCache.Clear(); $script:WinReRefIds.Clear(); $script:HibernateRefIds.Clear()
-        $script:SavedMenuOrder = @(); $script:SavedFwOrder = @()
-        $script:BootMgrDevice = ''; $script:BootMgrLocale = ''; $script:CurrentId = ''; $script:DefaultId = ''
-        $script:BootSeqId = ''; $script:FwBootSeqId = ''
-        $script:Timeout = 30; $script:TimeoutInfinite = $false; $script:DispBootMenu = $false; $script:HasUefi = $false
-        $script:OrderDirty = $false; $script:FwOrderDirty = $false; $script:GlobalDirty = $false; $script:OsAdvDirty = $false
-        $txtDetail.Text = ''
-        Update-ModeBanner
+        $tmpEntries      = @{}
+        $tmpEntryList    = New-Object System.Collections.ArrayList
+        $tmpMenuOrder    = New-Object System.Collections.ArrayList
+        $tmpFwOrder      = New-Object System.Collections.ArrayList
+        $tmpWinReRefs    = @{}
+        $tmpHiberRefs    = @{}
+        $tmpBootMgrId    = $script:BootMgrId
+        $tmpFwBootMgrId  = $script:FwBootMgrId
+        $tmpBootMgrDev   = ''
+        $tmpBootMgrLoc   = ''
+        $tmpCurrentId    = ''
+        $tmpDefaultId    = ''
+        $tmpBootSeqId    = ''
+        $tmpFwBootSeqId  = ''
+        $tmpTimeout      = 30
+        $tmpTimeoutInf   = $false
+        $tmpDispBootMenu = $false
+        $tmpHasUefi      = $false
+        $tmpDiskMap      = $script:DriveDiskMap
 
         if (-not $script:IsOffline) {
-            if ($RebuildDiskMap -or $script:DriveDiskMap.Count -eq 0) { $script:DriveDiskMap = Build-DriveDiskMap }
+            if ($RebuildDiskMap -or $tmpDiskMap.Count -eq 0) { $tmpDiskMap = Build-DriveDiskMap }
             $rCur = Invoke-BcdEdit @('/enum', '{current}', '/v') -QuietLog
             if ($rCur.ExitCode -eq 0) {
                 $curList = @(Parse-BcdText $rCur.Output)
-                if ($curList.Count -gt 0) { $script:CurrentId = [string]$curList[0].Id }
+                if ($curList.Count -gt 0 -and (-not $curList[0].Unidentified)) { $tmpCurrentId = [string]$curList[0].Id }
             }
         }
 
         $rAll = Invoke-BcdEdit @('/enum', 'all', '/v') -QuietLog
         if ($rAll.ExitCode -ne 0) {
+            $script:LoadStatus = 'Failed'
+            Disable-AdvControlsOnLoadFail
+            Update-Status (T 'Status_LoadFail')
             [void](Show-MsgBox -Text (T 'Msg_ReadFail' @($rAll.Output)) -Title (T 'Common_Error') -Icon Error)
             return $false
         }
         foreach ($e in @(Parse-BcdText $rAll.Output)) {
-            if (-not $script:Entries.ContainsKey($e.Id)) {
-                $script:Entries[$e.Id] = $e; [void]$script:EntryList.Add($e)
-                if ($e.RecoveryId) { $script:WinReRefIds[$e.RecoveryId] = $e.Id }
-                if ($e.ResumeId)   { $script:HibernateRefIds[$e.ResumeId] = $e.Id }
-            }
-        }
-        if ($script:EntryList.Count -gt 0) {
-            $emptyDesc = @($script:EntryList | Where-Object { [string]::IsNullOrWhiteSpace($_.Description) }).Count
-            if ($emptyDesc -eq $script:EntryList.Count) {
-                Add-Log '[Warning] bcdedit text attributes could not be parsed (non-EN/ZH OS locale?); falling back to WMI metadata where available.'
+            if (-not $tmpEntries.ContainsKey($e.Id)) {
+                $tmpEntries[$e.Id] = $e; [void]$tmpEntryList.Add($e)
+                if ($e.RecoveryId) { $tmpWinReRefs[$e.RecoveryId] = $e.Id }
+                if ($e.ResumeId)   { $tmpHiberRefs[$e.ResumeId] = $e.Id }
             }
         }
 
@@ -2131,14 +2943,25 @@ function Load-BcdData {
             if ($rFwMgr.ExitCode -eq 0) {
                 $fwMgrList = @(Parse-BcdText $rFwMgr.Output)
                 if ($fwMgrList.Count -gt 0) {
-                    $script:HasUefi = $true
-                    $fwMgr = $fwMgrList[0]; $script:FwBootMgrId = [string]$fwMgr.Id
-                    foreach ($fid in $fwMgr.DisplayOrder) { [void]$script:FwOrder.Add([string]$fid) }
-                    if ($fwMgr.BootSequence.Count -gt 0) { $script:FwBootSeqId = [string]$fwMgr.BootSequence[0] }
+                    $tmpHasUefi = $true
+                    $fwMgr = $fwMgrList[0]
+                    if (-not $fwMgr.Unidentified) { $tmpFwBootMgrId = [string]$fwMgr.Id }
+                    foreach ($fid in $fwMgr.DisplayOrder) { [void]$tmpFwOrder.Add([string]$fid) }
+                    if ($fwMgr.BootSequence.Count -gt 0) { $tmpFwBootSeqId = [string]$fwMgr.BootSequence[0] }
                     $rFw = Invoke-BcdEdit @('/enum', 'firmware', '/v') -QuietLog
                     if ($rFw.ExitCode -eq 0) {
                         foreach ($e in @(Parse-BcdText $rFw.Output)) {
-                            if (-not $script:Entries.ContainsKey($e.Id)) { $script:Entries[$e.Id] = $e; [void]$script:EntryList.Add($e) }
+                            if (-not $tmpEntries.ContainsKey($e.Id)) {
+                                $tmpEntries[$e.Id] = $e; [void]$tmpEntryList.Add($e)
+                            } else {
+                                # [0.12rc] 重複 GUID：以 firmware 列舉的較新描述/裝置/路徑補齊，避免顯示過期資料
+                                $exist = $tmpEntries[$e.Id]
+                                if (-not [string]::IsNullOrWhiteSpace($e.Description)) { $exist.Description = $e.Description }
+                                if (-not [string]::IsNullOrWhiteSpace($e.Device)) { $exist.Device = $e.Device }
+                                if (-not [string]::IsNullOrWhiteSpace($e.Path)) { $exist.Path = $e.Path }
+                                if ($e.IsWinEfiPath) { $exist.IsWinEfiPath = $true }
+                                if ($e.IsFirmwareApp) { $exist.IsFirmwareApp = $true }
+                            }
                         }
                     }
                 }
@@ -2152,99 +2975,171 @@ function Load-BcdData {
             if ($mgrList.Count -gt 0) {
                 $mgrOk = $true
                 $mgr = $mgrList[0]
-                $script:BootMgrId = [string]$mgr.Id; $script:BootMgrDevice = [string]$mgr.Device
-                $script:BootMgrLocale = [string]$mgr.Locale; $script:DefaultId = [string]$mgr.DefaultId
-                foreach ($oid in $mgr.DisplayOrder) { [void]$script:MenuOrder.Add([string]$oid) }
-                if ($mgr.BootSequence.Count -gt 0) { $script:BootSeqId = [string]$mgr.BootSequence[0] }
+                if (-not $mgr.Unidentified) { $tmpBootMgrId = [string]$mgr.Id }
+                $tmpBootMgrDev = [string]$mgr.Device
+                $tmpBootMgrLoc = [string]$mgr.Locale
+                $tmpDefaultId  = [string]$mgr.DefaultId
+                foreach ($oid in $mgr.DisplayOrder) { [void]$tmpMenuOrder.Add([string]$oid) }
+                if ($mgr.BootSequence.Count -gt 0) { $tmpBootSeqId = [string]$mgr.BootSequence[0] }
+                $tmpDispBootMenu = Test-BcdBoolTrue $mgr.DisplayBootMenu
 
-                $script:IsUiLoading = $true
-                try {
-                    $script:DispBootMenu = Test-BcdBoolTrue $mgr.DisplayBootMenu
-                    $chkDispMenu.Checked = $script:DispBootMenu
-                    if ([string]::IsNullOrWhiteSpace($mgr.Timeout)) {
-                        $script:TimeoutInfinite = $true; $script:Timeout = 30
-                        $chkNoTimeout.Checked = $true; $numTimeout.Value = 30; $numTimeout.Enabled = $false
-                    } else {
-                        $script:TimeoutInfinite = $false; $chkNoTimeout.Checked = $false; $numTimeout.Enabled = $true
-                        $parsedTo = 30
-                        if ([int]::TryParse([string]$mgr.Timeout, [ref]$parsedTo)) {
-                            if ($parsedTo -lt 0) { $parsedTo = 0 }
-                            $script:Timeout = $parsedTo
-                            $numTimeout.Value = [Math]::Min($parsedTo, [int]$numTimeout.Maximum)
-                        } else {
-                            # [M7] 解析異常非數字值時強制同步控制項歸零為 30
-                            $script:Timeout = 30
-                            $numTimeout.Value = 30
-                            Add-Log "[Warning] Invalid {bootmgr} timeout value '$($mgr.Timeout)'; defaulted UI to 30s."
+                if ([string]::IsNullOrWhiteSpace($mgr.Timeout)) {
+                    $tmpTimeoutInf = $true; $tmpTimeout = 30
+                } else {
+                    $tmpTimeoutInf = $false
+                    # [0.12rc N5] 以 long 解析避免超大 timeout 溢位，UI 值鉗制至 999999
+                    $parsedTo = [long]30
+                    if ([long]::TryParse([string]$mgr.Timeout, [ref]$parsedTo)) {
+                        if ($parsedTo -lt 0) { $parsedTo = 0 }
+                        if ($parsedTo -gt 999999) {
+                            Add-Log "[Warning] {bootmgr} timeout value '$($mgr.Timeout)' exceeds UI maximum; clamped display to 999999."
+                            $parsedTo = 999999
                         }
+                        $tmpTimeout = [int]$parsedTo
+                    } else {
+                        $tmpTimeout = 30
+                        Add-Log "[Warning] Invalid {bootmgr} timeout value '$($mgr.Timeout)'; defaulted UI to 30s."
                     }
-                    Populate-BootLocaleCombo -CurrentLocale $script:BootMgrLocale
-                } finally { $script:IsUiLoading = $false }
+                }
             }
-            $chkNoTimeout.Enabled = $true; $cboBootLocale.Enabled = $true; $chkDispMenu.Enabled = $true; $btnApplyGlobal.Enabled = $true
         } else {
             Add-Log "[Warning] Failed to read {bootmgr}: $($rMgr.Output)"
-            $numTimeout.Enabled = $false; $chkNoTimeout.Enabled = $false; $cboBootLocale.Enabled = $false; $chkDispMenu.Enabled = $false; $btnApplyGlobal.Enabled = $false
         }
 
         if (-not $script:IsOffline) {
             $wmiMap = Get-BcdWmiMetaMap
             foreach ($kv in $wmiMap.GetEnumerator()) {
-                if ($script:Entries.ContainsKey($kv.Key)) {
-                    $ent = $script:Entries[$kv.Key]
+                if ($tmpEntries.ContainsKey($kv.Key)) {
+                    $ent = $tmpEntries[$kv.Key]
                     if (-not [string]::IsNullOrWhiteSpace($kv.Value.Description) -and $ent.Description -ne $kv.Value.Description) {
                         $ent.Description = $kv.Value.Description; $ent.UnicodePatched = $true
                     }
-                    if (-not [string]::IsNullOrWhiteSpace($kv.Value.Locale)) { $ent.Locale = $kv.Value.Locale }
+                    if (-not [string]::IsNullOrWhiteSpace($kv.Value.Locale))         { $ent.Locale = $kv.Value.Locale }
+                    if (-not [string]::IsNullOrWhiteSpace($kv.Value.Path))           { $ent.Path = $kv.Value.Path }
+                    if (-not [string]::IsNullOrWhiteSpace($kv.Value.SystemRoot))     { $ent.SystemRoot = $kv.Value.SystemRoot }
+                    if (-not [string]::IsNullOrWhiteSpace($kv.Value.BootMenuPolicy)) { $ent.BootMenuPolicy = $kv.Value.BootMenuPolicy }
+                    if (-not [string]::IsNullOrWhiteSpace($kv.Value.SafeBoot))       { $ent.SafeBoot = $kv.Value.SafeBoot }
+                    if (-not [string]::IsNullOrWhiteSpace($kv.Value.SafeBootAlternateShell)) { $ent.SafeBootAlternateShell = $kv.Value.SafeBootAlternateShell }
+                    if (-not [string]::IsNullOrWhiteSpace($kv.Value.TestSigning))    { $ent.TestSigning = $kv.Value.TestSigning }
+                    if (-not [string]::IsNullOrWhiteSpace($kv.Value.RecoveryId))     { $ent.RecoveryId = $kv.Value.RecoveryId; $tmpWinReRefs[$kv.Value.RecoveryId] = $ent.Id }
+                    if (-not [string]::IsNullOrWhiteSpace($kv.Value.ResumeId))       { $ent.ResumeId = $kv.Value.ResumeId; $tmpHiberRefs[$kv.Value.ResumeId] = $ent.Id }
+                    # [0.12rc] 不可僅因 WMI 列舉到物件就清除 PartialParse：須安全關鍵欄位 (device/osdevice + description) 已齊備
+                    if ((-not $ent.Unidentified) -and (-not [string]::IsNullOrWhiteSpace($ent.Description)) -and
+                        ((-not [string]::IsNullOrWhiteSpace($ent.Device)) -or (-not [string]::IsNullOrWhiteSpace($ent.OsDevice)))) {
+                        $ent.PartialParse = $false
+                    }
                 }
             }
-            if ($wmiMap.ContainsKey($script:BootMgrId)) {
-                $bm = $wmiMap[$script:BootMgrId]
-                if ($script:MenuOrder.Count -eq 0 -and $null -ne $bm.DisplayOrder) {
-                    foreach ($oid in $bm.DisplayOrder) { [void]$script:MenuOrder.Add($oid) }
+            if ($wmiMap.ContainsKey($tmpBootMgrId)) {
+                $bm = $wmiMap[$tmpBootMgrId]
+                if ($tmpMenuOrder.Count -eq 0 -and $null -ne $bm.DisplayOrder) {
+                    foreach ($oid in $bm.DisplayOrder) { [void]$tmpMenuOrder.Add($oid) }
                 }
-                if ([string]::IsNullOrWhiteSpace($script:DefaultId) -and (-not [string]::IsNullOrWhiteSpace($bm.DefaultId))) {
-                    $script:DefaultId = $bm.DefaultId
+                if ([string]::IsNullOrWhiteSpace($tmpBootSeqId) -and $null -ne $bm.BootSequence -and $bm.BootSequence.Count -gt 0) {
+                    $tmpBootSeqId = $bm.BootSequence[0]
                 }
-                if (-not [string]::IsNullOrWhiteSpace($bm.Locale)) { $script:BootMgrLocale = $bm.Locale }
-                $script:IsUiLoading = $true
-                try {
-                    if ($mgrOk -and $null -ne $bm.Timeout -and $script:TimeoutInfinite) {
-                        $pTo = 30
-                        if ([int]::TryParse($bm.Timeout, [ref]$pTo) -and $pTo -ge 0) {
-                            $script:TimeoutInfinite = $false; $script:Timeout = $pTo
-                            $chkNoTimeout.Checked = $false; $numTimeout.Enabled = $true
-                            $numTimeout.Value = [Math]::Min($pTo, [int]$numTimeout.Maximum)
-                        }
+                if ([string]::IsNullOrWhiteSpace($tmpDefaultId) -and (-not [string]::IsNullOrWhiteSpace($bm.DefaultId))) {
+                    $tmpDefaultId = $bm.DefaultId
+                }
+                if (-not [string]::IsNullOrWhiteSpace($bm.Locale)) { $tmpBootMgrLoc = $bm.Locale }
+                if ($null -ne $bm.Timeout -and $tmpTimeoutInf) {
+                    $pTo = [long]30
+                    if ([long]::TryParse([string]$bm.Timeout, [ref]$pTo) -and $pTo -ge 0) {
+                        $tmpTimeoutInf = $false; $tmpTimeout = [int][Math]::Min($pTo, [long]999999)
                     }
-                    if ($null -ne $bm.DisplayBootMenu -and (-not $script:DispBootMenu) -and $bm.DisplayBootMenu) {
-                        $script:DispBootMenu = $true; $chkDispMenu.Checked = $true
-                    }
-                    Populate-BootLocaleCombo -CurrentLocale $script:BootMgrLocale
-                } finally { $script:IsUiLoading = $false }
+                }
+                if ($null -ne $bm.DisplayBootMenu -and (-not $tmpDispBootMenu) -and $bm.DisplayBootMenu) {
+                    $tmpDispBootMenu = $true
+                }
+                $mgrOk = $true
             }
-            if ($wmiMap.ContainsKey($script:FwBootMgrId)) {
-                $fm = $wmiMap[$script:FwBootMgrId]
-                if ($script:FwOrder.Count -eq 0 -and $null -ne $fm.DisplayOrder -and $fm.DisplayOrder.Count -gt 0) {
-                    $script:HasUefi = $true
-                    foreach ($fid in $fm.DisplayOrder) { [void]$script:FwOrder.Add($fid) }
+            if ($wmiMap.ContainsKey($tmpFwBootMgrId)) {
+                $fm = $wmiMap[$tmpFwBootMgrId]
+                if ($tmpFwOrder.Count -eq 0 -and $null -ne $fm.DisplayOrder -and $fm.DisplayOrder.Count -gt 0) {
+                    $tmpHasUefi = $true
+                    foreach ($fid in $fm.DisplayOrder) { [void]$tmpFwOrder.Add($fid) }
+                }
+                if ([string]::IsNullOrWhiteSpace($tmpFwBootSeqId) -and $null -ne $fm.BootSequence -and $fm.BootSequence.Count -gt 0) {
+                    $tmpFwBootSeqId = $fm.BootSequence[0]
                 }
             }
         }
 
-        $script:SavedMenuOrder = @($script:MenuOrder.ToArray())
-        $script:SavedFwOrder   = @($script:FwOrder.ToArray())
+        # 原子提交全域狀態
+        $script:Entries         = $tmpEntries
+        $script:EntryList       = $tmpEntryList
+        $script:MenuOrder       = $tmpMenuOrder
+        $script:FwOrder         = $tmpFwOrder
+        $script:WinReRefIds     = $tmpWinReRefs
+        $script:HibernateRefIds = $tmpHiberRefs
+        $script:DriveDiskMap    = $tmpDiskMap
+        $script:DiagCache.Clear()
+        $script:BootMgrId       = $tmpBootMgrId
+        $script:FwBootMgrId     = $tmpFwBootMgrId
+        $script:BootMgrDevice   = $tmpBootMgrDev
+        $script:BootMgrLocale   = $tmpBootMgrLoc
+        $script:CurrentId       = $tmpCurrentId
+        $script:DefaultId       = $tmpDefaultId
+        $script:BootSeqId       = $tmpBootSeqId
+        $script:FwBootSeqId     = $tmpFwBootSeqId
+        $script:Timeout         = $tmpTimeout
+        $script:TimeoutInfinite = $tmpTimeoutInf
+        $script:DispBootMenu    = $tmpDispBootMenu
+        $script:HasUefi         = $tmpHasUefi
+        $script:HasLoadedOnce   = $true
+        $script:SavedMenuOrder  = @($script:MenuOrder.ToArray())
+        $script:SavedFwOrder    = @($script:FwOrder.ToArray())
+        $script:OrderDirty      = $false
+        $script:FwOrderDirty    = $false
+
+        $anyPartial = (@($script:EntryList | Where-Object { $_.Unidentified -or $_.PartialParse }).Count -gt 0)
+        $script:LoadStatus = if ($anyPartial -or (-not $mgrOk)) { 'Partial' } else { 'Loaded' }
+        if ($anyPartial) {
+            Add-Log '[Warning] One or more BCD entries could only be partially parsed or lacked a valid identifier (read-only safeguards enabled).'
+        }
+
+        Update-ModeBanner
+
+        if (-not $PreserveGlobalUi) {
+            $script:IsUiLoading = $true
+            try {
+                if ($mgrOk) {
+                    $chkDispMenu.Checked = $script:DispBootMenu
+                    if ($script:TimeoutInfinite) {
+                        $chkNoTimeout.Checked = $true; $numTimeout.Value = 30; $numTimeout.Enabled = $false
+                    } else {
+                        $chkNoTimeout.Checked = $false; $numTimeout.Enabled = $true
+                        $numTimeout.Value = [Math]::Min($script:Timeout, [int]$numTimeout.Maximum)
+                    }
+                    Populate-BootLocaleCombo -CurrentLocale $script:BootMgrLocale
+                    $chkNoTimeout.Enabled = $true; $cboBootLocale.Enabled = $true; $chkDispMenu.Enabled = $true; $btnApplyGlobal.Enabled = $true
+                } else {
+                    $chkNoTimeout.Checked = $false; $numTimeout.Value = 30; $chkDispMenu.Checked = $false
+                    Populate-BootLocaleCombo -CurrentLocale ''
+                    $numTimeout.Enabled = $false; $chkNoTimeout.Enabled = $false; $cboBootLocale.Enabled = $false; $chkDispMenu.Enabled = $false; $btnApplyGlobal.Enabled = $false
+                }
+                $script:GlobalDirty = $false
+            } finally { $script:IsUiLoading = $false }
+        } else {
+            Update-AdvDirtyFlags
+        }
 
         Render-MenuList -SelectId $prevMenuId
         Render-FwList   -SelectId $prevFwId
         Render-AllList  -SelectId $prevAllId
-        Populate-OsTargetCombo -KeepId $KeepOsId
+        if (-not $PreserveOsUi) {
+            Populate-OsTargetCombo -KeepId $KeepOsId
+        } else {
+            Update-AdvDirtyFlags
+        }
         Update-DirtyButtons
         Sync-DetailForActiveTab
 
         Update-Status (T 'Status_Loaded' @($script:MenuOrder.Count, $script:FwOrder.Count, $script:EntryList.Count, (Get-WarnCount)))
         return $true
     } catch {
+        $script:LoadStatus = 'Failed'
+        Disable-AdvControlsOnLoadFail
         Add-Log "[Error] Load-BcdData failed: $($_.Exception.Message)"
         Update-Status (T 'Status_LoadFail')
         [void](Show-MsgBox -Text (T 'Boot_FatalMsg' @($_.Exception.ToString())) -Title (T 'Common_Error') -Icon Error)
@@ -2266,6 +3161,7 @@ function Confirm-DiscardDirty {
 
 function Move-ListOrder {
     param([System.Windows.Forms.ListView]$ListView, [System.Collections.ArrayList]$OrderList, [string]$Dir, [bool]$IsFirmware)
+    if ($script:IsBusy) { return }
     if ($ListView.SelectedIndices.Count -eq 0) { Update-Status (T 'Status_SelectFirst'); return }
     $idx = $ListView.SelectedIndices[0]; $cnt = $OrderList.Count
     if ($cnt -le 1) { return }
@@ -2278,20 +3174,26 @@ function Move-ListOrder {
     if ($newIdx -eq $idx) { return }
     $id = $OrderList[$idx]; $OrderList.RemoveAt($idx); $OrderList.Insert($newIdx, $id)
     if ($IsFirmware) {
-        $script:FwOrderDirty = $true; Render-FwList -SelectIndex $newIdx; Update-Status (T 'St_FwOrderPending')
+        Render-FwList -SelectIndex $newIdx
+        if ($script:FwOrderDirty) { Update-Status (T 'St_FwOrderPending') } else { Update-Status (T 'St_RevertedFw') }
     } else {
-        $script:OrderDirty = $true; Render-MenuList -SelectIndex $newIdx; Update-Status (T 'St_OrderPending')
+        Render-MenuList -SelectIndex $newIdx
+        if ($script:OrderDirty) { Update-Status (T 'St_OrderPending') } else { Update-Status (T 'St_RevertedMenu') }
     }
 }
 
 function Invoke-RenameById {
     param([string]$Id)
-    if ([string]::IsNullOrWhiteSpace($Id)) { return }
+    if ($script:IsBusy -or [string]::IsNullOrWhiteSpace($Id)) { return }
     if (-not (Confirm-DiscardDirty)) { return }
     if ($script:NonRenameableIds -contains $Id) { [void](Show-MsgBox -Text (T 'Msg_RenameProtected') -Title (T 'Common_Warn') -Icon Warning); return }
     if (-not $script:Entries.ContainsKey($Id))  { [void](Show-MsgBox -Text (T 'Msg_RenameOrphan') -Title (T 'Common_Warn') -Icon Warning); return }
 
     $e = $script:Entries[$Id]
+    if ($e.Unidentified -or $e.PartialParse) {
+        [void](Show-MsgBox -Text (T 'Msg_ReadOnlyEntry') -Title (T 'Common_Warn') -Icon Warning)
+        return
+    }
     $isFwItem = ($e.IsFirmwareApp -or ($script:FwOrder.Contains($Id) -and $Id -ne $script:BootMgrId))
     $hintText = if ($isFwItem) {
         T 'Dlg_RenameHintFw'
@@ -2299,158 +3201,308 @@ function Invoke-RenameById {
         T 'Dlg_RenameHintLoc' @($script:BootMgrLocale)
     } else { '' }
 
-    $newName = Show-InputDialog -Title (T 'Dlg_RenameTitle') -Prompt (T 'Dlg_RenamePrompt' @($Id)) -DefaultValue $e.Description -Hint $hintText
+    $locInfo = "$($e.Device) $($e.Path)".Trim()
+    if ([string]::IsNullOrWhiteSpace($locInfo)) { $locInfo = '-' }
+    $newName = Show-InputDialog -Title (T 'Dlg_RenameTitle') -Prompt (T 'Dlg_RenamePromptLoc' @($Id, $locInfo)) -DefaultValue $e.Description -Hint $hintText -MaxLength 120
     if ($null -eq $newName) { return }
     $newName = ($newName -replace '"', "'").Trim()
     if ([string]::IsNullOrWhiteSpace($newName)) { [void](Show-MsgBox -Text (T 'Msg_NameEmpty') -Title (T 'Common_Warn') -Icon Warning); return }
+    if (-not (Test-SafeDisplayName $newName)) {
+        [void](Show-MsgBox -Text (T 'Msg_InvalidNameChars') -Title (T 'Common_Warn') -Icon Warning)
+        return
+    }
 
     $hasNonAscii = ($newName -match '[^\x20-\x7E]')
     if ($hasNonAscii -and $isFwItem) {
         if ((Show-MsgBox -Text (T 'Msg_RenameFwCjkAsk' @($newName)) -Title (T 'Msg_RenameFwCjkTitle') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
     }
 
-    $res = Invoke-BcdEdit @('/set', $Id, 'description', $newName)
-    if ($res.ExitCode -eq 0) {
-        [void](Load-BcdData)
-        Update-Status (T 'St_Renamed' @($Id, $newName))
-        if ($hasNonAscii -and (-not $isFwItem) -and $script:BootMgrLocale -and ($script:BootMgrLocale -notmatch '(?i)^zh-')) {
-            $suggestLoc = if ($script:Lang -eq 'sc') { 'zh-CN' } else { 'zh-TW' }
-            if ((Show-MsgBox -Text (T 'Msg_RenameLocaleAsk' @($newName, $script:BootMgrLocale, $suggestLoc)) -Title (T 'Common_Info') -Buttons YesNo -Icon Question -DefaultButton Button1) -eq 'Yes') {
-                $rLoc = Invoke-BcdEdit @('/set', '{bootmgr}', 'locale', $suggestLoc)
-                if ($rLoc.ExitCode -eq 0) { [void](Load-BcdData); Update-Status (T 'St_Renamed' @($Id, "$newName ($suggestLoc)")) }
+    Set-BusyState $true
+    try {
+        if (-not (Confirm-AutoBackupOrAsk)) { return }
+        $res = Invoke-BcdWriteChecked @('/set', $Id, 'description', $newName)
+        if ($res.TimedOut) { return }
+        if ($res.ExitCode -eq 0) {
+            [void](Load-BcdData)
+            Update-Status (T 'St_Renamed' @($Id, $newName))
+            if ($hasNonAscii -and (-not $isFwItem) -and $script:BootMgrLocale -and ($script:BootMgrLocale -notmatch '(?i)^zh-')) {
+                $suggestLoc = if ($script:Lang -eq 'sc') { 'zh-CN' } else { 'zh-TW' }
+                if ((Show-MsgBox -Text (T 'Msg_RenameLocaleAsk' @($newName, $script:BootMgrLocale, $suggestLoc)) -Title (T 'Common_Info') -Buttons YesNo -Icon Question -DefaultButton Button1) -eq 'Yes') {
+                    $rLoc = Invoke-BcdWriteChecked @('/set', '{bootmgr}', 'locale', $suggestLoc)
+                    if ($rLoc.TimedOut) { return }
+                    if ($rLoc.ExitCode -eq 0) {
+                        [void](Load-BcdData); Update-Status (T 'St_Renamed' @($Id, "$newName ($suggestLoc)"))
+                    } else {
+                        [void](Show-MsgBox -Text (T 'Msg_RenameLocaleFail' @($suggestLoc, $rLoc.Output)) -Title (T 'Common_Warn') -Icon Warning)
+                    }
+                }
             }
+        } else {
+            [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Dlg_RenameTitle'), $res.Output)) -Title (T 'Common_Error') -Icon Error)
         }
-    } else {
-        [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Dlg_RenameTitle'), $res.Output)) -Title (T 'Common_Error') -Icon Error)
+    } finally {
+        Set-BusyState $false
     }
 }
 
+# [#4] BitLocker 五態偵測（On / Suspended / EncryptedOff / Off / Unknown）
 function Format-BlDetail {
     param([string]$Kind, [int]$Count = 0)
     switch ($Kind) {
-        'On'    { return (T 'Bl_DetOn' @($Count)) }
-        'BdeOn' { return (T 'Bl_DetBdeOn' @($Count)) }
-        'Off'   { return (T 'Bl_DetOff') }
-        default { return (T 'Bl_DetUnknown') }
+        'On'           { return (T 'Bl_DetOn' @($Count)) }
+        'BdeOn'        { return (T 'Bl_DetBdeOn' @($Count)) }
+        'Suspended'    { return (T 'Bl_DetSuspended') }
+        'EncryptedOff' { return (T 'Bl_DetEncOff') }
+        'Off'          { return (T 'Bl_DetOff') }
+        default        { return (T 'Bl_DetUnknown') }
     }
 }
 
 function Test-BitLockerStatus {
+    param([string]$TargetDrive = '')
     try {
-        $blVols = Get-BitLockerVolume -ErrorAction Stop
-        $prot = @($blVols | Where-Object { $_.ProtectionStatus -eq 'On' })
-        if ($prot.Count -gt 0) {
-            $script:BlKind = 'On'; $script:BlCount = $prot.Count
-            return [PSCustomObject]@{ Known = $true; On = $true; Detail = (Format-BlDetail 'On' $prot.Count) }
+        $blVols = @(Get-BitLockerVolume -ErrorAction Stop)
+        if (-not [string]::IsNullOrWhiteSpace($TargetDrive) -and $TargetDrive -match '^[A-Za-z]:$') {
+            # [0.12rc #4] 目標磁碟區不在結果中時不可退回檢查全部磁碟區，更不可回報 Off
+            $blVols = @($blVols | Where-Object { $_.MountPoint.TrimEnd('\') -ieq $TargetDrive })
         }
-        $script:BlKind = 'Off'; $script:BlCount = 0
-        return [PSCustomObject]@{ Known = $true; On = $false; Detail = (Format-BlDetail 'Off') }
+        if ($blVols.Count -gt 0) {
+            # [0.12rc #4] Protection On 或 LockStatus Locked 皆視為 On
+            $prot = @($blVols | Where-Object { $_.ProtectionStatus -eq 'On' -or $_.LockStatus -eq 'Locked' })
+            if ($prot.Count -gt 0) {
+                $script:BlState = 'On'; $script:BlCount = $prot.Count
+                return [PSCustomObject]@{ State = 'On'; Known = $true; On = $true; Detail = (Format-BlDetail 'On' $prot.Count) }
+            }
+            # cmdlet 無法區分 Suspended 與永久關閉保護，統一以 EncryptedOff 警告（兩者皆需謹慎）
+            $encOff = @($blVols | Where-Object { $_.ProtectionStatus -eq 'Off' -and ($_.VolumeStatus -in @('FullyEncrypted', 'EncryptionInProgress', 'UsedSpaceOnlyEncrypted') -or $_.EncryptionPercentage -gt 0) })
+            if ($encOff.Count -gt 0) {
+                $script:BlState = 'EncryptedOff'; $script:BlCount = $encOff.Count
+                return [PSCustomObject]@{ State = 'EncryptedOff'; Known = $true; On = $true; Detail = (Format-BlDetail 'EncryptedOff' $encOff.Count) }
+            }
+            $script:BlState = 'Off'; $script:BlCount = 0
+            return [PSCustomObject]@{ State = 'Off'; Known = $true; On = $false; Detail = (Format-BlDetail 'Off') }
+        }
+        # 無任何相關磁碟區資料：落入 manage-bde / Unknown，絕不 fail-open 回報 Off
     } catch {}
-    $r = Invoke-NativeExe -FileName $script:ManageBdeExe -Arguments @('-status') -QuietLog
-    if ($r.ExitCode -eq 0 -and (-not [string]::IsNullOrWhiteSpace($r.Output))) {
-        $statusLines = @($r.Output -split "`r?`n" | Where-Object { $_ -match '(?i)Protection\s*Status|保護狀態|保护状态' })
-        $onLines = @($statusLines | Where-Object { $_ -match '(?i)\bOn\b|已開啟|已开启|保護開啟|已打開|已打开' })
-        if ($onLines.Count -gt 0) {
-            $script:BlKind = 'BdeOn'; $script:BlCount = $onLines.Count
-            return [PSCustomObject]@{ Known = $true; On = $true; Detail = (Format-BlDetail 'BdeOn' $onLines.Count) }
+
+    if (-not [string]::IsNullOrWhiteSpace($script:ManageBdeExe)) {
+        $bdeArgs = if (-not [string]::IsNullOrWhiteSpace($TargetDrive) -and $TargetDrive -match '^[A-Za-z]:$') { @('-status', $TargetDrive) } else { @('-status') }
+        $r = Invoke-NativeExe -FileName $script:ManageBdeExe -Arguments $bdeArgs -QuietLog -TimeoutMs 10000
+        if ($r.ExitCode -eq 0 -and (-not [string]::IsNullOrWhiteSpace($r.Output))) {
+            $out = $r.Output
+            # [0.12rc #4] manage-bde 後備支援英文/繁體/簡體標籤與值
+            if ($out -match '(?i)Protection Status:\s*Protection On|Lock Status:\s*Locked|保護已開啟|保护已开启|鎖定狀態[:：]\s*已鎖定|锁定状态[:：]\s*已锁定') {
+                $script:BlState = 'On'; $script:BlCount = 1
+                return [PSCustomObject]@{ State = 'On'; Known = $true; On = $true; Detail = (Format-BlDetail 'BdeOn' 1) }
+            }
+            if ($out -match '(?i)Protection Status:\s*Protection Suspended|保護已暫停|保护已暂停|保護暫停|保护暂停') {
+                $script:BlState = 'Suspended'; $script:BlCount = 1
+                return [PSCustomObject]@{ State = 'Suspended'; Known = $true; On = $true; Detail = (Format-BlDetail 'Suspended' 1) }
+            }
+            if ($out -match '(?i)Conversion Status:\s*(Fully Encrypted|Encryption in Progress|Used Space Only Encrypted)|Encryption Method:\s*(XTS-AES|AES)|已完全加密|加密進行中|加密正在进行|僅已使用空間已加密|仅已用空间已加密|加密方法[:：]\s*(XTS-AES|AES)') {
+                $script:BlState = 'EncryptedOff'; $script:BlCount = 1
+                return [PSCustomObject]@{ State = 'EncryptedOff'; Known = $true; On = $true; Detail = (Format-BlDetail 'EncryptedOff' 1) }
+            }
+            if (($out -match '(?i)Protection Status:\s*Protection Off|保護已關閉|保护已关闭') -and ($out -match '(?i)Conversion Status:\s*Fully Decrypted|已完全解密')) {
+                $script:BlState = 'Off'; $script:BlCount = 0
+                return [PSCustomObject]@{ State = 'Off'; Known = $true; On = $false; Detail = (Format-BlDetail 'Off') }
+            }
         }
-        $script:BlKind = 'Off'; $script:BlCount = 0
-        return [PSCustomObject]@{ Known = $true; On = $false; Detail = (Format-BlDetail 'Off') }
     }
-    $script:BlKind = 'Unknown'; $script:BlCount = 0
-    return [PSCustomObject]@{ Known = $false; On = $false; Detail = (Format-BlDetail 'Unknown') }
+    $script:BlState = 'Unknown'; $script:BlCount = 0
+    return [PSCustomObject]@{ State = 'Unknown'; Known = $false; On = $true; Detail = (Format-BlDetail 'Unknown') }
 }
 
+# [#22] 清理殘留與重複 GUID：列出確切識別碼並保護核心結構與作用中項目
 function Get-CleanedOrderForSave {
     param([string[]]$Items)
-    $missing = @($Items | Where-Object { -not $script:Entries.ContainsKey($_) })
-    if ($missing.Count -eq 0) { return [PSCustomObject]@{ Action = 'Proceed'; Items = @($Items) } }
-    # [M8] 預設按鈕設為 Button2 保守導向
-    $ans = Show-MsgBox -Text (T 'Msg_ResidualAsk' @($missing.Count)) -Title (T 'Msg_ResidualTitle') -Buttons YesNoCancel -Icon Warning -DefaultButton Button2
+    $seen    = @{}
+    $dups    = New-Object System.Collections.ArrayList
+    $missing = New-Object System.Collections.ArrayList
+
+    foreach ($it in $Items) {
+        if ($seen.ContainsKey($it)) {
+            [void]$dups.Add($it)
+            continue
+        }
+        $seen[$it] = $true
+        $isCore = ($script:ProtectedIds -contains $it) -or ($it -eq $script:DefaultId) -or ($it -eq $script:CurrentId)
+        if ((-not $script:Entries.ContainsKey($it)) -and (-not $isCore)) {
+            [void]$missing.Add($it)
+        }
+    }
+
+    if ($missing.Count -eq 0 -and $dups.Count -eq 0) {
+        return [PSCustomObject]@{ Action = 'Proceed'; Items = @($Items) }
+    }
+
+    $detailLines = New-Object System.Collections.ArrayList
+    if ($missing.Count -gt 0) {
+        [void]$detailLines.Add((T 'Msg_ResidualMissingList' @($missing.Count)))
+        foreach ($m in $missing) { [void]$detailLines.Add("  • $m") }
+    }
+    if ($dups.Count -gt 0) {
+        [void]$detailLines.Add((T 'Msg_ResidualDupList' @($dups.Count)))
+        foreach ($d in $dups) { [void]$detailLines.Add("  • $d") }
+    }
+
+    $ans = Show-MsgBox -Text (T 'Msg_ResidualAskDetail' @(($detailLines -join "`r`n"))) -Title (T 'Msg_ResidualTitle') -Buttons YesNoCancel -Icon Warning -DefaultButton Button2
     if ($ans -eq 'Cancel') { return [PSCustomObject]@{ Action = 'Cancel'; Items = @() } }
     if ($ans -eq 'Yes') {
-        $keep = @($Items | Where-Object { $script:Entries.ContainsKey($_) })
+        $keep = New-Object System.Collections.ArrayList
+        $keptSeen = @{}
+        foreach ($it in $Items) {
+            if ($missing.Contains($it)) { continue }
+            if ($keptSeen.ContainsKey($it)) { continue }
+            $keptSeen[$it] = $true
+            [void]$keep.Add($it)
+        }
         if ($keep.Count -eq 0) {
             [void](Show-MsgBox -Text (T 'Msg_ResidualAll') -Title (T 'Common_Warn') -Icon Warning)
             return [PSCustomObject]@{ Action = 'Cancel'; Items = @() }
         }
-        return [PSCustomObject]@{ Action = 'Proceed'; Items = $keep }
+        return [PSCustomObject]@{ Action = 'Proceed'; Items = @($keep.ToArray()) }
     }
     return [PSCustomObject]@{ Action = 'Proceed'; Items = @($Items) }
 }
 
+# [#1, #15, #16, #17] Staging 防輪替誤刪 + 語意驗證 + BitLocker 檢查 + 原子替換 + 重載驗證
 function Invoke-RestoreFlow {
     param([string]$InitialDirectory = '')
+    if ($script:IsBusy) { return }
     if (-not (Confirm-DiscardDirty)) { return }
     $dlg = New-Object System.Windows.Forms.OpenFileDialog
     $dlg.Title = T 'Dlg_RestoreBcdTitle'
     $dlg.Filter = "$(T 'Flt_Bcd')|*.bcd|$(T 'Flt_All')|*.*"
     if ($InitialDirectory -and (Test-Path -LiteralPath $InitialDirectory)) { $dlg.InitialDirectory = $InitialDirectory }
-    if ($dlg.ShowDialog($form) -ne 'OK') { return }
+    $dlgResult = $dlg.ShowDialog($form); $srcFile = $dlg.FileName; $dlg.Dispose()
+    if ($dlgResult -ne 'OK') { return }
 
-    if ($script:IsOffline -and (Test-SameFilePath $dlg.FileName $script:StorePath)) {
+    if ((-not $script:IsOffline) -and (Test-IsLiveBcdFile -CandidatePath $srcFile)) {
+        [void](Show-MsgBox -Text (T 'Msg_SamePathRes') -Title (T 'Common_Warn') -Icon Warning); return
+    }
+    if ($script:IsOffline -and (Test-SameFilePath $srcFile $script:StorePath)) {
         [void](Show-MsgBox -Text (T 'Msg_SamePathRes') -Title (T 'Common_Warn') -Icon Warning); return
     }
 
-    $chk = Invoke-BcdEdit @('/store', $dlg.FileName, '/enum', 'all', '/v') -QuietLog -SkipStore
-    if ($chk.ExitCode -ne 0) {
-        [void](Show-MsgBox -Text (T 'Msg_InvalidBcd' @($chk.Output)) -Title (T 'Common_Error') -Icon Error); return
-    }
+    Set-BusyState $true
+    $stagedPath = ''
+    try {
+        # 1. 立即複製還原來源至受保護 Staging 並鎖定 SHA-256 雜湊，避免後續輪替刪除最舊來源檔
+        Initialize-SecureAdminDir -DirPath $script:StagingDir
+        $stagedPath = Join-Path $script:StagingDir ("restore_" + [Guid]::NewGuid().ToString('N') + ".bcd")
+        if (-not (Test-NoReparsePoint $stagedPath)) { throw "ReparsePoint detected at staging path." }
+        Copy-Item -LiteralPath $srcFile -Destination $stagedPath -Force
+        $stageHash = Get-FileSha256Hex -FilePath $stagedPath
 
-    if ($script:IsOffline) {
-        if ((Show-MsgBox -Text (T 'Msg_ResOffAsk' @($script:StorePath, $dlg.FileName)) -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
-        if ([System.IO.File]::Exists($script:StorePath) -and (-not (New-AutoBackup))) {
-            [void](Show-MsgBox -Text (T 'Msg_ResOffBakFail') -Title (T 'Common_Error') -Icon Error); return
+        # 2. [0.12rc #5] 一律 AllowIncomplete 驗證，讓缺 bootmgr/OS/current 的語意問題進入 $reasons 三次確認，而非提早拒絕
+        $val = Test-ValidBcdFile -FilePath $stagedPath -AllowIncomplete
+        if (-not $val.IsValid) {
+            [void](Show-MsgBox -Text (T 'Msg_InvalidBcd' @($val.RawOutput)) -Title (T 'Common_Error') -Icon Error)
+            return
         }
-        try {
-            Copy-Item -LiteralPath $dlg.FileName -Destination $script:StorePath -Force
-            Add-Log "[OfflineRestore] Copy $($dlg.FileName) -> $($script:StorePath) (OK)"
-            [void](Load-BcdData)
-            [void](Show-MsgBox -Text (T 'Msg_ResSuccess') -Title (T 'Common_Done') -Icon Information)
-        } catch {
-            [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Top_Restore'), $_.Exception.Message)) -Title (T 'Common_Error') -Icon Error)
+
+        $bakEntries = $val.Entries
+        $bakMap = @{}; $hasCurrentInBak = $false; $hasOsInBak = $false; $bakMgr = $null
+        foreach ($be in $bakEntries) {
+            $bakMap[$be.Id] = $be
+            if ($be.IsOsLoader) { $hasOsInBak = $true }
+            if ((-not $script:IsOffline) -and $script:CurrentId -and ($be.Id -eq $script:CurrentId)) { $hasCurrentInBak = $true }
+            if ($be.Id -eq $script:BootMgrId) { $bakMgr = $be }
         }
-        return
-    }
 
-    $bakEntries = @(Parse-BcdText $chk.Output)
-    $bakMap = @{}; $hasCurrentInBak = $false; $hasOsInBak = $false; $bakMgr = $null
-    foreach ($be in $bakEntries) {
-        $bakMap[$be.Id] = $be
-        if ($be.IsOsLoader) { $hasOsInBak = $true }
-        if ($script:CurrentId -and ($be.Id -eq $script:CurrentId)) { $hasCurrentInBak = $true }
-        if ($be.Id -eq $script:BootMgrId) { $bakMgr = $be }
-    }
+        $reasons = New-Object System.Collections.ArrayList
+        if (-not $hasOsInBak) { [void]$reasons.Add((T 'Reason_BakNoOs')) }
+        if ((-not $script:IsOffline) -and $script:CurrentId -and (-not $hasCurrentInBak)) { [void]$reasons.Add((T 'Reason_BakNoCur' @($script:CurrentId))) }
+        if ($null -eq $bakMgr) {
+            [void]$reasons.Add((T 'Reason_BakNoMgr'))
+        } else {
+            if ((-not $script:IsOffline) -and $script:CurrentId -and $hasCurrentInBak -and (-not $bakMgr.DisplayOrder.Contains($script:CurrentId))) { [void]$reasons.Add((T 'Reason_BakCurHidden')) }
+            if ($bakMgr.DefaultId -and (-not $bakMap.ContainsKey($bakMgr.DefaultId))) { [void]$reasons.Add((T 'Reason_BakBadDef' @($bakMgr.DefaultId))) }
+            if ($bakMgr.DisplayOrder.Count -eq 0) { [void]$reasons.Add((T 'Reason_BakEmptyOrder')) }
+            if ($bakMgr.DefaultId -and $bakMap.ContainsKey($bakMgr.DefaultId) -and (-not $bakMap[$bakMgr.DefaultId].IsOsLoader)) { [void]$reasons.Add((T 'Reason_BakDefNonOs' @($bakMgr.DefaultId))) }
+        }
 
-    $reasons = New-Object System.Collections.ArrayList
-    if (-not $hasOsInBak) { [void]$reasons.Add((T 'Reason_BakNoOs')) }
-    if ($script:CurrentId -and (-not $hasCurrentInBak)) { [void]$reasons.Add((T 'Reason_BakNoCur' @($script:CurrentId))) }
-    if ($null -eq $bakMgr) {
-        [void]$reasons.Add((T 'Reason_BakNoMgr'))
-    } else {
-        if ($script:CurrentId -and $hasCurrentInBak -and (-not $bakMgr.DisplayOrder.Contains($script:CurrentId))) { [void]$reasons.Add((T 'Reason_BakCurHidden')) }
-        if ($bakMgr.DefaultId -and (-not $bakMap.ContainsKey($bakMgr.DefaultId))) { [void]$reasons.Add((T 'Reason_BakBadDef' @($bakMgr.DefaultId))) }
-    }
+        $targetDrv = ''
+        if ($script:IsOffline -and $script:DefaultId -and $script:Entries.ContainsKey($script:DefaultId)) {
+            if ($script:Entries[$script:DefaultId].OsDevice -match '(?i)^partition=([A-Za-z]:)$') { $targetDrv = $Matches[1] }
+        }
+        if ($reasons.Count -gt 0) {
+            # [0.12rc #5] Confirm-TripleDanger 內已做 BitLocker 檢查，不再重複詢問
+            $actLbl = if ($script:IsOffline) { T 'Top_Restore' } else { T 'Act_RestoreLive' }
+            $tgtId  = if ($script:IsOffline) { $script:StorePath } else { $srcFile }
+            if (-not (Confirm-TripleDanger -ActionLabel $actLbl -TargetLabel ([System.IO.Path]::GetFileName($srcFile)) -TargetId $tgtId -Reasons @($reasons.ToArray()) -TargetDrive $targetDrv)) { return }
+        } else {
+            if (-not (Confirm-BitLockerRisk -ActionDesc (T 'Top_Restore') -TargetDrive $targetDrv)) { return }
+            $askMsg = if ($script:IsOffline) { T 'Msg_ResOffAsk' @($script:StorePath, $srcFile) } else { T 'Msg_ResLiveAsk' @($srcFile) }
+            if ((Show-MsgBox -Text $askMsg -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
+        }
 
-    if ($reasons.Count -gt 0) {
-        if (-not (Confirm-TripleDanger -ActionLabel (T 'Act_RestoreLive') -TargetLabel ([System.IO.Path]::GetFileName($dlg.FileName)) -TargetId $dlg.FileName -Reasons @($reasons.ToArray()))) { return }
-    } else {
-        if ((Show-MsgBox -Text (T 'Msg_ResLiveAsk' @($dlg.FileName)) -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
-    }
+        # 3. 建立同交易 ID 的強制自動備份與 UEFI 快照（排除原始來源與 Staging 路徑）
+        $txId = "{0}_{1}" -f (Get-Date -Format 'yyyyMMdd_HHmmss'), ([Guid]::NewGuid().ToString('N').Substring(0, 8))
+        if ((-not $script:IsOffline) -or [System.IO.File]::Exists($script:StorePath)) {
+            $bakFile = New-AutoBackup -TxId $txId -ExcludePaths @($srcFile, $stagedPath) -AllowIncomplete
+            if (-not $bakFile) {
+                $failMsg = if ($script:IsOffline) { T 'Msg_ResOffBakFail' } else { T 'Msg_ResLiveBakFail' }
+                [void](Show-MsgBox -Text $failMsg -Title (T 'Common_Error') -Icon Error)
+                return
+            }
+        }
+        if ((-not $script:IsOffline) -and $script:HasUefi) { [void](New-FwStateSnapshot -TxId $txId) }
 
-    # [SEC-05 + H1] 本機還原前若自動備份失敗，立即中止覆寫
-    $bakFile = New-AutoBackup
-    if (-not $bakFile) {
-        [void](Show-MsgBox -Text (T 'Msg_ResLiveBakFail') -Title (T 'Common_Error') -Icon Error)
-        return
-    }
+        # 4. 再次確認 Staging 雜湊未被竄改
+        if ((Get-FileSha256Hex -FilePath $stagedPath) -ne $stageHash) {
+            throw "Staging file integrity hash mismatch before restore."
+        }
 
-    $res = Invoke-BcdEdit @('/import', $dlg.FileName)
-    if ($res.ExitCode -eq 0) {
-        [void](Load-BcdData)
-        [void](Show-MsgBox -Text (T 'Msg_ResSuccess') -Title (T 'Common_Done') -Icon Information)
-    } else {
-        [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Top_Restore'), $res.Output)) -Title (T 'Common_Error') -Icon Error)
+        if ($script:IsOffline) {
+            $dstBcd = [System.IO.Path]::GetFullPath($script:StorePath)
+            $dstDir = [System.IO.Path]::GetDirectoryName($dstBcd)
+            $tmpDst = Join-Path $dstDir (".bcd_restore_" + [Guid]::NewGuid().ToString('N') + ".tmp")
+            if (-not (Test-NoReparsePoint $tmpDst)) { throw "ReparsePoint detected at restore temp path." }
+            if (-not (Test-NoReparsePoint $dstBcd)) { throw "ReparsePoint detected at offline BCD destination." }
+            Copy-Item -LiteralPath $stagedPath -Destination $tmpDst -Force
+            if ([System.IO.File]::Exists($dstBcd)) {
+                $attrs = [System.IO.File]::GetAttributes($dstBcd)
+                if (($attrs -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+                    [System.IO.File]::SetAttributes($dstBcd, ($attrs -band (-bnot [System.IO.FileAttributes]::ReadOnly)))
+                }
+                try {
+                    [System.IO.File]::Replace($tmpDst, $dstBcd, $null, $true)
+                } catch {
+                    Copy-Item -LiteralPath $tmpDst -Destination $dstBcd -Force
+                    try { Remove-Item -LiteralPath $tmpDst -Force -ErrorAction SilentlyContinue } catch {}
+                }
+            } else {
+                Move-Item -LiteralPath $tmpDst -Destination $dstBcd -Force
+            }
+            if ((Get-FileSha256Hex -FilePath $dstBcd) -ne $stageHash) {
+                throw "Offline BCD hash mismatch after replace; restore may be incomplete."
+            }
+            Add-Log "[OfflineRestore] Atomic replace $($srcFile) -> $($script:StorePath) (Tx=$txId, OK)"
+        } else {
+            $res = Invoke-BcdWriteChecked @('/import', $stagedPath)
+            if ($res.TimedOut) { return }
+            if ($res.ExitCode -ne 0) {
+                [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Top_Restore'), $res.Output)) -Title (T 'Common_Error') -Icon Error)
+                return
+            }
+            Add-Log "[LiveRestore] Imported $($srcFile) (Tx=$txId, OK)"
+        }
+
+        # 5. 還原後執行重載驗證
+        $reloadOk = Load-BcdData
+        if ($reloadOk) {
+            $doneMsg = (T 'Msg_ResSuccess') + $(if ($script:HasUefi) { "`r`n`r`n" + (T 'Msg_ResFwRemind') } else { '' })
+            [void](Show-MsgBox -Text $doneMsg -Title (T 'Common_Done') -Icon Information)
+        }
+    } catch {
+        [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Top_Restore'), $_.Exception.Message)) -Title (T 'Common_Error') -Icon Error)
+    } finally {
+        if (-not [string]::IsNullOrWhiteSpace($stagedPath) -and [System.IO.File]::Exists($stagedPath)) {
+            try { Remove-Item -LiteralPath $stagedPath -Force -ErrorAction SilentlyContinue } catch {}
+        }
+        Set-BusyState $false
     }
 }
 
@@ -2458,22 +3510,23 @@ function Invoke-RestoreFlow {
 $form.Add_Resize({ Update-TopBarLayout })
 
 $cboLang.Add_SelectedIndexChanged({
-    if ($script:IsUiLoading) { return }
+    if ($script:IsUiLoading -or $script:IsBusy) { return }
     $code = switch ($cboLang.SelectedIndex) { 0 { 'en' } 1 { 'tc' } 2 { 'sc' } default { 'en' } }
     if ($code -ne $script:Lang) { Set-UiLanguage -NewLang $code -Persist -RerenderLists }
 })
 
-$lvMenu.Add_SelectedIndexChanged({ if ($lvMenu.SelectedItems.Count -gt 0) { Show-DetailById $lvMenu.SelectedItems[0].Tag } })
-$lvFw.Add_SelectedIndexChanged({   if ($lvFw.SelectedItems.Count -gt 0)   { Show-DetailById $lvFw.SelectedItems[0].Tag } })
-$lvAll.Add_SelectedIndexChanged({  if ($lvAll.SelectedItems.Count -gt 0)  { Show-DetailById $lvAll.SelectedItems[0].Tag } })
+$lvMenu.Add_SelectedIndexChanged({ if ($lvMenu.SelectedItems.Count -gt 0) { Show-DetailById $lvMenu.SelectedItems[0].Tag } else { Show-DetailById '' } })
+$lvFw.Add_SelectedIndexChanged({   if ($lvFw.SelectedItems.Count -gt 0)   { Show-DetailById $lvFw.SelectedItems[0].Tag }   else { Show-DetailById '' } })
+$lvAll.Add_SelectedIndexChanged({  if ($lvAll.SelectedItems.Count -gt 0)  { Show-DetailById $lvAll.SelectedItems[0].Tag }  else { Show-DetailById '' } })
 $tabs.Add_SelectedIndexChanged({ Sync-DetailForActiveTab })
 
-$lvMenu.Add_DoubleClick({ if ($lvMenu.SelectedItems.Count -gt 0) { Invoke-RenameById $lvMenu.SelectedItems[0].Tag } })
-$lvFw.Add_DoubleClick({   if ($lvFw.SelectedItems.Count -gt 0)   { Invoke-RenameById $lvFw.SelectedItems[0].Tag } })
-$lvAll.Add_DoubleClick({  if ($lvAll.SelectedItems.Count -gt 0)  { Invoke-RenameById $lvAll.SelectedItems[0].Tag } })
+$lvMenu.Add_DoubleClick({ if (-not $script:IsBusy -and $lvMenu.SelectedItems.Count -gt 0) { Invoke-RenameById $lvMenu.SelectedItems[0].Tag } })
+$lvFw.Add_DoubleClick({   if (-not $script:IsBusy -and $lvFw.SelectedItems.Count -gt 0)   { Invoke-RenameById $lvFw.SelectedItems[0].Tag } })
+$lvAll.Add_DoubleClick({  if (-not $script:IsBusy -and $lvAll.SelectedItems.Count -gt 0)  { Invoke-RenameById $lvAll.SelectedItems[0].Tag } })
 
 $form.Add_KeyDown({
     param($s, $e)
+    if ($script:IsBusy) { $e.Handled = $true; return }
     if ($e.KeyCode -eq [System.Windows.Forms.Keys]::F5) { $e.Handled = $true; $btnRefresh.PerformClick() }
     elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::F2) {
         if ($tabs.SelectedTab -eq $tabMenu -and $lvMenu.SelectedItems.Count -gt 0)    { $e.Handled = $true; Invoke-RenameById $lvMenu.SelectedItems[0].Tag }
@@ -2484,16 +3537,19 @@ $form.Add_KeyDown({
 
 $lvMenu.Add_KeyDown({
     param($s, $e)
+    if ($script:IsBusy) { $e.Handled = $true; return }
     if ($e.Control -and $e.KeyCode -eq [System.Windows.Forms.Keys]::Up)   { $e.Handled = $true; $e.SuppressKeyPress = $true; Move-ListOrder -ListView $lvMenu -OrderList $script:MenuOrder -Dir 'Up'   -IsFirmware $false }
     elseif ($e.Control -and $e.KeyCode -eq [System.Windows.Forms.Keys]::Down) { $e.Handled = $true; $e.SuppressKeyPress = $true; Move-ListOrder -ListView $lvMenu -OrderList $script:MenuOrder -Dir 'Down' -IsFirmware $false }
 })
 $lvFw.Add_KeyDown({
     param($s, $e)
+    if ($script:IsBusy) { $e.Handled = $true; return }
     if ($e.Control -and $e.KeyCode -eq [System.Windows.Forms.Keys]::Up)   { $e.Handled = $true; $e.SuppressKeyPress = $true; Move-ListOrder -ListView $lvFw -OrderList $script:FwOrder -Dir 'Up'   -IsFirmware $true }
     elseif ($e.Control -and $e.KeyCode -eq [System.Windows.Forms.Keys]::Down) { $e.Handled = $true; $e.SuppressKeyPress = $true; Move-ListOrder -ListView $lvFw -OrderList $script:FwOrder -Dir 'Down' -IsFirmware $true }
 })
 $lvAll.Add_KeyDown({
     param($s, $e)
+    if ($script:IsBusy) { $e.Handled = $true; return }
     if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Delete -and $lvAll.SelectedItems.Count -gt 0) { $e.Handled = $true; $btnDeleteEntry.PerformClick() }
 })
 
@@ -2546,100 +3602,179 @@ $cboOsTarget.Add_SelectedIndexChanged({
 })
 
 # 頂部按鈕事件
-$btnRefresh.Add_Click({ if (Confirm-DiscardDirty) { [void](Load-BcdData -RebuildDiskMap) } })
+$btnRefresh.Add_Click({
+    if ($script:IsBusy) { return }
+    if (-not (Confirm-DiscardDirty)) { return }
+    Set-BusyState $true
+    try { [void](Load-BcdData -RebuildDiskMap) } finally { Set-BusyState $false }
+})
 $btnRestore.Add_Click({ Invoke-RestoreFlow })
 $btnRestoreAuto.Add_Click({
+    if ($script:IsBusy) { return }
     if (-not (Test-Path -LiteralPath $script:AutoBackupDir)) {
         [void](Show-MsgBox -Text (T 'Msg_NoAutoBak' @($script:AutoBackupDir)) -Title (T 'Common_Info') -Icon Information); return
     }
     Invoke-RestoreFlow -InitialDirectory $script:AutoBackupDir
 })
 $btnAutoBakDir.Add_Click({
+    if ($script:IsBusy) { return }
     try {
         Initialize-SecureAdminDir -DirPath $script:AutoBackupDir -AllowUsersRead
-        Start-Process -FilePath $script:ExplorerExe -ArgumentList (Format-CliArg $script:AutoBackupDir)
+        if (-not [string]::IsNullOrWhiteSpace($script:ExplorerExe)) {
+            Start-Process -FilePath $script:ExplorerExe -ArgumentList (Format-CliArg $script:AutoBackupDir)
+        } else {
+            [void](Show-MsgBox -Text $script:AutoBackupDir -Title (T 'Top_AutoBakDir') -Icon Information)
+        }
     } catch { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Top_AutoBakDir'), $_.Exception.Message)) -Title (T 'Common_Error') -Icon Error) }
 })
 $btnOpenStore.Add_Click({
+    if ($script:IsBusy) { return }
     if (-not (Confirm-DiscardDirty)) { return }
     $dlg = New-Object System.Windows.Forms.OpenFileDialog
     $dlg.Title = T 'Dlg_OpenBcdTitle'; $dlg.Filter = "$(T 'Flt_BcdOpen')|BCD;*.bcd|$(T 'Flt_All')|*.*"; $dlg.CheckFileExists = $true
-    if ($dlg.ShowDialog($form) -eq 'OK') {
-        $prevOff = $script:IsOffline; $prevPath = $script:StorePath
-        $script:StorePath = $dlg.FileName; $script:IsOffline = $true
-        Add-Log "[Mode] Opening offline BCD: $($script:StorePath)"
-        if (-not (Load-BcdData)) {
-            $script:IsOffline = $prevOff; $script:StorePath = $prevPath
-            Add-Log '[Mode] Offline load failed, reverted to previous mode.'
-            [void](Load-BcdData)
+    $dlgResult = $dlg.ShowDialog($form); $openFile = $dlg.FileName; $dlg.Dispose()
+    if ($dlgResult -eq 'OK') {
+        # [#2] 攔截將目前本機活體系統 BCD 當成離線檔案開啟
+        if (Test-IsLiveBcdFile -CandidatePath $openFile) {
+            Add-Log "[BLOCKED] Prevented opening live system BCD as offline store: $openFile"
+            [void](Show-MsgBox -Text (T 'Msg_LiveAsOffline') -Title (T 'Common_Warn') -Icon Warning)
+            return
+        }
+        Set-BusyState $true
+        try {
+            $prevOff = $script:IsOffline; $prevPath = $script:StorePath; $prevLoadStatus = $script:LoadStatus
+            $script:StorePath = $openFile; $script:IsOffline = $true
+            Add-Log "[Mode] Opening offline BCD: $($script:StorePath)"
+            if (-not (Load-BcdData)) {
+                # [0.12rc N9] Load-BcdData 為交易式載入，失敗時舊資料仍在；還原模式旗標即可，不需重複重載
+                $script:IsOffline = $prevOff; $script:StorePath = $prevPath; $script:LoadStatus = $prevLoadStatus
+                Add-Log '[Mode] Offline load failed, reverted to previous mode without reload.'
+                Update-ModeBanner; Update-DirtyButtons
+                Update-Status (T 'Status_Loaded' @($script:MenuOrder.Count, $script:FwOrder.Count, $script:EntryList.Count, (Get-WarnCount)))
+            }
+        } finally {
+            Set-BusyState $false
         }
     }
 })
 $btnLiveStore.Add_Click({
+    if ($script:IsBusy) { return }
     if (-not (Confirm-DiscardDirty)) { return }
-    $script:StorePath = ''; $script:IsOffline = $false
-    Add-Log '[Mode] Switched to local BCD'
-    [void](Load-BcdData)
+    Set-BusyState $true
+    try {
+        $prevOff = $script:IsOffline; $prevPath = $script:StorePath; $prevLoadStatus = $script:LoadStatus
+        $script:StorePath = ''; $script:IsOffline = $false
+        Add-Log '[Mode] Switched to local BCD'
+        if (-not (Load-BcdData)) {
+            $script:IsOffline = $prevOff; $script:StorePath = $prevPath; $script:LoadStatus = $prevLoadStatus
+            Add-Log '[Mode] Live load failed, reverted to previous mode without reload.'
+            Update-ModeBanner; Update-DirtyButtons
+        }
+    } finally {
+        Set-BusyState $false
+    }
 })
 $btnBackup.Add_Click({
+    if ($script:IsBusy) { return }
     $dlg = New-Object System.Windows.Forms.SaveFileDialog
     $dlg.Title = T 'Dlg_SaveBcdTitle'; $dlg.FileName = "bcd_backup_$(Get-Date -Format 'yyyyMMdd_HHmm').bcd"
     $dlg.Filter = "$(T 'Flt_Bcd')|*.bcd|$(T 'Flt_All')|*.*"
-    if ($dlg.ShowDialog($form) -eq 'OK') {
+    $dlgResult = $dlg.ShowDialog($form); $bakFile = $dlg.FileName; $dlg.Dispose()
+    if ($dlgResult -eq 'OK') {
+        if (-not (Test-NoReparsePoint $bakFile)) {
+            [void](Show-MsgBox -Text (T 'Msg_BakFail' @('ReparsePoint (symlink/junction) detected at destination.')) -Title (T 'Common_Error') -Icon Error); return
+        }
+        Set-BusyState $true
+        $tmpFile = ''
         try {
+            # [0.12rc N8] 同目錄 GUID 暫存檔 + ReparsePoint 檢查 + 覆寫前清除 ReadOnly
+            $tmpFile = Join-Path ([System.IO.Path]::GetDirectoryName($bakFile)) ('.bcd_tmp_' + [Guid]::NewGuid().ToString('N') + '.tmp')
+            if (-not (Test-NoReparsePoint $tmpFile)) { throw 'ReparsePoint detected at backup temp path.' }
             if ($script:IsOffline) {
-                if (Test-SameFilePath $dlg.FileName $script:StorePath) { [void](Show-MsgBox -Text (T 'Msg_SamePathBak') -Title (T 'Common_Warn') -Icon Warning); return }
-                Copy-Item -LiteralPath $script:StorePath -Destination $dlg.FileName -Force
-                Add-Log "[OfflineBackup] Copy $($script:StorePath) -> $($dlg.FileName) (OK)"
-                [void](Show-MsgBox -Text (T 'Msg_BakSuccess' @($dlg.FileName)) -Title (T 'Common_Done') -Icon Information)
-            } else {
-                $tmpFile = "$($dlg.FileName).tmp_$(Get-Date -Format 'HHmmssfff')"
-                $res = Invoke-BcdEdit @('/export', $tmpFile) -TimeoutMs 60000
-                if ($res.ExitCode -eq 0 -and [System.IO.File]::Exists($tmpFile)) {
-                    Move-Item -LiteralPath $tmpFile -Destination $dlg.FileName -Force
-                    [void](Show-MsgBox -Text (T 'Msg_BakSuccess' @($dlg.FileName)) -Title (T 'Common_Done') -Icon Information)
+                if (Test-SameFilePath $bakFile $script:StorePath) { [void](Show-MsgBox -Text (T 'Msg_SamePathBak') -Title (T 'Common_Warn') -Icon Warning); return }
+                Copy-Item -LiteralPath $script:StorePath -Destination $tmpFile -Force
+                $val = Test-ValidBcdFile -FilePath $tmpFile -AllowIncomplete
+                if ($val.IsValid) {
+                    Remove-ReadOnlyAttribute $bakFile
+                    Move-Item -LiteralPath $tmpFile -Destination $bakFile -Force
+                    Add-Log "[OfflineBackup] Verified copy $($script:StorePath) -> $bakFile (OK)"
+                    [void](Show-MsgBox -Text (T 'Msg_BakSuccess' @($bakFile)) -Title (T 'Common_Done') -Icon Information)
                 } else {
-                    if ([System.IO.File]::Exists($tmpFile)) { Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue }
+                    [void](Show-MsgBox -Text (T 'Msg_BakFail' @($val.RawOutput)) -Title (T 'Common_Error') -Icon Error)
+                }
+            } else {
+                $res = Invoke-BcdWriteChecked @('/export', $tmpFile)
+                if ($res.TimedOut) { return }
+                if ($res.ExitCode -eq 0 -and [System.IO.File]::Exists($tmpFile)) {
+                    $val = Test-ValidBcdFile -FilePath $tmpFile -AllowIncomplete
+                    if ($val.IsValid) {
+                        Remove-ReadOnlyAttribute $bakFile
+                        Move-Item -LiteralPath $tmpFile -Destination $bakFile -Force
+                        [void](Show-MsgBox -Text (T 'Msg_BakSuccess' @($bakFile)) -Title (T 'Common_Done') -Icon Information)
+                    } else {
+                        [void](Show-MsgBox -Text (T 'Msg_BakFail' @($val.RawOutput)) -Title (T 'Common_Error') -Icon Error)
+                    }
+                } else {
                     [void](Show-MsgBox -Text (T 'Msg_BakFail' @($res.Output)) -Title (T 'Common_Error') -Icon Error)
                 }
             }
         } catch { [void](Show-MsgBox -Text (T 'Msg_BakFail' @($_.Exception.Message)) -Title (T 'Common_Error') -Icon Error) }
+        finally {
+            if ($tmpFile -and [System.IO.File]::Exists($tmpFile) -and (Test-NoReparsePoint $tmpFile)) {
+                try { Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue } catch {}
+            }
+            Set-BusyState $false
+        }
     }
 })
 $btnExportRpt.Add_Click({
+    if ($script:IsBusy) { return }
+    # [#29] 匯出診斷報告前提醒內含敏感路徑與 GUID
+    if ((Show-MsgBox -Text (T 'Msg_ExportPrivacy') -Title (T 'Common_Warn') -Buttons YesNo -Icon Question -DefaultButton Button2) -ne 'Yes') { return }
     $dlg = New-Object System.Windows.Forms.SaveFileDialog
     $dlg.Title = T 'Dlg_ExportRptTitle'; $dlg.FileName = "bcd_report_$(Get-Date -Format 'yyyyMMdd_HHmm').txt"
     $dlg.Filter = "$(T 'Flt_Txt')|*.txt|$(T 'Flt_All')|*.*"
-    if ($dlg.ShowDialog($form) -eq 'OK') {
-        $sb = New-Object System.Text.StringBuilder
-        [void]$sb.AppendLine('==================================================')
-        [void]$sb.AppendLine("BCD / UEFI Diagnostic Report v$($script:AppVersion) - $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')")
-        [void]$sb.AppendLine("Project: https://$($script:RepoUrl)")
-        [void]$sb.AppendLine("Mode: $(if ($script:IsOffline) { "Offline ($($script:StorePath))" } else { 'Local System BCD' })")
-        [void]$sb.AppendLine("CodePage: RealOEM=$($script:RealOemCp) / UTF8Console=$($script:UseUtf8Console) / UILang=$($script:Lang)")
-        [void]$sb.AppendLine('==================================================')
-        [void]$sb.AppendLine('')
-        $r1 = Invoke-BcdEdit @('/enum', 'all', '/v') -QuietLog
-        [void]$sb.AppendLine('--- [bcdedit /enum all /v] ---'); [void]$sb.AppendLine($r1.Output)
-        if (-not $script:IsOffline) {
-            $r2 = Invoke-BcdEdit @('/enum', 'firmware', '/v') -QuietLog
-            [void]$sb.AppendLine(''); [void]$sb.AppendLine('--- [bcdedit /enum firmware /v] ---'); [void]$sb.AppendLine($r2.Output)
+    $dlgResult = $dlg.ShowDialog($form); $rptFile = $dlg.FileName; $dlg.Dispose()
+    if ($dlgResult -eq 'OK') {
+        if (-not (Test-NoReparsePoint $rptFile)) {
+            [void](Show-MsgBox -Text (T 'Msg_WriteFail' @('ReparsePoint (symlink/junction) detected at destination.')) -Title (T 'Common_Error') -Icon Error); return
         }
+        Set-BusyState $true
         try {
-            [System.IO.File]::WriteAllText($dlg.FileName, $sb.ToString(), (New-Object System.Text.UTF8Encoding($true)))
-            [void](Show-MsgBox -Text (T 'Msg_RptSuccess' @($dlg.FileName)) -Title (T 'Common_Done') -Icon Information)
+            $sb = New-Object System.Text.StringBuilder
+            [void]$sb.AppendLine('==================================================')
+            [void]$sb.AppendLine("BCD / UEFI Diagnostic Report v$($script:AppVersion) - $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')")
+            [void]$sb.AppendLine("Project: https://$($script:RepoUrl)")
+            [void]$sb.AppendLine("Mode: $(if ($script:IsOffline) { "Offline ($($script:StorePath))" } else { 'Local System BCD' })")
+            [void]$sb.AppendLine("Env: WinPE=$($script:IsWinPE) / RealOEM=$($script:RealOemCp) / UTF8Console=$($script:UseUtf8Console) / UILang=$($script:Lang)")
+            [void]$sb.AppendLine('==================================================')
+            [void]$sb.AppendLine('')
+            $r1 = Invoke-BcdEdit @('/enum', 'all', '/v') -QuietLog
+            [void]$sb.AppendLine('--- [bcdedit /enum all /v] ---'); [void]$sb.AppendLine($r1.Output)
+            if (-not $script:IsOffline) {
+                $r2 = Invoke-BcdEdit @('/enum', 'firmware', '/v') -QuietLog
+                [void]$sb.AppendLine(''); [void]$sb.AppendLine('--- [bcdedit /enum firmware /v] ---'); [void]$sb.AppendLine($r2.Output)
+            }
+            Remove-ReadOnlyAttribute $rptFile
+            [System.IO.File]::WriteAllText($rptFile, $sb.ToString(), (New-Object System.Text.UTF8Encoding($true)))
+            [void](Show-MsgBox -Text (T 'Msg_RptSuccess' @($rptFile)) -Title (T 'Common_Done') -Icon Information)
         } catch { [void](Show-MsgBox -Text (T 'Msg_WriteFail' @($_.Exception.Message)) -Title (T 'Common_Error') -Icon Error) }
+        finally { Set-BusyState $false }
     }
 })
 
 # 分頁 1 ({bootmgr}) 事件
 $btnTopAndDef.Add_Click({
+    if ($script:IsBusy) { return }
     if ($lvMenu.SelectedItems.Count -eq 0) { Update-Status (T 'Status_SelectFirst'); return }
     if (-not (Confirm-DiscardDirty)) { return }
     $id = [string]$lvMenu.SelectedItems[0].Tag; $name = [string]$lvMenu.SelectedItems[0].SubItems[2].Text
     if ($script:ProtectedIds -contains $id) { [void](Show-MsgBox -Text (T 'Msg_ProtNoDef') -Title (T 'Common_Warn') -Icon Warning); return }
+    if ($script:Entries.ContainsKey($id) -and ($script:Entries[$id].Unidentified -or $script:Entries[$id].PartialParse)) {
+        [void](Show-MsgBox -Text (T 'Msg_ReadOnlyEntry') -Title (T 'Common_Warn') -Icon Warning); return
+    }
     $diag = Get-EntryDiagnosis $id
-    if ($diag.Level -ne 'Ok') {
+    if ($diag.Level -in @('Warn', 'Error')) {
         if ((Show-MsgBox -Text (T 'Msg_WarnDefAsk' @($name, $diag.Text)) -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
     } elseif ($script:Entries.ContainsKey($id) -and (-not $script:Entries[$id].IsOsLoader)) {
         if ((Show-MsgBox -Text (T 'Msg_NonOsDefAsk' @($name, $script:Entries[$id].Type)) -Title (T 'Common_Info') -Buttons YesNo -Icon Question -DefaultButton Button2) -ne 'Yes') { return }
@@ -2647,47 +3782,63 @@ $btnTopAndDef.Add_Click({
     if ((-not $script:TimeoutInfinite) -and $script:Timeout -eq 0 -and (-not $script:IsOffline) -and $script:CurrentId -and ($id -ne $script:CurrentId)) {
         if ((Show-MsgBox -Text (T 'Msg_ZeroSecDefWarn' @($name)) -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
     }
-    $r1 = Invoke-BcdEdit @('/displayorder', $id, '/addfirst')
-    if ($r1.ExitCode -ne 0) { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_TopAndDef'), $r1.Output)) -Title (T 'Common_Error') -Icon Error); return }
-    $r2 = Invoke-BcdEdit @('/default', $id)
-    [void](Load-BcdData -SelectMenuId $id)
-    if ($r2.ExitCode -eq 0) { Update-Status (T 'St_TopAndDefOk' @($name)) }
-    else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_SetDefault'), $r2.Output)) -Title (T 'Common_Warn') -Icon Warning) }
+    Set-BusyState $true
+    try {
+        if (-not (Confirm-AutoBackupOrAsk)) { return }
+        $r1 = Invoke-BcdWriteChecked @('/displayorder', $id, '/addfirst')
+        if ($r1.TimedOut) { return }
+        if ($r1.ExitCode -ne 0) { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_TopAndDef'), $r1.Output)) -Title (T 'Common_Error') -Icon Error); return }
+        $r2 = Invoke-BcdWriteChecked @('/default', $id)
+        if ($r2.TimedOut) { return }
+        [void](Load-BcdData -SelectMenuId $id)
+        if ($r2.ExitCode -eq 0) { Update-Status (T 'St_TopAndDefOk' @($name)) }
+        else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_SetDefault'), $r2.Output)) -Title (T 'Common_Warn') -Icon Warning) }
+    } finally { Set-BusyState $false }
 })
 $btnMoveTop.Add_Click({    Move-ListOrder -ListView $lvMenu -OrderList $script:MenuOrder -Dir 'Top'    -IsFirmware $false })
 $btnMoveUp.Add_Click({     Move-ListOrder -ListView $lvMenu -OrderList $script:MenuOrder -Dir 'Up'     -IsFirmware $false })
 $btnMoveDown.Add_Click({   Move-ListOrder -ListView $lvMenu -OrderList $script:MenuOrder -Dir 'Down'   -IsFirmware $false })
 $btnMoveBottom.Add_Click({ Move-ListOrder -ListView $lvMenu -OrderList $script:MenuOrder -Dir 'Bottom' -IsFirmware $false })
 $btnRevertOrder.Add_Click({
-    if (-not $script:OrderDirty) { return }
+    if ($script:IsBusy -or (-not $script:OrderDirty)) { return }
     $curSel = if ($lvMenu.SelectedItems.Count -gt 0) { [string]$lvMenu.SelectedItems[0].Tag } else { '' }
     $script:MenuOrder.Clear(); foreach ($x in $script:SavedMenuOrder) { [void]$script:MenuOrder.Add($x) }
-    $script:OrderDirty = $false; Render-MenuList -SelectId $curSel; Update-Status (T 'St_RevertedMenu')
+    Render-MenuList -SelectId $curSel; Update-Status (T 'St_RevertedMenu')
 })
 $btnSaveOrder.Add_Click({
-    if ($script:MenuOrder.Count -eq 0) { return }
+    if ($script:IsBusy -or (-not $script:OrderDirty) -or $script:MenuOrder.Count -eq 0) { return }
     if (-not (Confirm-DiscardDirty -IgnoreMenu)) { return }
     $clean = Get-CleanedOrderForSave -Items @($script:MenuOrder.ToArray())
     if ($clean.Action -eq 'Cancel') { return }
-    $res = Invoke-BcdEdit (@('/displayorder') + @($clean.Items))
-    if ($res.ExitCode -eq 0) {
-        $script:OrderDirty = $false
-        $firstId = $clean.Items[0]
-        $askDefault = ($firstId -ne $script:DefaultId) -and $script:Entries.ContainsKey($firstId) -and $script:Entries[$firstId].IsOsLoader
-        $firstDesc = if ($script:Entries.ContainsKey($firstId)) { Get-EntryDisplayName $script:Entries[$firstId] } else { $firstId }
-        [void](Load-BcdData); Update-Status (T 'St_OrderSaved')
-        if ($askDefault -and ((Show-MsgBox -Text (T 'Msg_AskSyncDef' @($firstDesc)) -Title (T 'Common_Info') -Buttons YesNo -Icon Question -DefaultButton Button1) -eq 'Yes')) {
-            if ((Invoke-BcdEdit @('/default', $firstId)).ExitCode -eq 0) { [void](Load-BcdData); Update-Status (T 'St_TopAndDefOk' @($firstDesc)) }
-        }
-    } else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_SaveOrder'), $res.Output)) -Title (T 'Common_Error') -Icon Error) }
+    Set-BusyState $true
+    try {
+        if (-not (Test-OrderStillFresh -Scope Menu)) { return }
+        if (-not (Confirm-AutoBackupOrAsk)) { return }
+        $res = Invoke-BcdWriteChecked (@('/displayorder') + @($clean.Items))
+        if ($res.TimedOut) { return }
+        if ($res.ExitCode -eq 0) {
+            $firstId = $clean.Items[0]
+            $askDefault = ($firstId -ne $script:DefaultId) -and $script:Entries.ContainsKey($firstId) -and $script:Entries[$firstId].IsOsLoader -and (-not $script:Entries[$firstId].Unidentified) -and (-not $script:Entries[$firstId].PartialParse) -and ($script:ProtectedIds -notcontains $firstId)
+            $firstDesc = if ($script:Entries.ContainsKey($firstId)) { Get-EntryDisplayName $script:Entries[$firstId] } else { $firstId }
+            [void](Load-BcdData); Update-Status (T 'St_OrderSaved')
+            if ($askDefault -and ((Show-MsgBox -Text (T 'Msg_AskSyncDef' @($firstDesc)) -Title (T 'Common_Info') -Buttons YesNo -Icon Question -DefaultButton Button1) -eq 'Yes')) {
+                $rDef = Invoke-BcdWriteChecked @('/default', $firstId)
+                if (-not $rDef.TimedOut -and $rDef.ExitCode -eq 0) { [void](Load-BcdData); Update-Status (T 'St_TopAndDefOk' @($firstDesc)) }
+            }
+        } else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_SaveOrder'), $res.Output)) -Title (T 'Common_Error') -Icon Error) }
+    } finally { Set-BusyState $false }
 })
 $btnSetDefault.Add_Click({
+    if ($script:IsBusy) { return }
     if ($lvMenu.SelectedItems.Count -eq 0) { Update-Status (T 'Status_SelectFirst'); return }
     if (-not (Confirm-DiscardDirty)) { return }
     $id = $lvMenu.SelectedItems[0].Tag; $name = $lvMenu.SelectedItems[0].SubItems[2].Text
     if ($script:ProtectedIds -contains $id) { [void](Show-MsgBox -Text (T 'Msg_ProtNoDef') -Title (T 'Common_Warn') -Icon Warning); return }
+    if ($script:Entries.ContainsKey($id) -and ($script:Entries[$id].Unidentified -or $script:Entries[$id].PartialParse)) {
+        [void](Show-MsgBox -Text (T 'Msg_ReadOnlyEntry') -Title (T 'Common_Warn') -Icon Warning); return
+    }
     $diag = Get-EntryDiagnosis $id
-    if ($diag.Level -ne 'Ok') {
+    if ($diag.Level -in @('Warn', 'Error')) {
         if ((Show-MsgBox -Text (T 'Msg_WarnDefAsk' @($name, $diag.Text)) -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
     } elseif ($script:Entries.ContainsKey($id) -and (-not $script:Entries[$id].IsOsLoader)) {
         if ((Show-MsgBox -Text (T 'Msg_NonOsDefAsk' @($name, $script:Entries[$id].Type)) -Title (T 'Common_Info') -Buttons YesNo -Icon Question -DefaultButton Button2) -ne 'Yes') { return }
@@ -2695,57 +3846,93 @@ $btnSetDefault.Add_Click({
     if ((-not $script:TimeoutInfinite) -and $script:Timeout -eq 0 -and (-not $script:IsOffline) -and $script:CurrentId -and ($id -ne $script:CurrentId)) {
         if ((Show-MsgBox -Text (T 'Msg_ZeroSecDefWarn' @($name)) -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
     }
-    $res = Invoke-BcdEdit @('/default', $id)
-    if ($res.ExitCode -eq 0) { [void](Load-BcdData); Update-Status (T 'St_DefaultSet' @($name, $id)) }
-    else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_SetDefault'), $res.Output)) -Title (T 'Common_Error') -Icon Error) }
+    Set-BusyState $true
+    try {
+        $res = Invoke-BcdWriteChecked @('/default', $id)
+        if ($res.TimedOut) { return }
+        if ($res.ExitCode -eq 0) { [void](Load-BcdData); Update-Status (T 'St_DefaultSet' @($name, $id)) }
+        else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_SetDefault'), $res.Output)) -Title (T 'Common_Error') -Icon Error) }
+    } finally { Set-BusyState $false }
 })
 $btnBootSeq.Add_Click({
+    if ($script:IsBusy) { return }
     if ($lvMenu.SelectedItems.Count -eq 0) { Update-Status (T 'Status_SelectFirst'); return }
     if (-not (Confirm-DiscardDirty)) { return }
     $id = $lvMenu.SelectedItems[0].Tag; $name = $lvMenu.SelectedItems[0].SubItems[2].Text
+    if ($script:ProtectedIds -contains $id) { [void](Show-MsgBox -Text (T 'Msg_ProtNoDef') -Title (T 'Common_Warn') -Icon Warning); return }
+    if ($script:Entries.ContainsKey($id) -and ($script:Entries[$id].Unidentified -or $script:Entries[$id].PartialParse)) {
+        [void](Show-MsgBox -Text (T 'Msg_ReadOnlyEntry') -Title (T 'Common_Warn') -Icon Warning); return
+    }
+    if ($script:Entries.ContainsKey($id) -and ($script:Entries[$id].IsResume -or $script:Entries[$id].IsWinRe -or $script:Entries[$id].IsDeviceOptions)) {
+        [void](Show-MsgBox -Text (T 'Msg_AddBadType' @($name, $script:Entries[$id].Type)) -Title (T 'Common_Warn') -Icon Warning); return
+    }
     if ($script:BootSeqId -and ($script:BootSeqId -ne $id)) {
         if ((Show-MsgBox -Text (T 'Msg_OverSeqAsk' @($script:BootSeqId, $name)) -Title (T 'Common_Info') -Buttons YesNo -Icon Question -DefaultButton Button2) -ne 'Yes') { return }
     }
-    $res = Invoke-BcdEdit @('/bootsequence', $id)
-    if ($res.ExitCode -eq 0) { [void](Load-BcdData); Update-Status (T 'St_SeqSet' @($name)) }
-    else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_BootSeq'), $res.Output)) -Title (T 'Common_Error') -Icon Error) }
+    Set-BusyState $true
+    try {
+        $res = Invoke-BcdWriteChecked @('/bootsequence', $id)
+        if ($res.TimedOut) { return }
+        if ($res.ExitCode -eq 0) { [void](Load-BcdData); Update-Status (T 'St_SeqSet' @($name)) }
+        else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_BootSeq'), $res.Output)) -Title (T 'Common_Error') -Icon Error) }
+    } finally { Set-BusyState $false }
 })
 $btnClearBootSeq.Add_Click({
+    if ($script:IsBusy) { return }
     if (-not (Confirm-DiscardDirty)) { return }
     if ([string]::IsNullOrWhiteSpace($script:BootSeqId)) { Update-Status (T 'St_SeqNone'); return }
-    $res = Invoke-BcdEdit @('/deletevalue', '{bootmgr}', 'bootsequence')
-    if ($res.ExitCode -eq 0) { [void](Load-BcdData); Update-Status (T 'St_SeqCleared') }
-    else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_ClearBootSeq'), $res.Output)) -Title (T 'Common_Error') -Icon Error) }
+    Set-BusyState $true
+    try {
+        $res = Invoke-BcdWriteChecked @('/deletevalue', '{bootmgr}', 'bootsequence')
+        if ($res.TimedOut) { return }
+        if ($res.ExitCode -eq 0) { [void](Load-BcdData); Update-Status (T 'St_SeqCleared') }
+        else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_ClearBootSeq'), $res.Output)) -Title (T 'Common_Error') -Icon Error) }
+    } finally { Set-BusyState $false }
 })
 $btnRenameMenu.Add_Click({ if ($lvMenu.SelectedItems.Count -eq 0) { Update-Status (T 'Status_SelectFirst'); return }; Invoke-RenameById $lvMenu.SelectedItems[0].Tag })
 $btnHideEntry.Add_Click({
+    if ($script:IsBusy) { return }
     if ($lvMenu.SelectedItems.Count -eq 0) { Update-Status (T 'Status_SelectFirst'); return }
     if (-not (Confirm-DiscardDirty)) { return }
     if ($script:MenuOrder.Count -le 1) { [void](Show-MsgBox -Text (T 'Msg_MinOneMenu') -Title (T 'Common_Warn') -Icon Warning); return }
     $id = $lvMenu.SelectedItems[0].Tag; $name = $lvMenu.SelectedItems[0].SubItems[2].Text; $wasDef = ($id -eq $script:DefaultId)
+    if ($script:Entries.ContainsKey($id) -and ($script:Entries[$id].Unidentified -or $script:Entries[$id].PartialParse)) {
+        [void](Show-MsgBox -Text (T 'Msg_ReadOnlyEntry') -Title (T 'Common_Warn') -Icon Warning); return
+    }
     $reasons = @(Get-CurrentBootPathReasons -Id $id -Action 'HideMenu')
     if ($reasons.Count -gt 0) {
         if (-not (Confirm-TripleDanger -ActionLabel (T 'Act_HideMenu') -TargetLabel $name -TargetId $id -Reasons $reasons)) { return }
-        $bakFile = New-AutoBackup
-        if (-not $bakFile) {
-            if ((Show-MsgBox -Text (T 'Msg_HideBakFailAsk') -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
-        }
     } else {
         if ((Show-MsgBox -Text (T 'Msg_HideMenuAsk' @($name)) -Title (T 'Common_Info') -Buttons YesNo -Icon Question -DefaultButton Button2) -ne 'Yes') { return }
     }
-    $res = Invoke-BcdEdit @('/displayorder', $id, '/remove')
-    if ($res.ExitCode -eq 0) {
-        [void](Load-BcdData); Update-Status (T 'St_HiddenMenu' @($name))
-        if ($wasDef -and $script:MenuOrder.Count -gt 0) {
-            $nf = [string]$script:MenuOrder[0]
-            if ($script:Entries.ContainsKey($nf)) {
-                $nfName = Get-EntryDisplayName $script:Entries[$nf]
-                if ((Show-MsgBox -Text (T 'Msg_HideDefSync' @($nfName)) -Title (T 'Common_Info') -Buttons YesNo -Icon Question -DefaultButton Button1) -eq 'Yes') {
-                    if ((Invoke-BcdEdit @('/default', $nf)).ExitCode -eq 0) { [void](Load-BcdData); Update-Status (T 'St_DefaultSet' @($nfName, $nf)) }
+    Set-BusyState $true
+    try {
+        # [0.12rc N2] 備份移入 busy 鎖內；高風險隱藏備份失敗須明確確認
+        if ($reasons.Count -gt 0) {
+            if (-not (Confirm-AutoBackupOrAsk -FailKey 'Msg_HideBakFailAsk')) { return }
+        }
+        # [E1 + 0.12rc #8] 隱藏項目前先清除相符的單次開機 bootsequence，失敗即中止
+        if ($id -eq $script:BootSeqId) {
+            $rSeq = Invoke-BcdWriteChecked @('/deletevalue', '{bootmgr}', 'bootsequence')
+            if ($rSeq.TimedOut) { return }
+            if ($rSeq.ExitCode -ne 0) { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_ClearBootSeq'), $rSeq.Output)) -Title (T 'Common_Error') -Icon Error); return }
+        }
+        $res = Invoke-BcdWriteChecked @('/displayorder', $id, '/remove')
+        if ($res.TimedOut) { return }
+        if ($res.ExitCode -eq 0) {
+            [void](Load-BcdData); Update-Status (T 'St_HiddenMenu' @($name))
+            if ($wasDef -and $script:MenuOrder.Count -gt 0) {
+                $nf = [string]$script:MenuOrder[0]
+                if ($script:Entries.ContainsKey($nf) -and $script:Entries[$nf].IsOsLoader -and (-not $script:Entries[$nf].Unidentified) -and (-not $script:Entries[$nf].PartialParse) -and ($script:ProtectedIds -notcontains $nf)) {
+                    $nfName = Get-EntryDisplayName $script:Entries[$nf]
+                    if ((Show-MsgBox -Text (T 'Msg_HideDefSync' @($nfName)) -Title (T 'Common_Info') -Buttons YesNo -Icon Question -DefaultButton Button1) -eq 'Yes') {
+                        $rDef = Invoke-BcdWriteChecked @('/default', $nf)
+                        if (-not $rDef.TimedOut -and $rDef.ExitCode -eq 0) { [void](Load-BcdData); Update-Status (T 'St_DefaultSet' @($nfName, $nf)) }
+                    }
                 }
             }
-        }
-    } else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_HideMenu'), $res.Output)) -Title (T 'Common_Error') -Icon Error) }
+        } else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_HideMenu'), $res.Output)) -Title (T 'Common_Error') -Icon Error) }
+    } finally { Set-BusyState $false }
 })
 
 # 分頁 2 ({fwbootmgr}) 事件
@@ -2754,13 +3941,13 @@ $btnFwUp.Add_Click({     Move-ListOrder -ListView $lvFw -OrderList $script:FwOrd
 $btnFwDown.Add_Click({   Move-ListOrder -ListView $lvFw -OrderList $script:FwOrder -Dir 'Down'   -IsFirmware $true })
 $btnFwBottom.Add_Click({ Move-ListOrder -ListView $lvFw -OrderList $script:FwOrder -Dir 'Bottom' -IsFirmware $true })
 $btnFwRevert.Add_Click({
-    if (-not $script:FwOrderDirty) { return }
+    if ($script:IsBusy -or (-not $script:FwOrderDirty)) { return }
     $curSel = if ($lvFw.SelectedItems.Count -gt 0) { [string]$lvFw.SelectedItems[0].Tag } else { '' }
     $script:FwOrder.Clear(); foreach ($x in $script:SavedFwOrder) { [void]$script:FwOrder.Add($x) }
-    $script:FwOrderDirty = $false; Render-FwList -SelectId $curSel; Update-Status (T 'St_RevertedFw')
+    Render-FwList -SelectId $curSel; Update-Status (T 'St_RevertedFw')
 })
 $btnFwSave.Add_Click({
-    if ($script:FwOrder.Count -eq 0) { return }
+    if ($script:IsBusy -or (-not $script:FwOrderDirty) -or $script:FwOrder.Count -eq 0) { return }
     if (-not (Confirm-DiscardDirty -IgnoreFw)) { return }
     $clean = Get-CleanedOrderForSave -Items @($script:FwOrder.ToArray())
     if ($clean.Action -eq 'Cancel') { return }
@@ -2771,54 +3958,92 @@ $btnFwSave.Add_Click({
         if ((Show-MsgBox -Text (T 'Msg_FwNonWinFirst' @($fName)) -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
     }
     if (-not (Confirm-BitLockerRisk (T 'Act_BlFwOrder'))) { return }
-    [void](New-AutoBackup); New-FwStateSnapshot
-    $res = Invoke-BcdEdit (@('/set', '{fwbootmgr}', 'displayorder') + @($clean.Items))
-    if ($res.ExitCode -eq 0) { $script:FwOrderDirty = $false; [void](Load-BcdData); Update-Status (T 'St_FwOrderSaved') }
-    else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_FwSave'), $res.Output)) -Title (T 'Common_Error') -Icon Error) }
+    Set-BusyState $true
+    try {
+        if (-not (Test-OrderStillFresh -Scope Firmware)) { return }
+        $txId = "{0}_{1}" -f (Get-Date -Format 'yyyyMMdd_HHmmss'), ([Guid]::NewGuid().ToString('N').Substring(0, 8))
+        if (-not (Confirm-AutoBackupOrAsk -TxId $txId -IncludeFwSnap)) { return }
+        $res = Invoke-BcdWriteChecked (@('/set', '{fwbootmgr}', 'displayorder') + @($clean.Items))
+        if ($res.TimedOut) { return }
+        if ($res.ExitCode -eq 0) { [void](Load-BcdData); Update-Status (T 'St_FwOrderSaved') }
+        else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_FwSave'), $res.Output)) -Title (T 'Common_Error') -Icon Error) }
+    } finally { Set-BusyState $false }
 })
 $btnFwSeq.Add_Click({
+    if ($script:IsBusy) { return }
     if ($lvFw.SelectedItems.Count -eq 0) { Update-Status (T 'Status_SelectFirst'); return }
     if (-not (Confirm-DiscardDirty)) { return }
     $id = $lvFw.SelectedItems[0].Tag; $name = $lvFw.SelectedItems[0].SubItems[2].Text
+    if ($script:Entries.ContainsKey($id) -and ($script:Entries[$id].Unidentified -or $script:Entries[$id].PartialParse)) {
+        [void](Show-MsgBox -Text (T 'Msg_ReadOnlyEntry') -Title (T 'Common_Warn') -Icon Warning); return
+    }
+    if ($script:Entries.ContainsKey($id) -and ($script:Entries[$id].IsResume -or $script:Entries[$id].IsWinRe -or $script:Entries[$id].IsDeviceOptions)) {
+        [void](Show-MsgBox -Text (T 'Msg_AddBadType' @($name, $script:Entries[$id].Type)) -Title (T 'Common_Warn') -Icon Warning); return
+    }
     if ($script:FwBootSeqId -and ($script:FwBootSeqId -ne $id)) {
         if ((Show-MsgBox -Text (T 'Msg_OverSeqAsk' @($script:FwBootSeqId, $name)) -Title (T 'Common_Info') -Buttons YesNo -Icon Question -DefaultButton Button2) -ne 'Yes') { return }
     }
-    $res = Invoke-BcdEdit @('/set', '{fwbootmgr}', 'bootsequence', $id)
-    if ($res.ExitCode -eq 0) { [void](Load-BcdData); Update-Status (T 'St_SeqSet' @($name)) }
-    else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_FwSeq'), $res.Output)) -Title (T 'Common_Error') -Icon Error) }
+    Set-BusyState $true
+    try {
+        $res = Invoke-BcdWriteChecked @('/set', '{fwbootmgr}', 'bootsequence', $id)
+        if ($res.TimedOut) { return }
+        if ($res.ExitCode -eq 0) { [void](Load-BcdData); Update-Status (T 'St_SeqSet' @($name)) }
+        else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_FwSeq'), $res.Output)) -Title (T 'Common_Error') -Icon Error) }
+    } finally { Set-BusyState $false }
 })
 $btnFwClearSeq.Add_Click({
+    if ($script:IsBusy) { return }
     if (-not (Confirm-DiscardDirty)) { return }
     if ([string]::IsNullOrWhiteSpace($script:FwBootSeqId)) { Update-Status (T 'St_SeqNone'); return }
-    $res = Invoke-BcdEdit @('/deletevalue', '{fwbootmgr}', 'bootsequence')
-    if ($res.ExitCode -eq 0) { [void](Load-BcdData); Update-Status (T 'St_SeqCleared') }
-    else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_FwClearSeq'), $res.Output)) -Title (T 'Common_Error') -Icon Error) }
+    Set-BusyState $true
+    try {
+        $res = Invoke-BcdWriteChecked @('/deletevalue', '{fwbootmgr}', 'bootsequence')
+        if ($res.TimedOut) { return }
+        if ($res.ExitCode -eq 0) { [void](Load-BcdData); Update-Status (T 'St_SeqCleared') }
+        else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_FwClearSeq'), $res.Output)) -Title (T 'Common_Error') -Icon Error) }
+    } finally { Set-BusyState $false }
 })
 $btnRenameFw.Add_Click({ if ($lvFw.SelectedItems.Count -eq 0) { Update-Status (T 'Status_SelectFirst'); return }; Invoke-RenameById $lvFw.SelectedItems[0].Tag })
 $btnFwHide.Add_Click({
+    if ($script:IsBusy) { return }
     if ($lvFw.SelectedIndices.Count -eq 0) { Update-Status (T 'Status_SelectFirst'); return }
     if (-not (Confirm-DiscardDirty)) { return }
     if ($script:FwOrder.Count -le 1) { [void](Show-MsgBox -Text (T 'Msg_MinOneFw') -Title (T 'Common_Warn') -Icon Warning); return }
     $idx = $lvFw.SelectedIndices[0]; $id = $script:FwOrder[$idx]; $name = $lvFw.SelectedItems[0].SubItems[2].Text
+    if ($script:Entries.ContainsKey($id) -and ($script:Entries[$id].Unidentified -or $script:Entries[$id].PartialParse)) {
+        [void](Show-MsgBox -Text (T 'Msg_ReadOnlyEntry') -Title (T 'Common_Warn') -Icon Warning); return
+    }
     $reasons = @(Get-CurrentBootPathReasons -Id $id -Action 'HideFw')
     if ($reasons.Count -gt 0) {
         if (-not (Confirm-TripleDanger -ActionLabel (T 'Act_HideFw') -TargetLabel $name -TargetId $id -Reasons $reasons -FirmwareLevel)) { return }
-        if (-not (Confirm-BitLockerRisk (T 'Act_BlFwHide' @($name)))) { return }
-        [void](New-AutoBackup)
     } else {
+        if (-not (Confirm-BitLockerRisk (T 'Act_BlFwHide' @($name)))) { return }
         if ((Show-MsgBox -Text (T 'Msg_HideFwAsk' @($name)) -Title (T 'Common_Info') -Buttons YesNo -Icon Question -DefaultButton Button2) -ne 'Yes') { return }
     }
     $remain = @(); for ($i = 0; $i -lt $script:FwOrder.Count; $i++) { if ($i -ne $idx) { $remain += [string]$script:FwOrder[$i] } }
     $clean = Get-CleanedOrderForSave -Items $remain
     if ($clean.Action -eq 'Cancel') { return }
-    New-FwStateSnapshot
-    $res = Invoke-BcdEdit (@('/set', '{fwbootmgr}', 'displayorder') + @($clean.Items))
-    if ($res.ExitCode -eq 0) { [void](Load-BcdData); Update-Status (T 'St_HiddenFw' @($name)) }
-    else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_FwHide'), $res.Output)) -Title (T 'Common_Error') -Icon Error) }
+    Set-BusyState $true
+    try {
+        if (-not (Test-OrderStillFresh -Scope Firmware)) { return }
+        $txId = "{0}_{1}" -f (Get-Date -Format 'yyyyMMdd_HHmmss'), ([Guid]::NewGuid().ToString('N').Substring(0, 8))
+        if (-not (Confirm-AutoBackupOrAsk -TxId $txId -IncludeFwSnap)) { return }
+        # [E1 + 0.12rc #8] 隱藏 UEFI 項目前清除相符的 fwbootmgr bootsequence，失敗即中止
+        if ($id -eq $script:FwBootSeqId) {
+            $rSeq = Invoke-BcdWriteChecked @('/deletevalue', '{fwbootmgr}', 'bootsequence')
+            if ($rSeq.TimedOut) { return }
+            if ($rSeq.ExitCode -ne 0) { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_FwClearSeq'), $rSeq.Output)) -Title (T 'Common_Error') -Icon Error); return }
+        }
+        $res = Invoke-BcdWriteChecked (@('/set', '{fwbootmgr}', 'displayorder') + @($clean.Items))
+        if ($res.TimedOut) { return }
+        if ($res.ExitCode -eq 0) { [void](Load-BcdData); Update-Status (T 'St_HiddenFw' @($name)) }
+        else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_FwHide'), $res.Output)) -Title (T 'Common_Error') -Icon Error) }
+    } finally { Set-BusyState $false }
 })
 
 # 分頁 3 (All Entries) 事件
 $btnAddToMenu.Add_Click({
+    if ($script:IsBusy) { return }
     if ($lvAll.SelectedItems.Count -eq 0) { Update-Status (T 'Status_SelectFirst'); return }
     if (-not (Confirm-DiscardDirty)) { return }
     $id = $lvAll.SelectedItems[0].Tag
@@ -2826,15 +4051,22 @@ $btnAddToMenu.Add_Click({
     if ($script:ProtectedIds -contains $id)    { [void](Show-MsgBox -Text (T 'Msg_AddProtMenu') -Title (T 'Common_Info') -Icon Information); return }
     if ($script:MenuOrder.Contains($id))       { Update-Status (T 'St_AlreadyInMenu'); return }
     $entry = $script:Entries[$id]; $eName = Get-EntryDisplayName $entry
+    if ($entry.Unidentified -or $entry.PartialParse) { [void](Show-MsgBox -Text (T 'Msg_ReadOnlyEntry') -Title (T 'Common_Warn') -Icon Warning); return }
     if ($entry.IsResume -or $entry.IsDeviceOptions -or $entry.IsWinRe) { [void](Show-MsgBox -Text (T 'Msg_AddBadType' @($eName, $entry.Type)) -Title (T 'Common_Warn') -Icon Warning); return }
     if (-not $entry.IsOsLoader) {
         if ((Show-MsgBox -Text (T 'Msg_AddNonOsAsk' @($eName, $entry.Type)) -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
     }
-    $res = Invoke-BcdEdit @('/displayorder', $id, '/addlast')
-    if ($res.ExitCode -eq 0) { [void](Load-BcdData); Update-Status (T 'St_AddedMenu') }
-    else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_AddToMenu'), $res.Output)) -Title (T 'Common_Error') -Icon Error) }
+    Set-BusyState $true
+    try {
+        if (-not (Confirm-AutoBackupOrAsk)) { return }
+        $res = Invoke-BcdWriteChecked @('/displayorder', $id, '/addlast')
+        if ($res.TimedOut) { return }
+        if ($res.ExitCode -eq 0) { [void](Load-BcdData); Update-Status (T 'St_AddedMenu') }
+        else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_AddToMenu'), $res.Output)) -Title (T 'Common_Error') -Icon Error) }
+    } finally { Set-BusyState $false }
 })
 $btnAddToFw.Add_Click({
+    if ($script:IsBusy) { return }
     if ($lvAll.SelectedItems.Count -eq 0) { Update-Status (T 'Status_SelectFirst'); return }
     if (-not (Confirm-DiscardDirty)) { return }
     if ($script:IsOffline -or (-not $script:HasUefi)) { Update-Status (T 'St_NoUefiMode'); return }
@@ -2843,69 +4075,108 @@ $btnAddToFw.Add_Click({
     if ($id -eq $script:FwBootMgrId)           { [void](Show-MsgBox -Text (T 'Msg_AddFwSelf') -Title (T 'Common_Info') -Icon Information); return }
     if ($script:FwOrder.Contains($id))         { Update-Status (T 'St_AlreadyInFw'); return }
     $entry = $script:Entries[$id]; $eName = Get-EntryDisplayName $entry
+    if ($entry.Unidentified -or $entry.PartialParse) { [void](Show-MsgBox -Text (T 'Msg_ReadOnlyEntry') -Title (T 'Common_Warn') -Icon Warning); return }
     if ($entry.IsResume -or $entry.IsDeviceOptions -or $entry.IsWinRe -or ($script:NonRenameableIds -contains $id)) {
         [void](Show-MsgBox -Text (T 'Msg_AddBadType' @($eName, $entry.Type)) -Title (T 'Common_Warn') -Icon Warning); return
     }
     if ($entry.IsOsLoader) {
         if ((Show-MsgBox -Text (T 'Msg_AddOsToFwAsk' @($eName)) -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
     }
+    if (-not (Confirm-BitLockerRisk (T 'Act_BlFwOrder'))) { return }
     $clean = Get-CleanedOrderForSave -Items (@($script:FwOrder.ToArray()) + @($id))
     if ($clean.Action -eq 'Cancel') { return }
-    New-FwStateSnapshot
-    $res = Invoke-BcdEdit (@('/set', '{fwbootmgr}', 'displayorder') + @($clean.Items))
-    if ($res.ExitCode -eq 0) { [void](Load-BcdData); Update-Status (T 'St_AddedFw') }
-    else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_AddToFw'), $res.Output)) -Title (T 'Common_Error') -Icon Error) }
+    Set-BusyState $true
+    try {
+        if (-not (Test-OrderStillFresh -Scope Firmware)) { return }
+        $txId = "{0}_{1}" -f (Get-Date -Format 'yyyyMMdd_HHmmss'), ([Guid]::NewGuid().ToString('N').Substring(0, 8))
+        if (-not (Confirm-AutoBackupOrAsk -TxId $txId -IncludeFwSnap)) { return }
+        $res = Invoke-BcdWriteChecked (@('/set', '{fwbootmgr}', 'displayorder') + @($clean.Items))
+        if ($res.TimedOut) { return }
+        if ($res.ExitCode -eq 0) { [void](Load-BcdData); Update-Status (T 'St_AddedFw') }
+        else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_AddToFw'), $res.Output)) -Title (T 'Common_Error') -Icon Error) }
+    } finally { Set-BusyState $false }
 })
 $btnCopyEntry.Add_Click({
+    if ($script:IsBusy) { return }
     if ($lvAll.SelectedItems.Count -eq 0) { Update-Status (T 'Status_SelectOsFirst'); return }
     if (-not (Confirm-DiscardDirty)) { return }
     $id = [string]$lvAll.SelectedItems[0].Tag
-    if (-not $script:Entries.ContainsKey($id) -or (-not $script:Entries[$id].IsOsLoader)) {
+    if (-not $script:Entries.ContainsKey($id) -or (-not $script:Entries[$id].IsOsLoader) -or $script:Entries[$id].Unidentified -or $script:Entries[$id].PartialParse) {
         [void](Show-MsgBox -Text (T 'Msg_CopyOnlyOs') -Title (T 'Common_Info') -Icon Information); return
     }
     $e = $script:Entries[$id]
-    $newDesc = Show-InputDialog -Title (T 'Dlg_CopyTitle') -Prompt (T 'Dlg_CopyPrompt') -DefaultValue (T 'Dlg_CopyDefault' @((Get-EntryDisplayName $e))) -Hint (T 'Dlg_CopyHint')
+    $newDesc = Show-InputDialog -Title (T 'Dlg_CopyTitle') -Prompt (T 'Dlg_CopyPrompt') -DefaultValue (T 'Dlg_CopyDefault' @((Get-EntryDisplayName $e))) -Hint (T 'Dlg_CopyHint') -MaxLength 120
     if ($null -eq $newDesc) { return }
     $newDesc = ($newDesc -replace '"', "'").Trim()
     if ([string]::IsNullOrWhiteSpace($newDesc)) { [void](Show-MsgBox -Text (T 'Msg_NameEmpty') -Title (T 'Common_Warn') -Icon Warning); return }
-    $res = Invoke-BcdEdit @('/copy', $id, '/d', $newDesc)
-    if ($res.ExitCode -eq 0) {
-        $newId = ''
-        if ($res.Output -match '(\{[0-9a-fA-F\-]+\})') {
-            $cand = $Matches[1].ToLowerInvariant()
-            if (Test-ValidBcdId $cand) { $newId = $cand; [void](Invoke-BcdEdit @('/displayorder', $newId, '/addlast')) }
-        }
-        [void](Load-BcdData -SelectAllId $newId); Update-Status (T 'St_Cloned' @($newDesc))
-    } else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Dlg_CopyTitle'), $res.Output)) -Title (T 'Common_Error') -Icon Error) }
+    if (-not (Test-SafeDisplayName $newDesc)) { [void](Show-MsgBox -Text (T 'Msg_InvalidNameChars') -Title (T 'Common_Warn') -Icon Warning); return }
+
+    Set-BusyState $true
+    try {
+        if (-not (Confirm-AutoBackupOrAsk)) { return }
+        $res = Invoke-BcdWriteChecked @('/copy', $id, '/d', $newDesc)
+        if ($res.TimedOut) { return }
+        if ($res.ExitCode -eq 0) {
+            # [E3] 過濾掉來源 $id，只取 bcdedit 輸出中新建的 GUID
+            $newId = ''
+            $allMatches = [regex]::Matches($res.Output, '\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}')
+            foreach ($m in $allMatches) {
+                $cand = $m.Value.ToLowerInvariant()
+                if ($cand -ne $id -and (Test-ValidBcdId $cand)) {
+                    $newId = $cand
+                    break
+                }
+            }
+            if (-not [string]::IsNullOrWhiteSpace($newId)) {
+                $rAdd = Invoke-BcdWriteChecked @('/displayorder', $newId, '/addlast')
+                if ($rAdd.TimedOut) { return }
+            }
+            [void](Load-BcdData -SelectAllId $newId); Update-Status (T 'St_Cloned' @($newDesc))
+        } else { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Dlg_CopyTitle'), $res.Output)) -Title (T 'Common_Error') -Icon Error) }
+    } finally { Set-BusyState $false }
 })
 $btnRenameAll.Add_Click({ if ($lvAll.SelectedItems.Count -eq 0) { Update-Status (T 'Status_SelectFirst'); return }; Invoke-RenameById $lvAll.SelectedItems[0].Tag })
 $btnDeleteEntry.Add_Click({
+    if ($script:IsBusy) { return }
     if ($lvAll.SelectedItems.Count -eq 0) { Update-Status (T 'Status_SelectFirst'); return }
     if (-not (Confirm-DiscardDirty)) { return }
     $id = $lvAll.SelectedItems[0].Tag; $name = $lvAll.SelectedItems[0].SubItems[2].Text
     if ($script:ProtectedIds -contains $id) { [void](Show-MsgBox -Text (T 'Msg_DelProt' @($name, $id)) -Title (T 'Common_Warn') -Icon Warning); return }
 
     if (-not $script:Entries.ContainsKey($id)) {
-        if ((Show-MsgBox -Text (T 'Msg_DelOrphanAsk' @($name, $id)) -Title (T 'Common_Info') -Buttons YesNo -Icon Question -DefaultButton Button1) -ne 'Yes') { return }
-        [void](New-AutoBackup)
-        $rmErrs = New-Object System.Collections.ArrayList
-        if ($script:MenuOrder.Contains($id)) {
-            $r1 = Invoke-BcdEdit @('/displayorder', $id, '/remove')
-            if ($r1.ExitCode -ne 0) { [void]$rmErrs.Add("displayorder: $($r1.Output)") }
-        }
-        if ((-not $script:IsOffline) -and $script:FwOrder.Contains($id)) {
-            New-FwStateSnapshot
-            $remFw = @($script:FwOrder | Where-Object { $_ -ne $id })
-            $r2 = if ($remFw.Count -gt 0) { Invoke-BcdEdit (@('/set', '{fwbootmgr}', 'displayorder') + $remFw) } else { Invoke-BcdEdit @('/deletevalue', '{fwbootmgr}', 'displayorder') }
-            if ($r2.ExitCode -ne 0) { [void]$rmErrs.Add("fwbootmgr: $($r2.Output)") }
-        }
-        [void](Load-BcdData)
-        if ($rmErrs.Count -gt 0) { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_DeleteEntry'), ($rmErrs -join "`r`n"))) -Title (T 'Common_Error') -Icon Error) }
-        else { Update-Status (T 'St_OrphanCleared' @($id)) }
+        # [#28] 殘留項目清除確認預設按鈕改為保守的 Button2（否）
+        if ((Show-MsgBox -Text (T 'Msg_DelOrphanAsk' @($name, $id)) -Title (T 'Common_Info') -Buttons YesNo -Icon Question -DefaultButton Button2) -ne 'Yes') { return }
+        Set-BusyState $true
+        try {
+            if ((-not $script:IsOffline) -and $script:FwOrder.Contains($id)) {
+                if (-not (Test-OrderStillFresh -Scope Firmware)) { return }
+            }
+            $txId = "{0}_{1}" -f (Get-Date -Format 'yyyyMMdd_HHmmss'), ([Guid]::NewGuid().ToString('N').Substring(0, 8))
+            if (-not (Confirm-AutoBackupOrAsk -TxId $txId -FailKey 'Msg_DelBakFailAsk')) { return }
+            $rmErrs = New-Object System.Collections.ArrayList
+            if ($script:MenuOrder.Contains($id)) {
+                $r1 = Invoke-BcdWriteChecked @('/displayorder', $id, '/remove')
+                if ($r1.TimedOut) { return }
+                if ($r1.ExitCode -ne 0) { [void]$rmErrs.Add("displayorder: $($r1.Output)") }
+            }
+            if ((-not $script:IsOffline) -and $script:FwOrder.Contains($id)) {
+                [void](New-FwStateSnapshot -TxId $txId)
+                $remFw = @($script:FwOrder | Where-Object { $_ -ne $id })
+                $r2 = if ($remFw.Count -gt 0) { Invoke-BcdWriteChecked (@('/set', '{fwbootmgr}', 'displayorder') + $remFw) } else { Invoke-BcdWriteChecked @('/deletevalue', '{fwbootmgr}', 'displayorder') }
+                if ($r2.TimedOut) { return }
+                if ($r2.ExitCode -ne 0) { [void]$rmErrs.Add("fwbootmgr: $($r2.Output)") }
+            }
+            [void](Load-BcdData)
+            if ($rmErrs.Count -gt 0) { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_DeleteEntry'), ($rmErrs -join "`r`n"))) -Title (T 'Common_Error') -Icon Error) }
+            else { Update-Status (T 'St_OrphanCleared' @($id)) }
+        } finally { Set-BusyState $false }
         return
     }
 
     $entry = $script:Entries[$id]
+    if ($entry.Unidentified -or $entry.PartialParse) {
+        [void](Show-MsgBox -Text (T 'Msg_ReadOnlyEntry') -Title (T 'Common_Warn') -Icon Warning); return
+    }
     # [SEC-04] 若項目為被現存 OS 參照的 WinRE 修復環境或休眠還原物件，額外警告
     if ($entry.IsWinRe -or $script:WinReRefIds.ContainsKey($id)) {
         if ((Show-MsgBox -Text (T 'Msg_DelWinReAsk' @($name, $id)) -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
@@ -2913,151 +4184,219 @@ $btnDeleteEntry.Add_Click({
         if ((Show-MsgBox -Text (T 'Msg_DelHibernateAsk' @($name, $id)) -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
     }
 
+    $wasDef  = ($id -eq $script:DefaultId)
     $delIsFw = ($script:FwOrder.Contains($id)) -or $entry.IsFirmwareApp -or $entry.IsWinEfiPath
     $reasons = @(Get-CurrentBootPathReasons -Id $id -Action 'Delete')
     if ($reasons.Count -gt 0) {
         if (-not (Confirm-TripleDanger -ActionLabel (T 'Act_Delete') -TargetLabel $name -TargetId $id -Reasons $reasons -FirmwareLevel:$delIsFw)) { return }
     } else {
+        if ($delIsFw) {
+            $tgtDrv = if ($entry.OsDevice -match '(?i)^partition=([A-Za-z]:)$') { $Matches[1] } else { '' }
+            if (-not (Confirm-BitLockerRisk -ActionDesc (T 'Act_BlFwDel' @($name)) -TargetDrive $tgtDrv)) { return }
+        }
         $note = if ($delIsFw) { T 'Msg_DelNoteFw' } else { T 'Msg_DelNoteBcd' }
         if ((Show-MsgBox -Text (T 'Msg_DelAsk' @($note, $name, $id)) -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
     }
-    if ($delIsFw -and (-not (Confirm-BitLockerRisk (T 'Act_BlFwDel' @($name))))) { return }
 
-    # [SEC-05] 刪除前自動備份失敗須明確二次確認
-    $bakFile = New-AutoBackup
-    if (-not $bakFile) {
-        if ((Show-MsgBox -Text (T 'Msg_DelBakFailAsk') -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
-    }
-    if ((-not $script:IsOffline) -and $delIsFw) { New-FwStateSnapshot }
-    $res = Invoke-BcdEdit @('/delete', $id, '/f')
-    if ($res.ExitCode -eq 0) {
-        [void](Load-BcdData)
-        if ($delIsFw) { Update-Status (T 'St_DeletedFw' @($name)) } else { Update-Status (T 'St_Deleted' @($name, $id)) }
-    } else {
-        $hint = if ($delIsFw) { T 'Msg_DelFwFailHint' } else { '' }
-        [void](Show-MsgBox -Text ((T 'Msg_ActionFail' @((T 'Btn_DeleteEntry'), $res.Output)) + $hint) -Title (T 'Common_Error') -Icon Error)
-    }
+    Set-BusyState $true
+    try {
+        # [SEC-05 + #15 + 0.12rc] 刪除前自動備份/快照失敗須明確二次確認，並共用交易 ID
+        $txId = "{0}_{1}" -f (Get-Date -Format 'yyyyMMdd_HHmmss'), ([Guid]::NewGuid().ToString('N').Substring(0, 8))
+        if ((-not $script:IsOffline) -and $delIsFw) {
+            if (-not (Confirm-AutoBackupOrAsk -TxId $txId -IncludeFwSnap -FailKey 'Msg_DelBakFailAsk')) { return }
+        } else {
+            if (-not (Confirm-AutoBackupOrAsk -TxId $txId -FailKey 'Msg_DelBakFailAsk')) { return }
+        }
+        # [0.12rc #8] 清除 bootsequence 失敗即中止刪除，避免留下指向已刪項目的單次開機設定
+        if ($id -eq $script:BootSeqId) {
+            $rSeq = Invoke-BcdWriteChecked @('/deletevalue', '{bootmgr}', 'bootsequence')
+            if ($rSeq.TimedOut) { return }
+            if ($rSeq.ExitCode -ne 0) { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_ClearBootSeq'), $rSeq.Output)) -Title (T 'Common_Error') -Icon Error); return }
+        }
+        if ($id -eq $script:FwBootSeqId) {
+            $rSeq = Invoke-BcdWriteChecked @('/deletevalue', '{fwbootmgr}', 'bootsequence')
+            if ($rSeq.TimedOut) { return }
+            if ($rSeq.ExitCode -ne 0) { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Btn_FwClearSeq'), $rSeq.Output)) -Title (T 'Common_Error') -Icon Error); return }
+        }
+        $res = Invoke-BcdWriteChecked @('/delete', $id, '/f')
+        if ($res.TimedOut) { return }
+        if ($res.ExitCode -eq 0) {
+            [void](Load-BcdData)
+            if ($delIsFw) { Update-Status (T 'St_DeletedFw' @($name)) } else { Update-Status (T 'St_Deleted' @($name, $id)) }
+            # [E2] 若刪除的是 {default} 預設系統，詢問將新 #1 設為預設
+            if ($wasDef -and $script:MenuOrder.Count -gt 0) {
+                $nf = [string]$script:MenuOrder[0]
+                if ($script:Entries.ContainsKey($nf) -and $script:Entries[$nf].IsOsLoader -and (-not $script:Entries[$nf].Unidentified) -and (-not $script:Entries[$nf].PartialParse) -and ($script:ProtectedIds -notcontains $nf)) {
+                    $nfName = Get-EntryDisplayName $script:Entries[$nf]
+                    if ((Show-MsgBox -Text (T 'Msg_DelDefSync' @($nfName)) -Title (T 'Common_Info') -Buttons YesNo -Icon Question -DefaultButton Button1) -eq 'Yes') {
+                        $rDef = Invoke-BcdWriteChecked @('/default', $nf)
+                        if (-not $rDef.TimedOut -and $rDef.ExitCode -eq 0) { [void](Load-BcdData); Update-Status (T 'St_DefaultSet' @($nfName, $nf)) }
+                    }
+                }
+            }
+        } else {
+            $hint = if ($delIsFw) { T 'Msg_DelFwFailHint' } else { '' }
+            [void](Show-MsgBox -Text ((T 'Msg_ActionFail' @((T 'Btn_DeleteEntry'), $res.Output)) + $hint) -Title (T 'Common_Error') -Icon Error)
+        }
+    } finally { Set-BusyState $false }
 })
 
-# 分頁 4 事件
+# 分頁 4 事件（#18 部分失敗逐項回報並保留使用者原意值供重試）
 $btnApplyGlobal.Add_Click({
+    if ($script:IsBusy) { return }
     if (-not (Confirm-DiscardDirty -IgnoreGlobal)) { return }
-    $changed = $false; $errors = New-Object System.Collections.ArrayList
+    $errors = New-Object System.Collections.ArrayList
     $newInf = $chkNoTimeout.Checked; $newSec = [int]$numTimeout.Value
     $dispTo = [Math]::Min($script:Timeout, [int]$numTimeout.Maximum)
     $newDisp = $chkDispMenu.Checked; $newLoc = Get-SelectedBootLocaleValue
+    # [0.12rc #8] 先計算變更欄位，無變更時不建立空備份、不觸發輪替刪除舊備份
+    $timeoutChanged = ($newInf -ne $script:TimeoutInfinite) -or ((-not $newInf) -and ($newSec -ne $dispTo))
+    $localeChanged  = ($newLoc -ine $script:BootMgrLocale)
+    $dispChanged    = ($newDisp -ne $script:DispBootMenu)
+    if (-not ($timeoutChanged -or $localeChanged -or $dispChanged)) { Update-Status (T 'St_NoChanges'); return }
 
     if ((-not $newInf) -and $newSec -eq 0 -and ($script:TimeoutInfinite -or ($newSec -ne $dispTo))) {
         $extra = if ((-not $script:IsOffline) -and $script:CurrentId -and ($script:DefaultId -ne $script:CurrentId)) { T 'Msg_Timeout0Extra' } else { '' }
         if ((Show-MsgBox -Text (T 'Msg_Timeout0Warn' @($extra)) -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
     }
-    if ($newInf -ne $script:TimeoutInfinite) {
-        $changed = $true
-        $r1 = if ($newInf) { Invoke-BcdEdit @('/deletevalue', '{bootmgr}', 'timeout') } else { Invoke-BcdEdit @('/timeout', $newSec.ToString()) }
-        if ($r1.ExitCode -ne 0) { [void]$errors.Add("timeout: $($r1.Output)") }
-    } elseif ((-not $newInf) -and ($newSec -ne $dispTo)) {
-        $changed = $true
-        $r1 = Invoke-BcdEdit @('/timeout', $newSec.ToString())
-        if ($r1.ExitCode -ne 0) { [void]$errors.Add("timeout: $($r1.Output)") }
-    }
-    if ($newLoc -ine $script:BootMgrLocale) {
-        $changed = $true
-        $rLoc = if ([string]::IsNullOrWhiteSpace($newLoc)) { Invoke-BcdEdit @('/deletevalue', '{bootmgr}', 'locale') } else { Invoke-BcdEdit @('/set', '{bootmgr}', 'locale', $newLoc) }
-        if ($rLoc.ExitCode -ne 0) { [void]$errors.Add("locale: $($rLoc.Output)") }
-    }
-    if ($newDisp -ne $script:DispBootMenu) {
-        $changed = $true
-        $r2 = if ($newDisp) { Invoke-BcdEdit @('/set', '{bootmgr}', 'displaybootmenu', 'yes') } else { Invoke-BcdEdit @('/deletevalue', '{bootmgr}', 'displaybootmenu') }
-        if ($r2.ExitCode -ne 0) { [void]$errors.Add("displaybootmenu: $($r2.Output)") }
-    }
-    if (-not $changed) { Update-Status (T 'St_NoChanges'); return }
-    $script:GlobalDirty = $false; [void](Load-BcdData)
-    if ($errors.Count -gt 0) { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Adv_ApplyGlobal'), ($errors -join "`r`n"))) -Title (T 'Common_Warn') -Icon Warning) }
-    else { Update-Status (T 'St_GlobalSaved') }
+    Set-BusyState $true
+    try {
+        if (-not (Confirm-AutoBackupOrAsk)) { return }
+        if ($newInf -ne $script:TimeoutInfinite) {
+            $r1 = if ($newInf) { Invoke-BcdWriteChecked @('/deletevalue', '{bootmgr}', 'timeout') } else { Invoke-BcdWriteChecked @('/timeout', $newSec.ToString()) }
+            if ($r1.TimedOut) { return }
+            if ($r1.ExitCode -ne 0) { [void]$errors.Add("timeout: $($r1.Output)") }
+        } elseif ((-not $newInf) -and ($newSec -ne $dispTo)) {
+            $r1 = Invoke-BcdWriteChecked @('/timeout', $newSec.ToString())
+            if ($r1.TimedOut) { return }
+            if ($r1.ExitCode -ne 0) { [void]$errors.Add("timeout: $($r1.Output)") }
+        }
+        if ($localeChanged) {
+            $rLoc = if ([string]::IsNullOrWhiteSpace($newLoc)) { Invoke-BcdWriteChecked @('/deletevalue', '{bootmgr}', 'locale') } else { Invoke-BcdWriteChecked @('/set', '{bootmgr}', 'locale', $newLoc) }
+            if ($rLoc.TimedOut) { return }
+            if ($rLoc.ExitCode -ne 0) { [void]$errors.Add("locale: $($rLoc.Output)") }
+        }
+        if ($dispChanged) {
+            $r2 = if ($newDisp) { Invoke-BcdWriteChecked @('/set', '{bootmgr}', 'displaybootmenu', 'yes') } else { Invoke-BcdWriteChecked @('/deletevalue', '{bootmgr}', 'displaybootmenu') }
+            if ($r2.TimedOut) { return }
+            if ($r2.ExitCode -ne 0) { [void]$errors.Add("displaybootmenu: $($r2.Output)") }
+        }
+        if ($errors.Count -gt 0) {
+            [void](Load-BcdData -PreserveGlobalUi)
+            [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Adv_ApplyGlobal'), ($errors -join "`r`n"))) -Title (T 'Common_Warn') -Icon Warning)
+        } else {
+            $script:GlobalDirty = $false
+            [void](Load-BcdData)
+            Update-Status (T 'St_GlobalSaved')
+        }
+    } finally { Set-BusyState $false }
 })
 
 $btnApplyOsAdv.Add_Click({
+    if ($script:IsBusy) { return }
     if (-not (Confirm-DiscardDirty -IgnoreOsAdv)) { return }
     $sel = $cboOsTarget.SelectedItem
     if ($null -eq $sel -or (-not $script:Entries.ContainsKey($sel.Id))) { return }
     $id = $sel.Id; $e = $script:Entries[$id]
+    if ($e.Unidentified -or $e.PartialParse) { [void](Show-MsgBox -Text (T 'Msg_ReadOnlyEntry') -Title (T 'Common_Warn') -Icon Warning); return }
 
-    $curPolicy = if ($e.BootMenuPolicy -ieq 'Legacy') { 'Legacy' } else { 'Standard' }
-    $newPolicy = if ($cboPolicy.SelectedIndex -eq 1) { 'Legacy' } else { 'Standard' }
-    $policyChanged = ($newPolicy -ne $curPolicy)
+    # [0.12rc #7] 與 Dirty/同步共用索引模型；自訂值 (Policy=2 / SafeBoot=4) 未更動時不視為變更、不寫入
+    $advIdx = Get-OsEntryAdvIndices $e
+    $newPolicy = if ($cboPolicy.SelectedIndex -eq 1) { 'Legacy' } elseif ($cboPolicy.SelectedIndex -eq 0) { 'Standard' } else { [string]$cboPolicy.SelectedItem }
+    $policyChanged = ($cboPolicy.SelectedIndex -ne $advIdx.PolicyIndex)
 
     $curSbRaw = ([string]$e.SafeBoot).Trim().ToLower()
-    $curSba   = Test-BcdBoolTrue $e.SafeBootAlternateShell
-    $curSbMode = if ($curSbRaw -eq 'minimal' -and $curSba) { 3 } elseif ($curSbRaw -eq 'minimal') { 1 } elseif ($curSbRaw -eq 'network') { 2 } else { 0 }
     $newSbMode = $cboSafeBoot.SelectedIndex
-    $sbChanged = ($newSbMode -ne $curSbMode)
+    $sbChanged = ($newSbMode -ne $advIdx.SafeBootIndex)
 
     $curTs = Test-BcdBoolTrue $e.TestSigning; $newTs = $chkTestSign.Checked
     $tsChanged = ($newTs -ne $curTs)
     if (-not ($policyChanged -or $sbChanged -or $tsChanged)) { Update-Status (T 'St_NoChanges'); return }
 
     $blRisks = @()
-    if ($sbChanged -and $newSbMode -gt 0) { $blRisks += T 'Act_BlSafeBoot' }
+    if ($sbChanged -and $newSbMode -in @(1, 2, 3)) { $blRisks += T 'Act_BlSafeBoot' }
     if ($tsChanged -and $newTs)           { $blRisks += T 'Act_BlTestSign' }
-    if ($blRisks.Count -gt 0 -and (-not (Confirm-BitLockerRisk ($blRisks -join ', ')))) { return }
-
-    $errors = New-Object System.Collections.ArrayList
-    if ($policyChanged) {
-        $r = Invoke-BcdEdit @('/set', $id, 'bootmenupolicy', $newPolicy)
-        if ($r.ExitCode -ne 0) { [void]$errors.Add("bootmenupolicy: $($r.Output)") }
+    if ($blRisks.Count -gt 0) {
+        $tgtDrv = if ($e.OsDevice -match '(?i)^partition=([A-Za-z]:)$') { $Matches[1] } else { '' }
+        if (-not (Confirm-BitLockerRisk -ActionDesc ($blRisks -join ', ') -TargetDrive $tgtDrv)) { return }
     }
-    if ($sbChanged) {
-        switch ($newSbMode) {
-            0 {
-                if ($curSbRaw) { $r = Invoke-BcdEdit @('/deletevalue', $id, 'safeboot'); if ($r.ExitCode -ne 0) { [void]$errors.Add("safeboot: $($r.Output)") } }
-                if ($e.SafeBootAlternateShell) { $r = Invoke-BcdEdit @('/deletevalue', $id, 'safebootalternateshell'); if ($r.ExitCode -ne 0) { [void]$errors.Add("safebootalternateshell: $($r.Output)") } }
-            }
-            1 {
-                $r = Invoke-BcdEdit @('/set', $id, 'safeboot', 'Minimal'); if ($r.ExitCode -ne 0) { [void]$errors.Add("safeboot: $($r.Output)") }
-                if ($e.SafeBootAlternateShell) { $r2 = Invoke-BcdEdit @('/deletevalue', $id, 'safebootalternateshell'); if ($r2.ExitCode -ne 0) { [void]$errors.Add("safebootalternateshell: $($r2.Output)") } }
-            }
-            2 {
-                $r = Invoke-BcdEdit @('/set', $id, 'safeboot', 'Network'); if ($r.ExitCode -ne 0) { [void]$errors.Add("safeboot: $($r.Output)") }
-                if ($e.SafeBootAlternateShell) { $r2 = Invoke-BcdEdit @('/deletevalue', $id, 'safebootalternateshell'); if ($r2.ExitCode -ne 0) { [void]$errors.Add("safebootalternateshell: $($r2.Output)") } }
-            }
-            3 {
-                $r = Invoke-BcdEdit @('/set', $id, 'safeboot', 'Minimal'); if ($r.ExitCode -ne 0) { [void]$errors.Add("safeboot: $($r.Output)") }
-                $r2 = Invoke-BcdEdit @('/set', $id, 'safebootalternateshell', 'Yes'); if ($r2.ExitCode -ne 0) { [void]$errors.Add("safebootalternateshell: $($r2.Output)") }
+
+    Set-BusyState $true
+    try {
+        if (-not (Confirm-AutoBackupOrAsk)) { return }
+        $errors = New-Object System.Collections.ArrayList
+        if ($policyChanged -and ($newPolicy -in @('Standard', 'Legacy'))) {
+            $r = Invoke-BcdWriteChecked @('/set', $id, 'bootmenupolicy', $newPolicy)
+            if ($r.TimedOut) { return }
+            if ($r.ExitCode -ne 0) { [void]$errors.Add("bootmenupolicy: $($r.Output)") }
+        }
+        if ($sbChanged -and ($newSbMode -in @(0, 1, 2, 3))) {
+            switch ($newSbMode) {
+                0 {
+                    if ($curSbRaw) { $r = Invoke-BcdWriteChecked @('/deletevalue', $id, 'safeboot'); if ($r.TimedOut) { return }; if ($r.ExitCode -ne 0) { [void]$errors.Add("safeboot: $($r.Output)") } }
+                    if ($e.SafeBootAlternateShell) { $r = Invoke-BcdWriteChecked @('/deletevalue', $id, 'safebootalternateshell'); if ($r.TimedOut) { return }; if ($r.ExitCode -ne 0) { [void]$errors.Add("safebootalternateshell: $($r.Output)") } }
+                }
+                1 {
+                    $r = Invoke-BcdWriteChecked @('/set', $id, 'safeboot', 'Minimal'); if ($r.TimedOut) { return }; if ($r.ExitCode -ne 0) { [void]$errors.Add("safeboot: $($r.Output)") }
+                    if ($e.SafeBootAlternateShell) { $r2 = Invoke-BcdWriteChecked @('/deletevalue', $id, 'safebootalternateshell'); if ($r2.TimedOut) { return }; if ($r2.ExitCode -ne 0) { [void]$errors.Add("safebootalternateshell: $($r2.Output)") } }
+                }
+                2 {
+                    $r = Invoke-BcdWriteChecked @('/set', $id, 'safeboot', 'Network'); if ($r.TimedOut) { return }; if ($r.ExitCode -ne 0) { [void]$errors.Add("safeboot: $($r.Output)") }
+                    if ($e.SafeBootAlternateShell) { $r2 = Invoke-BcdWriteChecked @('/deletevalue', $id, 'safebootalternateshell'); if ($r2.TimedOut) { return }; if ($r2.ExitCode -ne 0) { [void]$errors.Add("safebootalternateshell: $($r2.Output)") } }
+                }
+                3 {
+                    $r = Invoke-BcdWriteChecked @('/set', $id, 'safeboot', 'Minimal'); if ($r.TimedOut) { return }; if ($r.ExitCode -ne 0) { [void]$errors.Add("safeboot: $($r.Output)") }
+                    $r2 = Invoke-BcdWriteChecked @('/set', $id, 'safebootalternateshell', 'Yes'); if ($r2.TimedOut) { return }; if ($r2.ExitCode -ne 0) { [void]$errors.Add("safebootalternateshell: $($r2.Output)") }
+                }
             }
         }
-    }
-    if ($tsChanged) {
-        $r = if ($newTs) { Invoke-BcdEdit @('/set', $id, 'testsigning', 'on') } else { Invoke-BcdEdit @('/deletevalue', $id, 'testsigning') }
-        if ($r.ExitCode -ne 0) { [void]$errors.Add("testsigning: $($r.Output)") }
-    }
+        if ($tsChanged) {
+            $r = if ($newTs) { Invoke-BcdWriteChecked @('/set', $id, 'testsigning', 'on') } else { Invoke-BcdWriteChecked @('/deletevalue', $id, 'testsigning') }
+            if ($r.TimedOut) { return }
+            if ($r.ExitCode -ne 0) { [void]$errors.Add("testsigning: $($r.Output)") }
+        }
 
-    $script:OsAdvDirty = $false; [void](Load-BcdData -KeepOsId $id)
-    if ($errors.Count -gt 0) {
-        [void](Show-MsgBox -Text (T 'Msg_AdvPartialFail' @(($errors -join "`r`n"))) -Title (T 'Common_Warn') -Icon Warning)
-    } else {
-        Update-Status (T 'St_OsAdvSaved' @((Get-EntryDisplayName $e)))
-        $tips = @()
-        if ($sbChanged -and $newSbMode -gt 0) { $tips += T 'Msg_AdvTipSb' }
-        if ($policyChanged -and $script:DefaultId -and ($id -ne $script:DefaultId)) { $tips += T 'Msg_AdvTipPolicy' }
-        if ($tips.Count -gt 0) { [void](Show-MsgBox -Text (T 'Msg_AdvTips' @(($tips -join "`r`n• "))) -Title (T 'Common_Info') -Icon Information) }
-    }
+        if ($errors.Count -gt 0) {
+            [void](Load-BcdData -KeepOsId $id -PreserveOsUi)
+            [void](Show-MsgBox -Text (T 'Msg_AdvPartialFail' @(($errors -join "`r`n"))) -Title (T 'Common_Warn') -Icon Warning)
+        } else {
+            $script:OsAdvDirty = $false
+            [void](Load-BcdData -KeepOsId $id)
+            Update-Status (T 'St_OsAdvSaved' @((Get-EntryDisplayName $e)))
+            $tips = @()
+            if ($sbChanged -and $newSbMode -in @(1, 2, 3)) { $tips += T 'Msg_AdvTipSb' }
+            if ($policyChanged -and $script:DefaultId -and ($id -ne $script:DefaultId)) { $tips += T 'Msg_AdvTipPolicy' }
+            if ($tips.Count -gt 0) { [void](Show-MsgBox -Text (T 'Msg_AdvTips' @(($tips -join "`r`n• "))) -Title (T 'Common_Info') -Icon Information) }
+        }
+    } finally { Set-BusyState $false }
 })
 
 $btnRebootUefi.Add_Click({
+    if ($script:IsBusy) { return }
     if (-not (Confirm-DiscardDirty)) { return }
     if ((Show-MsgBox -Text (T 'Msg_RebootUefiAsk') -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
     $r = Invoke-NativeExe -FileName $script:ShutdownExe -Arguments @('/r', '/fw', '/t', '0')
     if ($r.ExitCode -ne 0) { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Adv_RebootUefi'), $r.Output)) -Title (T 'Common_Error') -Icon Error) }
 })
 $btnRebootAdv.Add_Click({
+    if ($script:IsBusy -or $script:IsWinPE) { return }
     if (-not (Confirm-DiscardDirty)) { return }
     if ((Show-MsgBox -Text (T 'Msg_RebootAdvAsk') -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
     $r = Invoke-NativeExe -FileName $script:ShutdownExe -Arguments @('/r', '/o', '/t', '0')
     if ($r.ExitCode -ne 0) { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Adv_RebootAdv'), $r.Output)) -Title (T 'Common_Error') -Icon Error) }
 })
 $btnRebootNow.Add_Click({
+    if ($script:IsBusy) { return }
     if (-not (Confirm-DiscardDirty)) { return }
     if ((Show-MsgBox -Text (T 'Msg_RebootNowAsk') -Title (T 'Common_Warn') -Buttons YesNo -Icon Warning -DefaultButton Button2) -ne 'Yes') { return }
+    if ($script:IsWinPE -and (-not [string]::IsNullOrWhiteSpace($script:WpeUtilExe))) {
+        $r = Invoke-NativeExe -FileName $script:WpeUtilExe -Arguments @('reboot')
+        if ($r.ExitCode -eq 0) { return }
+        if ([string]::IsNullOrWhiteSpace($script:ShutdownExe)) {
+            [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Adv_RebootNow'), $r.Output)) -Title (T 'Common_Error') -Icon Error); return
+        }
+        Add-Log '[Warning] wpeutil reboot failed; falling back to shutdown.exe.'
+    }
     $r = Invoke-NativeExe -FileName $script:ShutdownExe -Arguments @('/r', '/t', '0')
     if ($r.ExitCode -ne 0) { [void](Show-MsgBox -Text (T 'Msg_ActionFail' @((T 'Adv_RebootNow'), $r.Output)) -Title (T 'Common_Error') -Icon Error) }
 })
@@ -3065,33 +4404,59 @@ $btnRebootNow.Add_Click({
 # 分頁 5 (Log) 事件
 $btnCopyLog.Add_Click({
     if ($script:txtLog.TextLength -gt 0) {
-        try { [System.Windows.Forms.Clipboard]::SetText($script:txtLog.Text); Update-Status (T 'St_LogCopied') } catch {}
+        try {
+            [System.Windows.Forms.Clipboard]::SetText($script:txtLog.Text)
+            Update-Status (T 'St_LogCopied')
+        } catch {
+            [void](Show-MsgBox -Text (T 'Msg_ClipFail' @($_.Exception.Message)) -Title (T 'Common_Warn') -Icon Warning)
+        }
     }
 })
-$btnClearLog.Add_Click({ $script:txtLog.Clear(); Update-Status (T 'St_LogCleared') })
+$btnClearLog.Add_Click({
+    $script:LogLines.Clear()
+    $script:txtLog.Clear()
+    Update-Status (T 'St_LogCleared')
+})
 $btnExportLog.Add_Click({
+    if ($script:IsBusy) { return }
+    if ((Show-MsgBox -Text (T 'Msg_ExportPrivacy') -Title (T 'Common_Warn') -Buttons YesNo -Icon Question -DefaultButton Button2) -ne 'Yes') { return }
     $dlg = New-Object System.Windows.Forms.SaveFileDialog
     $dlg.Title = T 'Dlg_ExportLogTitle'; $dlg.FileName = "bcd_log_$(Get-Date -Format 'yyyyMMdd_HHmm').txt"
     $dlg.Filter = "$(T 'Flt_Txt')|*.txt|$(T 'Flt_All')|*.*"
-    if ($dlg.ShowDialog($form) -eq 'OK') {
+    $dlgResult = $dlg.ShowDialog($form); $logFile = $dlg.FileName; $dlg.Dispose()
+    if ($dlgResult -eq 'OK') {
+        if (-not (Test-NoReparsePoint $logFile)) {
+            [void](Show-MsgBox -Text (T 'Msg_WriteFail' @('ReparsePoint (symlink/junction) detected at destination.')) -Title (T 'Common_Error') -Icon Error); return
+        }
         try {
-            [System.IO.File]::WriteAllText($dlg.FileName, $script:txtLog.Text, (New-Object System.Text.UTF8Encoding($true)))
-            Update-Status (T 'St_LogSaved' @($dlg.FileName))
+            Remove-ReadOnlyAttribute $logFile
+            [System.IO.File]::WriteAllText($logFile, $script:txtLog.Text, (New-Object System.Text.UTF8Encoding($true)))
+            Update-Status (T 'St_LogSaved' @($logFile))
         } catch { [void](Show-MsgBox -Text (T 'Msg_WriteFail' @($_.Exception.Message)) -Title (T 'Common_Error') -Icon Error) }
     }
 })
 
-$form.Add_FormClosing({ param($s, $e); if (-not (Confirm-DiscardDirty)) { $e.Cancel = $true } })
+$form.Add_FormClosing({
+    param($s, $e)
+    if ($script:IsBusy) { $e.Cancel = $true; return }
+    if (-not (Confirm-DiscardDirty)) { $e.Cancel = $true }
+})
 
 # ===== 啟動 =====
 Set-UiLanguage -NewLang $script:Lang
 Update-Status (T 'Status_Ready')
 Add-Log "=== BCD / UEFI Boot Menu Editor v$($script:AppVersion) ($($script:RepoUrl)) ==="
-Add-Log "[Env] Windows $([Environment]::OSVersion.Version.ToString()) / PS $($PSVersionTable.PSVersion) / 64bit=$([Environment]::Is64BitProcess) / RealOEM=$($script:RealOemCp) / UTF8Console=$($script:UseUtf8Console) / Lang=$($script:Lang)"
+Add-Log "[Env] Windows $([Environment]::OSVersion.Version.ToString()) / PS $($PSVersionTable.PSVersion) / 64bit=$([Environment]::Is64BitProcess) / WinPE=$($script:IsWinPE) / NativeApi=$($script:NativeApiReady) / RealOEM=$($script:RealOemCp) / UTF8Console=$($script:UseUtf8Console) / Lang=$($script:Lang)"
+if ($script:BackupIsRamDisk) {
+    Add-Log "[Warning] WinPE running without a persistent writable disk; AutoBackupDir fell back to $($script:AutoBackupDir)."
+}
+foreach ($iw in $script:I18nWarnings) {
+    Add-Log "[I18N Warning] $iw"
+}
 
 # [M3] 初始載入期間暫時鎖定視窗，避免 DoEvents 期間誤觸按鈕產生競態
 $form.Add_Shown({
-    $form.Enabled = $false
+    Set-BusyState $true
     $bl = $null
     try {
         Update-TopBarLayout
@@ -3105,16 +4470,22 @@ $form.Add_Shown({
         if ($bl.On) {
             $script:BitLockerOn = $true
             Update-ModeBanner
-            Add-Log "[Warning] BitLocker active ($($bl.Detail))."
+            Add-Log "[Warning] BitLocker state=$($bl.State) ($($bl.Detail))."
         } else {
             Add-Log "[Env] BitLocker: $($bl.Detail)"
         }
         Update-Status (T 'Status_Loaded' @($script:MenuOrder.Count, $script:FwOrder.Count, $script:EntryList.Count, (Get-WarnCount)))
     } finally {
-        $form.Enabled = $true
+        Set-BusyState $false
     }
     if ($null -ne $bl -and $bl.On) {
         [void](Show-MsgBox -Text (T 'Bl_StartupMsg' @($bl.Detail)) -Title (T 'Bl_StartupTitle') -Icon Warning)
+    }
+    # [0.12rc N4] WinPE 活體 BCD 通常是 PE 本身的儲存區；啟動時提示改開實體磁碟的離線 BCD
+    if ($script:IsWinPE -and (-not $script:IsOffline) -and $script:LoadStatus -ne 'Failed') {
+        if ((Show-MsgBox -Text (T 'Msg_WinPeStartupAsk') -Title (T 'Common_Info') -Buttons YesNo -Icon Question -DefaultButton Button2) -eq 'Yes') {
+            $btnOpenStore.PerformClick()
+        }
     }
 })
 
@@ -3128,6 +4499,9 @@ $form.Add_Shown({
     } catch {}
     [void][System.Windows.Forms.MessageBox]::Show((T 'Boot_FatalMsg' @($err)), (T 'Boot_FatalTitle'), 'OK', 'Error')
 } finally {
+    foreach ($f in @($script:UiFonts.ToArray())) {
+        try { $f.Dispose() } catch {}
+    }
     if ($null -ne $script:LockStream) {
         try { $script:LockStream.Close(); $script:LockStream.Dispose() } catch {}
         if ($script:LockFilePath -and (Test-NoReparsePoint $script:LockFilePath)) {
@@ -3135,7 +4509,7 @@ $form.Add_Shown({
         }
     }
     if ($null -ne $script:AppMutex) {
-        try { $script:AppMutex.ReleaseMutex() } catch {}
+        if ($script:AppMutexOwned) { try { $script:AppMutex.ReleaseMutex() } catch {} }
         try { $script:AppMutex.Dispose() } catch {}
     }
 }
@@ -3150,7 +4524,7 @@ Boot_UiErrTitle|Unhandled UI Error|未處理錯誤|未处理的错误
 Boot_UiErrMsg|An unexpected UI error occurred (the app can usually continue running):\n{0}|介面發生未預期錯誤（程式通常仍可繼續使用）：\n{0}|界面发生意外错误（程序通常仍可继续使用）：\n{0}
 Boot_OsWarnTitle|OS Version Notice|版本提示|版本提示
 Boot_OsWarnMsg|This tool is designed for Windows 10 / 11. Your current Windows version is untested; proceed at your own risk.|此工具針對 Windows 10 / 11 設計，目前的 Windows 版本未經測試，請自行承擔風險。|此工具针对 Windows 10 / 11 设计，当前的 Windows 版本未经测试，请自行承担风险。
-Boot_NoPath|Original script path ({0}) not found; cannot relaunch as Administrator.|找不到原始腳本路徑 ({0})，無法以管理員身分重新啟動。|找不到原始脚本路径 ({0})，无法以管理员身份重新启动。
+Boot_NoPath|Original script path ({0}) not found; cannot relaunch as Administrator.|找不到原始腳本路徑 ({0})，無法以管理員身分重新啟動。|找不到原始脚本路径 ({0})，无法以管理员重新启动。
 Boot_AdminTitle|Administrator Required|權限不足|权限不足
 Boot_AdminMsg|This tool must be run as Administrator.\n\n{0}|本工具必須以系統管理員權限執行。\n\n{0}|本工具必须以管理员权限运行。\n\n{0}
 Boot_MutexTitle|Already Running|程式執行中|程序正在运行
@@ -3172,6 +4546,7 @@ Top_TipAutoBakDir|Open the admin-only auto-backup folder used before dangerous a
 Top_ModeLive|Mode: Local System BCD{0}|目前模式：本機系統 BCD{0}|当前模式：本机系统 BCD{0}
 Top_ModeLiveTip|Editing local Windows system BCD|正在編輯本機 Windows 系統 BCD|正在编辑本机 Windows 系统 BCD
 Top_ModeBlTag| [BitLocker Active]| [BitLocker 啟用中]| [BitLocker 已启用]
+Top_ModeWinPeTag| [WinPE]| [WinPE 環境]| [WinPE 环境]
 Top_ModeOffline|Mode: Offline BCD - {0}|目前模式：離線 BCD — {0}|当前模式：离线 BCD — {0}
 Top_Legend|Legend: ■ Green=Current OS  ■ Orange=Suspected Invalid  ■ Red=Orphaned  Blue=Next Boot (Right-click for menu, double-click to rename)|提示：■ 綠底＝目前系統  ■ 橘底＝疑似失效  ■ 紅底＝殘留無定義  藍字＝下次單次開機（右鍵開快捷選單，雙擊改名）|提示：■ 绿底＝当前系统  ■ 橙底＝疑似失效  ■ 红底＝残留无定义  蓝字＝下次单次启动（右键打开快捷菜单，双击重命名）
 
@@ -3289,7 +4664,12 @@ Tag_OrphanType|(Unresolved Reference)|(無定義引用)|(无定义引用)
 Tag_ComboDef|[Default]|[預設]|[默认]
 Tag_ComboCur|[Current]|[目前]|[当前]
 Diag_Ok|OK|正常|正常
-Diag_OfflineSkip|Skipped (Offline)|離線略過檢查|离线跳过检查
+Diag_OfflineSkip|Not Checked (Offline)|未檢查(離線模式)|未检查(离线模式)
+Diag_SysProtected|System Container|系統保留結構|系统保留结构
+Diag_DynamicPath|Not Checked (Dynamic/Unlettered)|未檢查(動態/無代號磁碟區)|未检查(动态/无盘符卷)
+Diag_PartialParse|Not Checked (Localized Store)|未檢查(非中英文語系 BCD)|未检查(非中英文 BCD)
+Diag_LockedVol|Drive Locked / BitLocker ({0})|磁碟區已鎖定 / BitLocker ({0})|卷已锁定 / BitLocker ({0})
+Diag_Unidentified|Unidentified GUID (Read-Only)|無法辨識身分 (已鎖定唯讀)|无法识别身份 (已锁定只读)
 Diag_Orphan|Orphaned (Missing Def)|殘留(遺失定義)|残留(缺失定义)
 Diag_UnknownDev|Suspected Invalid (Unknown Device)|疑似失效(裝置未知)|疑似失效(设备未知)
 Diag_Unmounted|Drive Unmounted ({0})|磁碟未掛載({0})|磁盘未挂载({0})
@@ -3313,6 +4693,7 @@ Reason_Current|This entry is the currently running Windows OS ({current})|此項
 Reason_SameSys|This entry points to the same Windows directory as the current OS ({0}{1})|此項目指向與目前系統相同的 Windows 系統目錄 ({0}{1})|此项目指向与当前系统相同的 Windows 系统目录 ({0}{1})
 Reason_Default|This entry is the current default boot OS ({default})|此項目是目前開機選單的預設系統 ({default})|此项目是当前启动菜单的默认系统 ({default})
 Reason_BootMgr|This entry is Windows Boot Manager ({bootmgr}); removing it may prevent booting into Windows|此項目是 Windows 開機管理程式 ({bootmgr})，移除後主機板可能無法進入 Windows 開機選單|此项目是 Windows 启动管理器 ({bootmgr})，移除后主板可能无法进入 Windows 启动菜单
+Reason_UnknownDev|This entry references an unknown device; verify it is not an unlettered system partition before removing|此項目參考到未知裝置 (unknown)，移除前請先確認它不是未掛載磁碟代號的系統分割區|此项目引用了未知设备 (unknown)，移除前请先确认它不是未分配盘符的系统分区
 Reason_FwFirst|This entry is currently #1 in the motherboard UEFI boot order|此項目目前位於主機板 UEFI 韌體開機順序的第 1 順位|此项目当前位于主板 UEFI 固件启动顺序的第 1 顺位
 Reason_SameEfi|This entry points to the Windows boot file ({0}) on the same EFI partition as {bootmgr}|此項目指向與目前 {bootmgr} 相同 EFI 分割區的 Windows 啟動檔 ({0})|此项目指向与当前 {bootmgr} 相同 EFI 分区的 Windows 启动文件 ({0})
 Reason_WinEfi|This entry points to a UEFI boot file ({0}) and may be an active boot path for this system|此項目指向 UEFI 啟動檔 ({0})，可能是目前系統的開機進入途徑之一|此项目指向 UEFI 启动文件 ({0})，可能是当前系统的启动进入途径之一
@@ -3323,12 +4704,15 @@ Reason_BakNoCur|This backup does not contain the currently running OS identifier
 Reason_BakNoMgr|This backup is missing Windows Boot Manager ({bootmgr}) settings|此備份檔缺少 Windows 開機管理程式 ({bootmgr}) 設定|此备份文件缺少 Windows 启动管理器 ({bootmgr}) 设置
 Reason_BakCurHidden|Current OS exists in this backup but is not listed in displayorder (it will be hidden)|此備份檔雖有目前系統項目，但未列於開機選單 (displayorder) 中，還原後可能會被隱藏|此备份文件虽有当前系统项目，但未列于启动菜单 (displayorder) 中，还原后可能会被隐藏
 Reason_BakBadDef|The default boot entry ({0}) in this backup has no definition|此備份檔的預設開機項目 ({0}) 遺失定義|此备份文件的默认启动项目 ({0}) 缺失定义
+Reason_BakEmptyOrder|The boot menu displayorder in this backup is empty|此備份檔的開機選單順序 (displayorder) 為空|此备份文件的启动菜单顺序 (displayorder) 为空
+Reason_BakDefNonOs|The default boot entry ({0}) in this backup is not a Windows OS loader|此備份檔的預設開機項目 ({0}) 不是 Windows 作業系統載入器|此备份文件的默认启动项目 ({0}) 不是 Windows 操作系统加载器
 
 # === 三重確認與 BitLocker 警示 ===
 Triple_Title|[Final Confirmation 3 / 3] High-Risk Boot Path Change|【最終確認 3 / 3】高風險開機路徑變更|【最终确认 3 / 3】高风险启动路径变更
 Triple_Banner|Final Confirmation (3 of 3): This affects your current OS boot path|最終確認（第 3 次 / 共 3 次）：此操作將影響當前系統開機途徑|最终确认（第 3 次 / 共 3 次）：此操作将影响当前系统启动途径
 Triple_InfoBody|Action: {0}\nTarget: {1}\nIdentifier: {2}\n\nDetected risks:\n{3}\n\nIf you lose access to Windows, you will need a Windows installation USB or recovery environment to repair boot.|即將執行：{0}\n目標項目：{1}\n識別碼：{2}\n\n偵測到的風險原因：\n{3}\n\n若誤操作導致無法進入 Windows，您將需要使用 Windows 安裝 USB 或修復環境才能還原開機。|即将执行：{0}\n目标项目：{1}\n标识符：{2}\n\n检测到的风险原因：\n{3}\n\n若误操作导致无法进入 Windows，您需要使用 Windows 安装 U 盘或修复环境才能还原启动。
 Triple_Prompt|Type YES (case-insensitive), 確認, or 确认 below to unlock execution:|請在下方輸入 YES（不分大小寫）、確認 或 确认，以解鎖「確認執行」按鈕：|请在下方输入 YES（不区分大小写）、确认 或 確認，以解锁“确认执行”按钮：
+Triple_PromptCode|Type the target verification code "{0}" below to unlock execution:|請在下方輸入目標專屬驗證碼「{0}」，以解鎖「確認執行」按鈕：|请在下方输入目标专属验证码“{0}”，以解锁“确认执行”按钮：
 Triple_BtnExec|Confirm Execute (3/3)|確認執行 (3/3)|确认执行 (3/3)
 Triple_BtnCancel|Cancel (Safe)|取消 (安全)|取消 (安全)
 Triple_Step1Title|Dangerous Action Confirmation (1/3)|危險操作確認 (1/3)|危险操作确认 (1/3)
@@ -3338,13 +4722,16 @@ Triple_Step2BakBcd|An automatic BCD backup will be created before execution.|執
 Triple_Step2BakFw|BCD backup and a UEFI firmware snapshot will be saved, but motherboard NVRAM order/entries CANNOT be restored from BCD backups. Please note your BIOS order first.|執行前程式會自動備份 BCD 設定並另存 UEFI 韌體狀態快照；惟主機板 NVRAM 開機順序與韌體項目無法由 BCD 備份還原，請先確認並記錄目前的開機順序。|执行前程序会自动备份 BCD 设置并另存 UEFI 固件状态快照；但主板 NVRAM 启动顺序与固件项目无法通过 BCD 备份还原，请先确认并记录当前的启动顺序。
 Triple_Step2Msg|[Confirmation 2 / 3] Confirm Consequences\n\nIf this is the only valid boot path, your PC will NOT boot into Windows on next restart!\n\n{0}\nAre you sure you have backups or another valid boot path, and wish to proceed to the final confirmation (3/3)?|【第 2 / 3 次確認】再次確認後果\n\n如果移除的正是目前電腦唯一有效的開機路徑，下次重開機將直接無法進入 Windows！\n\n{0}\n您確定已做好備份或確認仍有其他有效開機途徑，並要進入第 3 次最終確認嗎？|【第 2 / 3 次确认】再次确认后果\n\n如果移除的正是当前电脑唯一有效的启动路径，下次重启将直接无法进入 Windows！\n\n{0}\n您确定已做好备份或确认仍有其他有效启动途径，并要进入第 3 次最终确认吗？
 Bl_StartupTitle|BitLocker Notice|BitLocker 提醒|BitLocker 提醒
-Bl_StartupMsg|BitLocker protection is enabled ({0}).\n\nModifying BCD / UEFI settings may trigger a BitLocker recovery key prompt on next boot.\nPlease ensure your 48-digit recovery key is safely backed up.|偵測到 BitLocker 已啟用（{0}）。\n\n修改 BCD / UEFI 設定可能導致下次開機時要求輸入 BitLocker 修復金鑰。\n請先確認 48 位數修復金鑰已妥善保存。|检测到 BitLocker 已启用（{0}）。\n\n修改 BCD / UEFI 设置可能导致下次开机时要求输入 BitLocker 恢复密钥。\n请先确认 48 位恢复密钥已妥善保存。
+Bl_StartupMsg|BitLocker protection is enabled ({0}).\n\nModifying BCD / UEFI settings may trigger a BitLocker recovery key prompt on next boot.\nPlease ensure your 48-digit recovery key is safely backed up.|偵測到 BitLocker 磁碟加密狀態為「{0}」。\n\n修改 BCD / UEFI 設定可能導致下次開機時要求輸入 BitLocker 修復金鑰。\n請先確認 48 位數修復金鑰已妥善保存。|检测到 BitLocker 磁盘加密状态为“{0}”。\n\n修改 BCD / UEFI 设置可能导致下次开机时要求输入 BitLocker 恢复密钥。\n请先确认 48 位恢复密钥已妥善保存。
 Bl_RiskTitle|BitLocker Change Warning|BitLocker 變更警告|BitLocker 变更警告
 Bl_RiskMsg|BitLocker Risk Alert:\n\nBitLocker encryption is active. Performing "{0}" may require your 48-digit BitLocker recovery key on next boot.\n\nHave you saved your recovery key and wish to continue?|BitLocker 風險提醒：\n\n偵測到本機已啟用 BitLocker 磁碟加密。執行「{0}」可能導致下次開機時要求輸入 48 位數 BitLocker 修復金鑰。\n\n您確認已妥善保存修復金鑰並繼續執行嗎？|BitLocker 风险提醒：\n\n检测到本机已启用 BitLocker 磁盘加密。执行“{0}”可能导致下次开机时要求输入 48 位 BitLocker 恢复密钥。\n\n您确认已妥善保存恢复密钥并继续执行吗？
+Bl_RiskMsgState|BitLocker Risk Alert (Status: {0}):\n\nPerforming "{1}" may require your 48-digit BitLocker recovery key on next boot.\n\nHave you saved your recovery key and wish to continue?|BitLocker 風險提醒（狀態：{0}）：\n\n執行「{1}」可能導致下次開機時要求輸入 48 位數 BitLocker 修復金鑰。\n\n您確認已妥善保存修復金鑰並繼續執行嗎？|BitLocker 风险提醒（状态：{0}）：\n\n执行“{1}”可能导致下次开机时要求输入 48 位 BitLocker 恢复密钥。\n\n您确认已妥善保存恢复密钥并继续执行吗？
 Bl_DetOn|{0} volume(s) protected|{0} 個磁碟區受保護|{0} 个卷受保护
 Bl_DetBdeOn|manage-bde: {0} volume(s) On|manage-bde 偵測到 {0} 個磁碟區已開啟|manage-bde 检测到 {0} 个卷已开启
+Bl_DetSuspended|Protection Suspended (Encrypted)|已暫停保護（磁碟仍已加密）|已暂停保护（磁盘仍已加密）
+Bl_DetEncOff|Encrypted Volume (Protection Off)|磁碟已加密（保護已關閉）|磁盘已加密（保护已关闭）
 Bl_DetOff|Off|未啟用|未启用
-Bl_DetUnknown|Unknown|無法查詢|无法查询
+Bl_DetUnknown|Unknown (Treat as Caution)|狀態未知（請謹慎操作）|状态未知（请谨慎操作）
 
 # === 操作確認、提示與錯誤訊息 ===
 Msg_DirtyTitle|Unsaved Changes|未儲存的變更|未保存的更改
@@ -3355,18 +4742,26 @@ Msg_DirtyOsAdv|Tab 4 OS Advanced parameters|分頁 4 系統進階參數|标签�
 Msg_DirtyAsk|The following changes have not been applied:\n• {0}\n\nContinuing will discard these unsaved changes. Proceed?|以下項目仍有未按下「套用」的變更：\n• {0}\n\n繼續此操作將會放棄這些未儲存變更。確定繼續嗎？|以下项目仍有未点击“应用”的更改：\n• {0}\n\n继续此操作将会放弃这些未保存的更改。确定继续吗？
 Msg_DirtyOsSwitch|Advanced parameters for the selected OS have not been applied. Switching target OS will discard them. Continue?|目前所選系統的進階參數尚未套用，切換目標系統將會放棄未儲存的修改。確定切換嗎？|当前所选系统的高级参数尚未应用，切换目标系统将会放弃未保存的修改。确定切换吗？
 Msg_ResidualTitle|Orphaned Entries Detected|殘留項目提醒|残留项目提醒
+Msg_StaleOrderReload|The boot order in the BCD store has changed since it was loaded (possibly by another tool), or could not be verified.\nThe write was aborted and the BCD store has been reloaded. Please review the latest order and try again.|BCD 儲存區中的開機順序自載入後已被變更（可能由其他工具修改），或無法驗證其最新狀態。\n已中止寫入並重新載入 BCD，請檢視最新順序後再試。|BCD 存储中的启动顺序自加载后已被更改（可能由其他工具修改），或无法验证其最新状态。\n已中止写入并重新加载 BCD，请查看最新顺序后再试。
+Msg_WinPeStartupAsk|You are running in WinPE. The live BCD usually belongs to the WinPE system itself, not the installed Windows on the physical disk.\nOpen the offline BCD file from the physical disk now (usually EFI\\Microsoft\\Boot\\BCD on the EFI system partition)?|您目前在 WinPE 環境執行，活體 BCD 通常屬於 WinPE 本身，而非實體磁碟上已安裝的 Windows。\n是否立即開啟實體磁碟上的離線 BCD 檔案（通常位於 EFI 系統分割區的 EFI\\Microsoft\\Boot\\BCD）？|您目前在 WinPE 环境运行，活体 BCD 通常属于 WinPE 本身，而非物理磁盘上已安装的 Windows。\n是否立即打开物理磁盘上的离线 BCD 文件（通常位于 EFI 系统分区的 EFI\\Microsoft\\Boot\\BCD）？
 Msg_ResidualAsk|The order list contains {0} orphaned entry(ies) with no BCD definition, which may cause the write to fail.\n\nSkip orphaned entries and apply the remaining items?|排序清單含 {0} 個殘留項目（BCD 中無實體定義），可能導致整體寫入失敗。\n\n是否略過殘留項目、僅套用其餘項目？|排序列表含 {0} 个残留项目（BCD 中无实体定义），可能导致整体写入失败。\n\n是否跳过残留项目、仅应用其余项目？
+Msg_ResidualMissingList|Orphaned GUIDs ({0}):|無實體定義的殘留識別碼（{0} 項）：|无实体定义的残留标识符（{0} 项）：
+Msg_ResidualDupList|Duplicate GUIDs ({0}):|重複的識別碼（{0} 項）：|重复的标识符（{0} 项）：
+Msg_ResidualAskDetail|The order list contains invalid/duplicate entries:\n{0}\n\nRemove these entries and apply the remaining valid items?|排序清單包含以下殘留或重複項目：\n{0}\n\n是否自動移除上述項目並套用其餘有效項目？|排序列表包含以下残留或重复项目：\n{0}\n\n是否自动移除上述项目并应用其余有效项目？
 Msg_ResidualAll|All items in the order list are orphaned. Apply cancelled.|排序清單全部為殘留項目，已取消套用。|排序列表全部为残留项目，已取消应用。
 Dlg_RenameTitle|Rename Boot Entry|重新命名開機項目|重命名启动项目
 Dlg_RenamePrompt|Enter a new display name (ID: {0}):|請輸入新的顯示名稱（識別碼：{0}）：|请输入新的显示名称（标识符：{0}）：
+Dlg_RenamePromptLoc|Enter a new display name (ID: {0} — Target: {1}):|請輸入新的顯示名稱（識別碼：{0} — 目標：{1}）：|请输入新的显示名称（标识符：{0} — 目标：{1}）：
 Dlg_RenameHintFw|Note: This is a motherboard UEFI BIOS entry. Most BIOS menus only support ASCII characters; English/numbers are recommended.|提示：此項目屬於主機板 UEFI BIOS 韌體選單，多數主機板僅內建英數字型，建議以英文或數字命名。|提示：此项目属于主板 UEFI BIOS 固件菜单，多数主板仅内置英文字体，建议使用英文或数字命名。
 Dlg_RenameHintLoc|Note: Current {bootmgr} locale is {0}. Non-ASCII text may show as boxes at boot (switch to zh-TW / zh-HK in Tab 4).|提示：目前開機管理員語系為 {0}，若輸入中文，實體開機畫面可能顯示方塊（可於分頁 4 改為 zh-TW / zh-HK）。|提示：当前启动管理器语言为 {0}，若输入中文，开机画面可能显示为方块（可在标签页 4 改为 zh-CN / zh-TW）。
-Msg_RenameProtected|This is a system settings container and cannot be renamed.|此項目為系統設定容器，不支援修改顯示名稱。|此项目为系统设置容器，不支持修改显示名称。
+Msg_RenameProtected|This is a system settings container and cannot be renamed.|此項目為系統設定容器或核心管理程式，不支援修改顯示名稱。|此项目为系统设置容器或核心管理器，不支持修改显示名称。
 Msg_RenameOrphan|This entry has no definition in BCD and cannot be renamed.|此項目在 BCD 中已遺失定義，無法重新命名。|此项目在 BCD 中已缺失定义，无法重命名。
 Msg_NameEmpty|Display name cannot be empty.|顯示名稱不能為空白。|显示名称不能为空。
+Msg_InvalidNameChars|Display name is too long (> 120 chars), starts with / \ or -, or contains forbidden control / bidirectional override characters.|顯示名稱過長（超過 120 字元）、以 / \ 或 - 開頭，或包含禁止的控制字元／雙向覆寫字元。|显示名称过长（超过 120 字符）、以 / \ 或 - 开头，或包含禁止的控制字符／双向覆盖字符。
 Msg_RenameFwCjkTitle|UEFI Non-ASCII Warning|UEFI 中文字型提醒|UEFI 中文字体提醒
 Msg_RenameFwCjkAsk|"{0}" contains non-ASCII characters (e.g., Chinese).\nMost motherboard UEFI menus lack CJK fonts and may display boxes or garbled text. Continue anyway?|「{0}」包含非英數字元（如中文）。\n多數主機板 UEFI BIOS 畫面不支援中文字型，可能會顯示為方塊或亂碼。確定仍要套用嗎？|“{0}”包含非英数字符（如中文）。\n多数主板 UEFI BIOS 界面不支持中文字体，可能会显示为方块或乱码。确定仍要应用吗？
 Msg_RenameLocaleAsk|Renamed to "{0}".\n\nCurrent {bootmgr} locale is "{1}", which may render Chinese as boxes at boot. Switch {bootmgr} locale to {2} now?|已改名為「{0}」。\n\n偵測到目前 {bootmgr} 開機選單語言為「{1}」，實際開機畫面可能會將中文顯示為方塊。是否立即將 {bootmgr} 語言切換為 {2}？|已重命名为“{0}”。\n\n检测到当前 {bootmgr} 启动菜单语言为“{1}”，实际开机画面可能会将中文显示为方块。是否立即将 {bootmgr} 语言切换为 {2}？
+Msg_RenameLocaleFail|Entry renamed, but switching {bootmgr} locale to {0} failed:\n{1}|項目已改名，但將 {bootmgr} 語系切換為 {0} 失敗：\n{1}|项目已重命名，但将 {bootmgr} 语言切换为 {0} 失败：\n{1}
 Dlg_CopyTitle|Clone Windows Boot Entry|複製系統開機項目|复制系统启动项目
 Dlg_CopyPrompt|Enter a display name for the test clone:|請輸入測試副本的開機顯示名稱：|请输入测试副本的启动显示名称：
 Dlg_CopyDefault|{0} (Test Clone)|{0} (測試副本)|{0} (测试副本)
@@ -3388,11 +4783,20 @@ Msg_ResOffBakFail|Auto-backup of offline BCD failed. Restore aborted (original f
 Msg_ResLiveBakFail|Auto-backup of Local System BCD failed (disk full, permission, or file lock). Restore aborted to prevent unrecoverable boot loss!|還原前自動備份「本機系統 BCD」失敗（可能因磁碟空間不足、權限或檔案被鎖定）。為避免覆寫失敗無法復原，已中止還原！|还原前自动备份“本机系统 BCD”失败（可能因磁盘空间不足、权限或文件被锁定）。为避免覆盖失败无法恢复，已中止还原！
 Msg_DelBakFailAsk|Warning: Automatic BCD backup failed before deletion!\nProceeding without a backup means this deletion cannot be undone via auto-restore. Continue anyway?|警告：刪除前自動備份 BCD 失敗！\n若在無備份狀態下繼續刪除，將無法透過自動備份還原。確定仍要繼續刪除嗎？|警告：删除前自动备份 BCD 失败！\n若在无备份状态下继续删除，将无法通过自动备份还原。确定仍要继续删除吗？
 Msg_HideBakFailAsk|Warning: Automatic BCD backup failed before hiding this boot entry!\nProceeding without a backup means you must re-add it manually in Tab 3 if needed. Continue anyway?|警告：隱藏此高風險開機項目前自動備份 BCD 失敗！\n若在無備份狀態下繼續隱藏，日後需自行至分頁 3 手動加回。確定仍要繼續隱藏嗎？|警告：隐藏此高风险启动项目前自动备份 BCD 失败！\n若在无备份状态下继续隐藏，日后需自行至标签页 3 手动加回。确定仍要继续隐藏吗？
+Msg_GenericBakFailAsk|Warning: Automatic BCD backup (or UEFI snapshot) failed!\nProceeding without a backup means this change cannot be undone via auto-restore. Continue anyway?|警告：自動備份 BCD（或 UEFI 快照）失敗！\n若在無備份狀態下繼續，將無法透過自動備份還原此變更。確定仍要繼續嗎？|警告：自动备份 BCD（或 UEFI 快照）失败！\n若在无备份状态下继续，将无法通过自动备份还原此更改。确定仍要继续吗？
 Msg_ResLiveAsk|Overwrite Local System BCD with this backup?\n(Current BCD will be auto-backed up first)\n\nSource: {0}|確定要以備份檔覆寫還原「本機系統 BCD」嗎？\n（還原前將先自動備份目前的 BCD）\n\n來源：{0}|确定要用备份文件覆盖还原“本机系统 BCD”吗？\n（还原前将先自动备份当前的 BCD）\n\n来源：{0}
 Msg_ResSuccess|BCD restore completed!|BCD 還原完成！|BCD 还原完成！
+Msg_ResFwRemind|Note: Restoring a BCD file does NOT restore motherboard UEFI NVRAM BootOrder. Please check Tab 2 if firmware boot order also needs adjustment.|提醒：還原 BCD 檔案不會自動還原主機板 UEFI NVRAM 啟動順序，若韌體順序亦有變動，請切換至分頁 2 檢查。|提醒：还原 BCD 文件不会自动还原主板 UEFI NVRAM 启动顺序，若固件顺序亦有变动，请切换至标签页 2 检查。
 Msg_RptSuccess|Diagnostic report exported!\n{0}|診斷報告匯出完成！\n{0}|诊断报告导出完成！\n{0}
+Msg_ExportPrivacy|The diagnostic report contains full BCD entries, disk/volume paths, and GUIDs.\nAvoid sharing it publicly without redacting sensitive paths. Continue exporting?|診斷報告包含完整 BCD 項目、磁碟路徑與識別碼 (GUID)，公開分享前請留意遮罩個人路徑資訊。確定要匯出報告嗎？|诊断报告包含完整 BCD 项目、磁盘路径与标识符 (GUID)，公开分享前请注意遮罩个人路径信息。确定要导出报告吗？
 Msg_WriteFail|Failed to write file:\n{0}|寫入檔案失敗：\n{0}|写入文件失败：\n{0}
 Msg_ReadFail|Failed to read BCD data:\n{0}|無法讀取 BCD 資料：\n{0}|无法读取 BCD 数据：\n{0}
+Msg_LiveAsOffline|Safety Protection Blocked:\nThe selected file is the active live system BCD store! Switch to "Local System BCD" mode instead of opening it as an offline file.|安全保護已攔截：\n所選檔案正是目前正在運行的本機系統 BCD！請改用「切回本機 BCD」模式進行編輯，不可當作離線檔案開啟。|安全保护已拦截：\n所选文件正是当前正在运行的本机系统 BCD！请改用“切回本机 BCD”模式进行编辑，不能当作离线文件打开。
+Msg_OfflineNoPath|Blocked: Offline mode is active without a valid BCD file path.|已攔截：目前處於離線模式，但缺少有效的 BCD 檔案路徑。|已拦截：当前处于离线模式，但缺少有效的 BCD 文件路径。
+Msg_ReadOnlyEntry|Safety Protection Blocked:\nThis entry could not be uniquely identified or parsed completely, so write actions are disabled to prevent modifying the wrong entry.|安全保護已攔截：\n此項目無法唯一辨識身分或欄位解析不完整，為避免誤改其他開機項目，已鎖定所有寫入與刪除操作。|安全保护已拦截：\n此项目无法唯一识别身份或字段解析不完整，为避免误改其他启动项目，已锁定所有写入与删除操作。
+Msg_MissingExe|Fatal Error: Required system executable or directory "{0}" was not found in System32/Sysnative.|嚴重錯誤：在 System32/Sysnative 找不到必要的系統元件「{0}」，程式無法安全執行。|严重错误：在 System32/Sysnative 找不到必要的系统组件“{0}”，程序无法安全运行。
+Msg_TimeoutReload|Warning: Command timed out and was terminated. Actual BCD state may have changed; reloading BCD store now to resynchronize.|警告：指令執行逾時並已強制終止。實際 BCD 狀態可能已發生變更，系統將立即重新載入 BCD 以同步最新狀態。|警告：命令执行超时并已强制终止。实际 BCD 状态可能已发生更改，系统将立即重新加载 BCD 以同步最新状态。
+Msg_ClipFail|Failed to copy to clipboard (another application may be locking it):\n{0}|複製至剪貼簿失敗（可能正被其他程式鎖定）：\n{0}|复制到剪贴板失败（可能正被其他程序锁定）：\n{0}
 Msg_ProtNoDef|System reserved entries cannot be set as the default boot entry.|不可將系統保留項目（管理程式／設定容器）設為預設開機項目。|不能将系统保留项目（管理器／设置容器）设为默认启动项目。
 Msg_WarnDefAsk|Warning: "{0}" is diagnosed as "{1}".\nSetting a suspected invalid entry as default may prevent booting. Continue?|警告：「{0}」目前診斷為「{1}」。\n將疑似失效的項目設為預設開機可能導致開機失敗，確定仍要設定嗎？|警告：“{0}”当前诊断为“{1}”。\n将疑似失效的项目设为默认启动可能导致无法开机，确定仍要设置吗？
 Msg_NonOsDefAsk|Note: "{0}" does not appear to be a standard Windows OS loader (Type: {1}).\nSet as default anyway?|提醒：「{0}」看起來不是一般的 Windows 作業系統載入器（類型：{1}）。\n確定要將它設為預設開機項目嗎？|提醒：“{0}”看起来不是普通的 Windows 操作系统加载器（类型：{1}）。\n确定要将其设为默认启动项目吗？
@@ -3403,6 +4807,7 @@ Msg_MinOneMenu|At least one entry must remain in the Boot Menu.|開機選單至�
 Msg_MinOneFw|At least one entry must remain in the UEFI boot order.|UEFI 啟動排序至少須保留一個項目。|UEFI 启动排序至少须保留一个项目。
 Msg_HideMenuAsk|Hide "{0}" from the Boot Menu?\n(Entry settings are kept and can be re-added anytime in Tab 3.)|確定要將「{0}」從開機選單隱藏嗎？\n（項目設定會完整保留，可隨時於分頁 3 加回）|确定要将“{0}”从启动菜单隐藏吗？\n（项目设置会完整保留，可随时在标签页 3 加回）
 Msg_HideDefSync|The hidden entry was previously the default OS ({default}).\nSet the new #1 entry ("{0}") as the default boot entry?|剛才隱藏的項目原本是預設開機項目 ({default})。\n是否改將目前選單第一項「{0}」設為新的預設開機項目？|刚才隐藏的项目原本是默认启动项目 ({default})。\n是否改将当前菜单第一项“{0}”设为新的默认启动项目？
+Msg_DelDefSync|The deleted entry was previously the default OS ({default}).\nSet the new #1 entry ("{0}") as the default boot entry?|剛才刪除的項目原本是預設開機項目 ({default})。\n是否改將目前選單第一項「{0}」設為新的預設開機項目？|刚才删除的项目原本是默认启动项目 ({default})。\n是否改将当前菜单第一项“{0}”设为新的默认启动项目？
 Msg_FwNonWinFirst|Note: The new #1 UEFI boot entry is "{0}", not Windows Boot Manager.\nNext restart may boot another OS or device. Apply this UEFI order?|提醒：新的主機板 UEFI 第一順位為「{0}」，並非 Windows 開機管理程式。\n重開機可能會啟動其他系統或裝置。確定要套用此 UEFI 順序嗎？|提醒：新的主板 UEFI 第一顺位为“{0}”，并非 Windows 启动管理器。\n重启可能会启动其他系统或设备。确定要应用此 UEFI 顺序吗？
 Msg_HideFwAsk|Remove "{0}" from UEFI boot order?\n(Motherboard NVRAM changes cannot be restored via BCD backup; the entry itself is kept and can be re-added in Tab 3.)|確定要將「{0}」從 UEFI 啟動順序移除嗎？\n（主機板 NVRAM 異動無法以 BCD 備份還原；不會刪除實體項目，可於分頁 3 加回）|确定要将“{0}”从 UEFI 启动顺序移除吗？\n（主板 NVRAM 变更无法通过 BCD 备份还原；不会删除实体项目，可在标签页 3 加回）
 Msg_AddOrphan|Orphaned entries with no definition cannot be added.|此項目為無定義殘留引用，無法加入。|此项目为无定义残留引用，无法添加。
