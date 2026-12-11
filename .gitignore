@@ -1,0 +1,8 @@
+# Local backups, logs and temp files
+BCD_PE_Backup/
+AutoBackup/
+*.log
+*.bak
+*.tmp
+session.log
+cmd_out.txt
