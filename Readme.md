@@ -187,6 +187,8 @@
 * **English**: Released under the **MIT License**; see [`LICENSE`](LICENSE). Verify downloads against the 0.12rc SHA-256 hashes below (e.g. PowerShell `Get-FileHash .\BCD_UEFIz.cmd -Algorithm SHA256`).
 * **简体中文**：本项目以 **MIT License** 发布，详见 [`LICENSE`](LICENSE)。下载后可用 PowerShell `Get-FileHash .\BCD_UEFIz.cmd -Algorithm SHA256` 核对下列 0.12rc 文件哈希。
 
+* `sys.iso`：包含上述三個 0.12rc 工具（`BCD_UEFIz.cmd`、`BCD_UEFIz_PE.cmd`、`DISM-WinInstall.cmd`）與本 Readme 的資料 ISO，掛載後即可直接執行。 | `sys.iso` contains the three 0.12rc tools above plus this Readme as a data ISO; mount it and run the tools directly. | `sys.iso`：包含上述三个 0.12rc 工具与本 Readme 的数据 ISO，挂载后即可直接运行。
+
 | File | SHA-256 |
 |---|---|
 | `BCD_UEFIz.cmd` | `74533ff33872ed2411b427fa8ff11d6ba91ae484583444857c1056a338d801cb` |
