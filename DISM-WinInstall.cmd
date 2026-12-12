@@ -1,5 +1,6 @@
 @echo off
 setlocal EnableExtensions EnableDelayedExpansion
+mode con: cols=100 lines=42 >nul 2>&1
 
 :: Self-Integrity Guard: zero-findstr, zero-literal-double-equals check before cls
 set "_E=a=b"
@@ -3243,6 +3244,7 @@ if "!IS_ADMIN!"=="0" (
     pause
     goto :OPT_OPTIMIZE_MENU
 )
+call :ENSURE_WORK_TMP
 call :PREP_PE_SCRATCH "!AP_DRV!" _AP_SCR _AP_SCR_D
 "!DISM_EXE!" /English !_D_TGT! /Get-ProvisionedAppxPackages !_AP_SCR! > "%APPX_TMP%" 2>&1
 set "_AP_RC=!ERRORLEVEL!"
@@ -3302,6 +3304,7 @@ if "!READ_ONLY!"=="1" (
     goto :OPT_OPTIMIZE_MENU
 )
 
+call :ENSURE_WORK_TMP
 call :PREP_PE_SCRATCH "!AP_DRV!" _AP_SCR _AP_SCR_D
 "!DISM_EXE!" /English !_D_TGT! /Get-ProvisionedAppxPackages !_AP_SCR! > "%APPX_TMP%" 2>&1
 if errorlevel 1 (
@@ -3409,6 +3412,7 @@ if "!READ_ONLY!"=="1" (
     goto :OPT_OPTIMIZE_MENU
 )
 
+call :ENSURE_WORK_TMP
 call :PREP_PE_SCRATCH "!AP_DRV!" _AP_SCR _AP_SCR_D
 "!DISM_EXE!" /English !_D_TGT! /Get-ProvisionedAppxPackages !_AP_SCR! > "%APPX_TMP%" 2>&1
 if errorlevel 1 (
@@ -5044,8 +5048,8 @@ if /i "!DO_BCD!"=="Y" (
 goto :eof
 
 :DRAW_CMD_DOCK
-call :FMT_TRUNC LOG_FILE _LOG_D 22
-echo -- [!L_DOCK_HDR!] - [C1-C4: Copy] - Log: !_LOG_D!
+call :FMT_TRUNC LOG_FILE _LOG_D 18
+echo -- [!L_DOCK_HDR!] [C1-C4] Log: !_LOG_D!
 if not defined CH_4 (
     echo    1. [------] !L_DOCK_EMPTY!
     echo    2. [------]
@@ -7015,6 +7019,7 @@ if "!READ_ONLY!"=="1" (
     call :FINISH_CMD _DB_SUM RO
     goto :eof
 )
+call :ENSURE_WORK_TMP
 call :PREP_PE_SCRATCH "!_DB_DRV!" _DB_SCR _DB_SCR_D
 echo Scanning provisioned Appx packages on !_DB_DRV! ...
 "!DISM_EXE!" /English !_D_TGT! /Get-ProvisionedAppxPackages !_DB_SCR! > "%APPX_TMP%" 2>&1
@@ -7185,6 +7190,12 @@ set "BCD_OPT="
 if defined BCD_STORE set "BCD_OPT=/store "!BCD_STORE!""
 goto :eof
 
+:ENSURE_WORK_TMP
+:: Recreate per-session temp dir if removed externally [e.g. temp cleanup between runs]
+if "!WORK_TMP_OWNED!"=="1" if not exist "%WORK_TMP%\" mkdir "%WORK_TMP%" >nul 2>&1
+if exist "%WORK_TMP%\" (set "DP_WRITE_OK=1") else (set "DP_WRITE_OK=0")
+goto :eof
+
 :RUN_DP
 set "_DP_ACT=%~1"
 set "_DP_ARG=%~2"
@@ -7202,6 +7213,7 @@ if "!IS_ADMIN!"=="0" (
     )
     goto :eof
 )
+call :ENSURE_WORK_TMP
 if "!DP_WRITE_OK!"=="0" (
     echo   !L_ERR_DP_TMP!
     goto :eof

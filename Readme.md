@@ -193,5 +193,5 @@
 |---|---|
 | `BCD_UEFIz.cmd` | `74533ff33872ed2411b427fa8ff11d6ba91ae484583444857c1056a338d801cb` |
 | `BCD_UEFIz_PE.cmd` | `20c98d247af16b8aa8111d97034769089a1e34e41cca4bc62e12624c0e49539b` |
-| `DISM-WinInstall.cmd` | `6b2edfe1b469475822ac4df62ded6809db01b82757309c4bed7121531523bf1e` |
+| `DISM-WinInstall.cmd` | `2493aa3993cc043deb2f88c03fa2d46632f2b6d3af5f4c6359a06a094421f84a` |
 | `sys.iso` | `e3f916f98c5238c33cd4b4a93fefa850e01c5a1bcfacfa68fe1eb5b092171f8c` |
